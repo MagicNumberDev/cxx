@@ -1,0 +1,11 @@
+error: shared_ptr of a template instance is not supported yet
+  --> tests/ui/template_unsupported_forms.rs:12:30
+   |
+12 |         fn as_shared(handle: SharedPtr<NodeHandle>);
+   |                              ^^^^^^^^^^^^^^^^^^^^^
+
+error: weak_ptr of a template instance is not supported yet
+  --> tests/ui/template_unsupported_forms.rs:13:28
+   |
+13 |         fn as_weak(handle: WeakPtr<NodeHandle>);
+   |                            ^^^^^^^^^^^^^^^^^^^

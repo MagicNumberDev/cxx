@@ -1,0 +1,17 @@
+#[cxx::bridge(namespace = "demo")]
+mod ffi {
+    unsafe extern "C++" {
+        #[cxx_template]
+        type Handle<T>;
+
+        type Node;
+
+        #[cxx_instance(Handle<Node>)]
+        type NodeHandle;
+
+        #[cxx_instance(Handle<Node>)]
+        type NodeHandleAgain;
+    }
+}
+
+fn main() {}

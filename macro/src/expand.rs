@@ -10,6 +10,7 @@ use crate::syntax::qualified::QualifiedName;
 use crate::syntax::report::Errors;
 use crate::syntax::set::UnorderedSet;
 use crate::syntax::symbol::Symbol;
+use crate::syntax::template::InstanceArg;
 use crate::syntax::trivial::TrivialReason;
 use crate::syntax::types::ConditionalImpl;
 use crate::syntax::unpin::UnpinReason;
@@ -77,12 +78,15 @@ fn expand(ffi: Module, doc: Doc, attrs: OtherAttrs, apis: &[Api], types: &Types)
                 forbid.extend(expand_struct_forbid_drop(strct));
             }
             Api::Enum(enm) => expanded.extend(expand_enum(enm)),
+            Api::CxxType(ety) if ety.template.is_some() => {
+                // A template is not a type; only its instances are.
+            }
             Api::CxxType(ety) => {
                 let ident = &ety.name.rust;
                 if types.structs.contains_key(ident) {
                     hidden.extend(expand_extern_shared_struct(ety, &ffi));
                 } else if !types.enums.contains_key(ident) {
-                    expanded.extend(expand_cxx_type(ety));
+                    expanded.extend(expand_cxx_type(ety, types));
                     expanded.extend(expand_associated_functions(&ety.name.rust, types));
                     hidden.extend(expand_cxx_type_assert_pinned(ety, types));
                 }
@@ -436,13 +440,13 @@ fn expand_enum(enm: &Enum) -> TokenStream {
     }
 }
 
-fn expand_cxx_type(ety: &ExternType) -> TokenStream {
+fn expand_cxx_type(ety: &ExternType, types: &Types) -> TokenStream {
     let ident = &ety.name.rust;
     let doc = &ety.doc;
     let all_attrs = ety.attrs.all();
     let cfg_and_lint_attrs = ety.attrs.cfg_and_lint();
     let generics = &ety.generics;
-    let type_id = type_id(&ety.name);
+    let type_id = extern_type_id(types, &ety.name);
 
     let lifetime_fields = ety.generics.lifetimes.iter().map(|lifetime| {
         let field = format_ident!("_lifetime_{}", lifetime.ident);
@@ -1457,7 +1461,7 @@ fn expand_type_alias(alias: &TypeAlias) -> TokenStream {
 fn expand_type_alias_verify(alias: &TypeAlias, types: &Types) -> TokenStream {
     let cfg_and_lint_attrs = alias.attrs.cfg_and_lint();
     let ident = &alias.name.rust;
-    let type_id = type_id(&alias.name);
+    let type_id = extern_type_id(types, &alias.name);
     let begin_span = alias.type_token.span;
     let end_span = alias.semi_token.span;
     let begin = quote_spanned!(begin_span=> ::cxx::private::verify_extern_type::<);
@@ -1647,6 +1651,36 @@ fn type_id(name: &Pair) -> TokenStream {
     segments.push(Ident::new(&name.cxx.to_string(), Span::call_site()));
     let qualified = QualifiedName { segments };
     crate::type_id::expand(Crate::Cxx, qualified)
+}
+
+// The identity of an extern type declared under `name`: a template instance
+// is identified by the template expression, any other type by its C++ name.
+fn extern_type_id(types: &Types, name: &Pair) -> TokenStream {
+    let Some(&index) = types.instance_index.get(&name.rust) else {
+        return type_id(name);
+    };
+    // Instances may refer to other instances, so each is expanded only once.
+    let mut ids = vec![TokenStream::new(); types.instances.len()];
+    instance_id(types, index, &mut ids)
+}
+
+fn instance_id(types: &Types, index: usize, ids: &mut Vec<TokenStream>) -> TokenStream {
+    if !ids[index].is_empty() {
+        return ids[index].clone();
+    }
+    let instance = &types.instances[index];
+    let template = type_id(instance.template);
+    let args = instance
+        .args
+        .iter()
+        .map(|arg| match arg {
+            InstanceArg::Type(named) => crate::type_id::expand_argument(type_id(named)),
+            InstanceArg::Instance(index) => instance_id(types, *index, ids),
+        })
+        .collect();
+    let id = crate::type_id::expand_instance(template, args);
+    ids[index] = id.clone();
+    id
 }
 
 fn expand_rust_box(

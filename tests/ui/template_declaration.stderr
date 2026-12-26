@@ -1,0 +1,41 @@
+error: a #[cxx_template] declaration requires at least one type parameter
+ --> tests/ui/template_declaration.rs:7:14
+  |
+7 |         type NoParams;
+  |              ^^^^^^^^
+
+error: lifetime parameter on a template declaration is not supported yet
+  --> tests/ui/template_declaration.rs:10:27
+   |
+10 |         type WithLifetime<'a, T>;
+   |                           ^^
+
+error: bounds and default values on a template parameter are not supported
+  --> tests/ui/template_declaration.rs:13:26
+   |
+13 |         type WithDefault<T = Node>;
+   |                          ^^^^^^^^
+
+error: non-type template parameter is not supported yet
+  --> tests/ui/template_declaration.rs:16:24
+   |
+16 |         type WithConst<const N: usize>;
+   |                        ^^^^^^^^^^^^^^
+
+error: duplicate template parameter
+  --> tests/ui/template_declaration.rs:19:27
+   |
+19 |         type Duplicate<T, T>;
+   |                           ^
+
+error: a template declaration cannot also name a template instance
+  --> tests/ui/template_declaration.rs:22:24
+   |
+22 |         #[cxx_instance(NoParams<Node>)]
+   |                        ^^^^^^^^
+
+error: a #[cxx_template] declaration requires at least one type parameter
+  --> tests/ui/template_declaration.rs:23:14
+   |
+23 |         type Both;
+   |              ^^^^

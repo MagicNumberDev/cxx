@@ -1,0 +1,11 @@
+error: cyclic template instance declarations involving `First`
+  --> tests/ui/template_cycle.rs:12:35
+   |
+12 |         #[cxx_instance(Pair<Node, First>)]
+   |                                   ^^^^^
+
+error: cyclic template instance declarations involving `Second`
+ --> tests/ui/template_cycle.rs:9:29
+  |
+9 |         #[cxx_instance(Pair<Second, Node>)]
+  |                             ^^^^^^

@@ -436,6 +436,36 @@ fn test_extern_opaque() {
 }
 
 #[test]
+fn test_template_instance() {
+    use cxx_test_suite::module::templates;
+    use cxx_test_suite::templates_ref;
+
+    assert_eq!(0, templates::c_template_live_handles());
+
+    // An instance is borrowed and pinned like any other opaque C++ type, and
+    // is the same type through a second bridge module that names the same
+    // instance by other local names.
+    let mut handle = templates::c_template_make_handle(7);
+    assert_eq!(1, templates::c_template_live_handles());
+    assert_eq!(7, templates::c_template_handle_value(&handle));
+    assert_eq!(7, templates_ref::c_template_handle_value_ref(&handle));
+    assert_eq!(8, templates::c_template_handle_set(handle.pin_mut(), 8));
+    assert_eq!(8, templates::c_template_handle_value(&handle));
+
+    // Instances of instances, and a template with more than one argument.
+    // Together with the handle from before, three more instances are alive.
+    let nested = templates::c_template_make_nested(1);
+    assert_eq!(4, templates::c_template_live_handles());
+    assert_eq!(1 + 2, templates::c_template_nested_value(&nested));
+    drop(nested);
+    assert_eq!(1, templates::c_template_live_handles());
+
+    // Moving the instance into C++ moves its ownership too.
+    assert_eq!(8, templates::c_template_take_handle(handle));
+    assert_eq!(0, templates::c_template_live_handles());
+}
+
+#[test]
 fn test_raw_ptr() {
     let c = ffi::c_return_mut_ptr(2023);
     let mut c_unique = unsafe { cxx::UniquePtr::from_raw(c) };

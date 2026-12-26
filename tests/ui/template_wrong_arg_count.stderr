@@ -1,0 +1,5 @@
+error: template `Pair` takes 2 type arguments but 1 were supplied
+ --> tests/ui/template_wrong_arg_count.rs:9:24
+  |
+9 |         #[cxx_instance(Pair<Node>)]
+  |                        ^^^^

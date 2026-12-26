@@ -1,0 +1,5 @@
+error: `Handle` is not declared as a template; expected a `#[cxx_template] type Handle<...>;` declaration
+ --> tests/ui/template_undeclared.rs:6:24
+  |
+6 |         #[cxx_instance(Handle<Node>)]
+  |                        ^^^^^^

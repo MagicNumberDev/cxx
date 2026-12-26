@@ -29,6 +29,7 @@ pub(crate) mod resolve;
 pub(crate) mod set;
 mod signature;
 pub(crate) mod symbol;
+pub(crate) mod template;
 mod tokens;
 mod toposort;
 pub(crate) mod trivial;
@@ -52,6 +53,7 @@ pub(crate) use self::discriminant::Discriminant;
 pub(crate) use self::doc::Doc;
 pub(crate) use self::names::ForeignName;
 pub(crate) use self::parse::parse_items;
+pub(crate) use self::template::{Template, TemplateInstance};
 pub(crate) use self::types::Types;
 
 pub(crate) enum Api {
@@ -104,6 +106,11 @@ pub(crate) struct ExternType {
     #[cfg_attr(not(proc_macro), expect(dead_code))]
     pub semi_token: Token![;],
     pub trusted: bool,
+    /// `#[cxx_template]`: declares a C++ class template instead of a type.
+    pub template: Option<Template>,
+    /// `#[cxx_instance(Template<Arg, ...>)]`: the native type is this instance
+    /// of a template.
+    pub instance: Option<TemplateInstance>,
 }
 
 pub(crate) struct Struct {
@@ -174,6 +181,9 @@ pub(crate) struct TypeAlias {
     pub ty: RustType,
     #[cfg_attr(not(proc_macro), expect(dead_code))]
     pub semi_token: Token![;],
+    /// `#[cxx_instance(Template<Arg, ...>)]`: the alias names a template
+    /// instance, so its target must have been declared with the same instance.
+    pub instance: Option<TemplateInstance>,
 }
 
 pub(crate) struct Impl {

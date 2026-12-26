@@ -51,6 +51,15 @@
 //          defining characteristics:
 //             - last symbol is `0` (C half) or `1` (Rust half) which are not legal identifiers on their own
 //
+//   (h) Named instance of a template.
+//          pattern:  {NAMESPACE...} $ {TEMPLATE} $ {ARGUMENT...}
+//          examples:
+//             - demo$Handle$cxxbridge1$n$2$demo$Node
+//             - a$Pair$cxxbridge1$t$7$demo$Handle$cxxbridge1$n$2$demo$Node$cxxbridge1$n$1$a$Node
+//          defining characteristics:
+//             - the first segment beginning with `cxxbridge` ends the template's own name, and
+//               every argument after it is a fragment carrying a category and a segment count
+//
 //
 // Mangled preprocessor variable arrangements:
 //
@@ -68,11 +77,10 @@
 //             - CXXBRIDGE1_STRUCT_org$rust$Struct
 //             - CXXBRIDGE1_ENUM_Enabled
 
-use crate::syntax::map::UnorderedMap;
-use crate::syntax::resolve::Resolution;
-use crate::syntax::symbol::{self, Symbol};
+use crate::syntax::resolve::TypeNames;
+use crate::syntax::symbol::{self, Segment, Symbol};
+use crate::syntax::template::{Instance, InstanceArg};
 use crate::syntax::{ExternFn, Pair, Type, Types};
-use proc_macro2::Ident;
 
 const CXXBRIDGE: &str = "cxxbridge1";
 const CXXVERSION: &str = env!("CARGO_PKG_VERSION_PATCH");
@@ -130,11 +138,78 @@ pub(crate) fn r_trampoline(efn: &ExternFn, var: &Pair, types: &Types) -> Symbol 
 /// because it is used early during construction of the data structures that are
 /// the input to 'syntax/check.rs', and unsupported generic instantiations are
 /// only reported as an error later.
-pub(crate) fn typename(t: &Type, res: &UnorderedMap<&Ident, Resolution>) -> Option<Symbol> {
+pub(crate) fn typename(t: &Type, types: &TypeNames) -> Option<Symbol> {
     match t {
-        Type::Ident(named_type) => res.get(&named_type.rust).map(|res| res.name.to_symbol()),
-        Type::CxxVector(ty1) => typename(&ty1.inner, res).map(|s| join!("std", "vector", s)),
-        Type::RustBox(ty1) => typename(&ty1.inner, res).map(|s| join!("box", s)),
+        Type::Ident(named_type) => {
+            let ident = &named_type.rust;
+            types
+                .resolutions
+                .get(ident)
+                .map(|res| match types.instance(ident) {
+                    Some(instance) => instance.symbol.clone(),
+                    None => res.name.to_symbol(),
+                })
+        }
+        Type::CxxVector(ty1) => typename(&ty1.inner, types).map(|s| join!("std", "vector", s)),
+        Type::RustBox(ty1) => typename(&ty1.inner, types).map(|s| join!("box", s)),
         _ => None,
+    }
+}
+
+/// Mangles a template instance (e.g. `demo::Handle<demo::Node>`) into a symbol
+/// fragment (`demo$Handle$cxxbridge1$n$2$demo$Node`).
+///
+/// Each argument is written as a fragment consisting of a reserved category
+/// marker, the number of segments that follow it, and those segments. A named
+/// type contributes its own segments; a nested instance contributes the
+/// segments of its template followed by the fragments of its arguments. As
+/// user-declared names never begin with `cxxbridge`, the fragments can be read
+/// back unambiguously and instances with the same template but different
+/// arguments never share a symbol.
+pub(crate) fn instance(template: &Pair, args: &[InstanceArg], instances: &[Instance]) -> Symbol {
+    let mut symbol = template.to_symbol();
+    write_args(&mut symbol, args, instances);
+    symbol
+}
+
+// Category of an argument that is a named type.
+const TYPE_ARGUMENT: &str = "n";
+// Category of an argument that is another template instance.
+const INSTANCE_ARGUMENT: &str = "t";
+
+fn write_args(symbol: &mut Symbol, args: &[InstanceArg], instances: &[Instance]) {
+    for arg in args {
+        let category = match arg {
+            InstanceArg::Type(_) => TYPE_ARGUMENT,
+            InstanceArg::Instance(_) => INSTANCE_ARGUMENT,
+        };
+        symbol.push(&CXXBRIDGE);
+        symbol.push(&category);
+        symbol.push(&arg_segments(arg, instances));
+        match arg {
+            InstanceArg::Type(pair) => pair.write(symbol),
+            InstanceArg::Instance(index) => {
+                instances[*index].template.write(symbol);
+                write_args(symbol, &instances[*index].args, instances);
+            }
+        }
+    }
+}
+
+// The number of symbol segments of an argument, not counting its category and
+// length markers.
+fn arg_segments(arg: &InstanceArg, instances: &[Instance]) -> usize {
+    match arg {
+        InstanceArg::Type(pair) => pair.namespace.iter().count() + 1,
+        InstanceArg::Instance(index) => {
+            let instance = &instances[*index];
+            instance.template.namespace.iter().count()
+                + 1
+                + instance
+                    .args
+                    .iter()
+                    .map(|arg| 3 + arg_segments(arg, instances))
+                    .sum::<usize>()
+        }
     }
 }

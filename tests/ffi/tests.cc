@@ -1,5 +1,6 @@
 #include "tests/ffi/tests.h"
 #include "tests/ffi/lib.rs.h"
+#include "tests/ffi/module.rs.h"
 #include <array>
 #include <cstdlib>
 #include <cstring>
@@ -780,6 +781,40 @@ std::unique_ptr<::F::F> c_return_ns_opaque_ptr() {
   return f;
 }
 
+size_t c_template_live_handles() {
+  return Handle<C>::live + Handle<Handle<C>>::live;
+}
+
+size_t c_template_handle_value(const Handle<C> &handle) {
+  return handle.get().get();
+}
+
+size_t c_template_handle_value_ref(const Handle<C> &handle) {
+  return handle.get().get();
+}
+
+size_t c_template_handle_set(Handle<C> &handle, size_t value) {
+  return handle.get().set(value);
+}
+
+std::unique_ptr<Handle<C>> c_template_make_handle(size_t value) {
+  return std::unique_ptr<Handle<C>>(new Handle<C>(C(value)));
+}
+
+size_t c_template_take_handle(std::unique_ptr<Handle<C>> handle) {
+  return handle->get().get();
+}
+
+size_t c_template_nested_value(const Pair<Handle<C>, Handle<Handle<C>>> &pair) {
+  return pair.key.get().get() + pair.value.get().get().get();
+}
+
+std::unique_ptr<Pair<Handle<C>, Handle<Handle<C>>>> c_template_make_nested(size_t value) {
+  return std::unique_ptr<Pair<Handle<C>, Handle<Handle<C>>>>(
+      new Pair<Handle<C>, Handle<Handle<C>>>{Handle<C>(C(value)),
+                                             Handle<Handle<C>>(Handle<C>(C(value + 1)))});
+}
+
 void R::c_member_function_on_rust_type() const noexcept {}
 
 extern "C" const char *cxx_run_test() noexcept {
@@ -1004,6 +1039,20 @@ extern "C" const char *cxx_run_test() noexcept {
   // https://github.com/dtolnay/cxx/issues/705
   (void)rust::Vec<size_t>();
   (void)rust::Vec<rust::isize>();
+
+  // Named instances of templates cross into Rust only behind the indirections
+  // that the bridge allows, and come back with their ownership intact.
+  ASSERT(c_template_live_handles() == 0);
+  {
+    auto handle = std::unique_ptr<Handle<C>>(new Handle<C>(C(2026)));
+    ASSERT(c_template_live_handles() == 1);
+    ASSERT(r_template_take_handle(std::move(handle)) == 2026);
+    ASSERT(c_template_live_handles() == 0);
+    auto made = r_template_make_handle(2027);
+    ASSERT(c_template_live_handles() == 1);
+    ASSERT(made->get().get() == 2027);
+  }
+  ASSERT(c_template_live_handles() == 0);
 
   cxx_test_suite_set_correct();
   return nullptr;

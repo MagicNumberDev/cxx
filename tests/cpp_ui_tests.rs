@@ -68,3 +68,204 @@ fn test_return_struct_with_ref() {
     );
     test.compile().assert_success();
 }
+
+/// The bridge only borrows a named instance of a template here, so neither the
+/// template nor its argument needs a definition. The header declares nothing
+/// under the instance's Rust name.
+#[test]
+fn test_template_instance_borrowed_without_definition() {
+    let test = cpp_compile::Test::new(quote! {
+        #[cxx::bridge(namespace = "tests")]
+        mod ffi {
+            unsafe extern "C++" {
+                include!("include.h");
+
+                type Node;
+
+                #[cxx_template]
+                type Handle<T>;
+
+                #[cxx_instance(Handle<Node>)]
+                type NodeHandle;
+
+                fn inspect(handle: &NodeHandle) -> usize;
+                fn replace(handle: Pin<&mut NodeHandle>, by: usize);
+            }
+        }
+    });
+    test.write_file(
+        "include.h",
+        indoc! {"
+            #pragma once
+            #include <cstddef>
+            namespace tests {
+            class Node;
+            template <typename T>
+            class Handle;
+            size_t inspect(const Handle<Node> &handle);
+            void replace(Handle<Node> &handle, size_t by);
+            } // namespace tests
+        "},
+    );
+    test.compile().assert_success();
+}
+
+/// Destroying an instance through `UniquePtr` needs the definition of that
+/// specialization. The generated code names it by its template expression,
+/// which is what the C++ compiler reports.
+#[test]
+fn test_template_instance_unique_ptr_of_undefined_specialization() {
+    let test = cpp_compile::Test::new(quote! {
+        #[cxx::bridge(namespace = "tests")]
+        mod ffi {
+            unsafe extern "C++" {
+                include!("include.h");
+
+                type Node;
+
+                #[cxx_template]
+                type Handle<T>;
+
+                #[cxx_instance(Handle<Node>)]
+                type NodeHandle;
+
+                fn make_handle() -> UniquePtr<NodeHandle>;
+            }
+        }
+    });
+    test.write_file(
+        "include.h",
+        indoc! {"
+            #pragma once
+            #include <cstddef>
+            #include <memory>
+            namespace tests {
+            class Node;
+            template <typename T>
+            class Handle;
+            std::unique_ptr<Handle<Node>> make_handle();
+            } // namespace tests
+        "},
+    );
+    let err_msg = test.compile().expect_single_error();
+    assert!(err_msg.contains("definition of `::tests::Handle< ::tests::Node>` is required"));
+}
+
+/// The bridge destroys an instance wherever it destroys a `UniquePtr` to it, so
+/// an instance that cannot be destroyed there is rejected by the C++ compiler.
+#[test]
+fn test_template_instance_with_private_destructor() {
+    let test = cpp_compile::Test::new(quote! {
+        #[cxx::bridge(namespace = "tests")]
+        mod ffi {
+            unsafe extern "C++" {
+                include!("include.h");
+
+                type Node;
+
+                #[cxx_template]
+                type Handle<T>;
+
+                #[cxx_instance(Handle<Node>)]
+                type NodeHandle;
+
+                fn make_handle() -> UniquePtr<NodeHandle>;
+            }
+        }
+    });
+    test.write_file(
+        "include.h",
+        indoc! {"
+            #pragma once
+            #include <cstddef>
+            #include <memory>
+            namespace tests {
+            class Node {
+            public:
+              explicit Node(size_t value) : n(value) {}
+              size_t n;
+            };
+            template <typename T>
+            class Handle {
+            public:
+              explicit Handle(T inner) : value(inner) {}
+            private:
+              ~Handle() {}
+              T value;
+            };
+            std::unique_ptr<Handle<Node>> make_handle();
+            } // namespace tests
+        "},
+    );
+    let err_msg = test.compile().expect_single_error();
+    // Every compiler names the destructor that cannot be reached.
+    assert!(err_msg.contains("~Handle"), "{err_msg}");
+}
+
+/// Instances of instances and instances of templates with several arguments
+/// are spelled as fully qualified template expressions.
+#[test]
+fn test_nested_template_instances() {
+    let test = cpp_compile::Test::new(quote! {
+        #[cxx::bridge(namespace = "demo")]
+        mod ffi {
+            unsafe extern "C++" {
+                include!("include.h");
+
+                type Node;
+
+                #[cxx_template]
+                type Handle<T>;
+
+                #[cxx_template]
+                type Pair<T, U>;
+
+                #[cxx_instance(Handle<Node>)]
+                type HandleOfNode;
+
+                #[cxx_instance(Handle<HandleOfNode>)]
+                type HandleOfHandleOfNode;
+
+                #[cxx_instance(Pair<HandleOfNode, HandleOfHandleOfNode>)]
+                type Entry;
+
+                fn make_handle(value: usize) -> UniquePtr<HandleOfNode>;
+                fn nested_value(entry: &Entry) -> usize;
+                fn make_entry(value: usize) -> UniquePtr<Entry>;
+                fn take_entry(entry: UniquePtr<Entry>) -> usize;
+            }
+        }
+    });
+    test.write_file(
+        "include.h",
+        indoc! {"
+            #pragma once
+            #include <cstddef>
+            #include <memory>
+            #include <utility>
+            namespace demo {
+            class Node {
+            public:
+              explicit Node(size_t value) : n(value) {}
+              size_t n;
+            };
+            template <typename T>
+            class Handle {
+            public:
+              explicit Handle(T inner) : value(std::move(inner)) {}
+              T value;
+            };
+            template <typename K, typename V>
+            struct Pair {
+              K key;
+              V value;
+            };
+            std::unique_ptr<Handle<Node>> make_handle(size_t value);
+            size_t nested_value(const Pair<Handle<Node>, Handle<Handle<Node>>> &entry);
+            std::unique_ptr<Pair<Handle<Node>, Handle<Handle<Node>>>> make_entry(size_t value);
+            size_t take_entry(std::unique_ptr<Pair<Handle<Node>, Handle<Handle<Node>>>> entry);
+            } // namespace demo
+        "},
+    );
+    test.compile().assert_success();
+}

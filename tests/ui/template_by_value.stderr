@@ -1,0 +1,17 @@
+error: needs a cxx::ExternType impl in order to be used as an argument of `take` or return value of `make`
+  --> tests/ui/template_by_value.rs:10:9
+   |
+10 |         type NodeHandle;
+   |         ^^^^^^^^^^^^^^^
+
+error: passing opaque C++ type by value is not supported
+  --> tests/ui/template_by_value.rs:12:17
+   |
+12 |         fn take(handle: NodeHandle);
+   |                 ^^^^^^^^^^^^^^^^^^
+
+error: returning opaque C++ type by value is not supported
+  --> tests/ui/template_by_value.rs:13:29
+   |
+13 |         fn make() -> Result<NodeHandle>;
+   |                             ^^^^^^^^^^

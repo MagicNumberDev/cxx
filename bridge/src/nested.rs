@@ -151,6 +151,8 @@ mod tests {
             bounds: Vec::new(),
             semi_token: Token![;](Span::call_site()),
             trusted: false,
+            template: None,
+            instance: None,
         })
     }
 }

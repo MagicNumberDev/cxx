@@ -1,0 +1,5 @@
+error: member functions on a template instance are not supported yet; use a free function that takes the instance as an argument
+  --> tests/ui/template_receiver.rs:12:22
+   |
+12 |         fn get(self: &NodeHandle) -> u32;
+   |                      ^^^^^^^^^^^

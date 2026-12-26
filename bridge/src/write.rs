@@ -60,8 +60,11 @@ fn write_macros(out: &mut OutFile, apis: &[Api]) {
 }
 
 fn write_forward_declarations(out: &mut OutFile, apis: &[Api]) {
+    // Neither a template nor an instance of one is known to the user's headers
+    // under its Rust name, so neither has a name to declare here.
     let needs_forward_declaration = |api: &&Api| match api {
-        Api::Struct(_) | Api::CxxType(_) | Api::RustType(_) => true,
+        Api::Struct(_) | Api::RustType(_) => true,
+        Api::CxxType(ety) => ety.template.is_none() && ety.instance.is_none(),
         Api::Enum(enm) => !out.types.cxx.contains(&enm.name.rust),
         _ => false,
     };
@@ -577,7 +580,10 @@ fn check_trivial_extern_type(out: &mut OutFile, alias: &TypeAlias, reasons: &[Tr
     //    + struct rust::IsRelocatable<MyType> : std::true_type {};
     //
 
-    let id = alias.name.to_fully_qualified();
+    let id = match out.types.instance_index.get(&alias.name.rust) {
+        Some(&index) => out.types.instances[index].to_fully_qualified(&out.types.instances),
+        None => alias.name.to_fully_qualified(),
+    };
     out.builtin.relocatable = true;
 
     let mut rust_type_ok = true;
@@ -1420,7 +1426,10 @@ fn write_type_to_generic_writer(out: &mut impl InfallibleWrite, ty: &Type, types
     match ty {
         Type::Ident(ident) => match Atom::from(&ident.rust) {
             Some(atom) => write_atom(out, atom),
-            None => write!(out, "{}", types.resolve(ident).name.to_fully_qualified()),
+            None => match types.instance_to_fully_qualified(&ident.rust) {
+                Some(instance) => write!(out, "{}", instance),
+                None => write!(out, "{}", types.resolve(ident).name.to_fully_qualified()),
+            },
         },
         Type::RustBox(ty) => {
             write!(out, "::rust::Box<");
@@ -1807,7 +1816,7 @@ fn write_unique_ptr_common(out: &mut OutFile, ty: &Type) {
     out.pragma.missing_declarations = true;
 
     let inner = stringify_type(ty, out.types);
-    let instance = mangle::typename(ty, &out.types.resolutions)
+    let instance = mangle::typename(ty, &out.types.type_names())
         .expect("unexpected UniquePtr generic parameter allowed through by syntax/check.rs");
 
     // Some aliases are to opaque types; some are to trivial types. We can't

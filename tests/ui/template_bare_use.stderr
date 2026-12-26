@@ -1,0 +1,5 @@
+error: `Handle` is a template rather than a type; name an instance of it with #[cxx_instance(Handle<...>)]
+  --> tests/ui/template_bare_use.rs:12:29
+   |
+12 |         fn inspect(handle: &Handle);
+   |                             ^^^^^^

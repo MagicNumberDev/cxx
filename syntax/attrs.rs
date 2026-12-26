@@ -2,6 +2,7 @@ use crate::syntax::cfg::CfgExpr;
 use crate::syntax::namespace::Namespace;
 use crate::syntax::report::Errors;
 use crate::syntax::repr::Repr;
+use crate::syntax::template::{Template, TemplateInstance};
 use crate::syntax::{Derive, Doc, ForeignName, cfg};
 use proc_macro2::Ident;
 use syn::parse::ParseStream;
@@ -36,6 +37,9 @@ pub(crate) struct Parser<'a> {
     pub cxx_name: Option<&'a mut Option<ForeignName>>,
     pub rust_name: Option<&'a mut Option<Ident>>,
     pub self_type: Option<&'a mut Option<Ident>>,
+    // Only honored on types declared in an extern "C++" block.
+    pub template: Option<&'a mut bool>,
+    pub instance: Option<&'a mut Option<TemplateInstance>>,
     pub ignore_unrecognized: bool,
 
     // Suppress clippy needless_update lint ("struct update has no effect, all
@@ -148,6 +152,32 @@ pub(crate) fn parse(cx: &mut Errors, attrs: Vec<Attribute>, mut parser: Parser) 
                 Ok(attr) => {
                     if let Some(self_type) = &mut parser.self_type {
                         **self_type = Some(attr);
+                        continue;
+                    }
+                }
+                Err(err) => {
+                    cx.push(err);
+                    break;
+                }
+            }
+        } else if attr_path.is_ident("cxx_template") {
+            match Template::parse_attribute(&attr.meta) {
+                Ok(()) => {
+                    if let Some(template) = &mut parser.template {
+                        **template = true;
+                        continue;
+                    }
+                }
+                Err(err) => {
+                    cx.push(err);
+                    break;
+                }
+            }
+        } else if attr_path.is_ident("cxx_instance") {
+            match TemplateInstance::parse_attribute(&attr.meta) {
+                Ok(instance) => {
+                    if let Some(parser_instance) = &mut parser.instance {
+                        **parser_instance = Some(instance);
                         continue;
                     }
                 }

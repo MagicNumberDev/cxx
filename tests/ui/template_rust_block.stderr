@@ -1,0 +1,5 @@
+error: templates can only be declared in an extern "C++" block
+ --> tests/ui/template_rust_block.rs:5:9
+  |
+5 |         type Handle<T>;
+  |         ^^^^^^^^^^^

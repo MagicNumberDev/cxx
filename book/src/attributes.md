@@ -100,3 +100,66 @@ mod ffi {
     }
 }
 ```
+
+## cxx\_template, cxx\_instance
+
+A type in a bridge names exactly one C++ type, so a class template cannot be
+declared as one. Instead, declare the template to say how many type parameters
+it takes, and give a name to each instance of it that the bridge uses.
+
+```rust,noplayground
+#[cxx::bridge(namespace = "demo")]
+mod ffi {
+    unsafe extern "C++" {
+        include!("demo/types.hpp");
+
+        type Node;
+
+        #[cxx_template]
+        type Handle<T>;
+
+        #[cxx_instance(Handle<Node>)]
+        type NodeHandle;
+
+        fn inspect(handle: &NodeHandle) -> u32;
+        fn make_handle() -> UniquePtr<NodeHandle>;
+    }
+}
+```
+
+`NodeHandle` is a local Rust name for the C++ type `demo::Handle<demo::Node>`.
+The header does not need to declare anything under that name: the generated C++
+spells the type as the template expression, and it is the C++ compiler that
+checks that the instance exists. A `#[cxx_template]` declaration on its own
+introduces no type, so `Handle` cannot be used where a type is expected.
+
+An instance is an opaque C++ type like any other: it can be borrowed, pinned,
+and owned through `UniquePtr`. Instances may be arguments of other instances,
+as in `#[cxx_instance(Handle<Handle<Node>>)]`. Only types can be template
+arguments, and only instances can cross the bridge: an instance cannot be
+passed by value, have member functions called on it, or be held in a
+`SharedPtr`, `WeakPtr` or `CxxVector`.
+
+An instance is identified by the C++ names of its template and its arguments,
+not by the local names, so another bridge module can refer to it under names
+of its own. It declares the template and the instance again, and names the
+type introduced by the first module as the target of the declaration:
+
+```rust,noplayground
+#[cxx::bridge(namespace = "demo")]
+mod other {
+    unsafe extern "C++" {
+        include!("demo/types.hpp");
+
+        #[cxx_name = "Node"]
+        type Element;
+
+        #[cxx_name = "Handle"]
+        #[cxx_template]
+        type Holder<T>;
+
+        #[cxx_instance(Holder<Element>)]
+        type NodeHolder = crate::ffi::NodeHandle;
+    }
+}
+```

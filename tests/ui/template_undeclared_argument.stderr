@@ -1,0 +1,5 @@
+error: unsupported type: Missing
+ --> tests/ui/template_undeclared_argument.rs:7:31
+  |
+7 |         #[cxx_instance(Handle<Missing>)]
+  |                               ^^^^^^^

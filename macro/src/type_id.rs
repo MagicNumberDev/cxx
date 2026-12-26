@@ -42,3 +42,20 @@ pub(crate) fn expand(krate: Crate, arg: QualifiedName) -> TokenStream {
 
     quote! { (#(#ids,)*) }
 }
+
+// "demo::Handle<demo::Node>" =>
+//     `((d, e, m, o, (), H, a, n, d, l, e), [(); 1], ((d, e, m, o, (), N, o, d, e),))`
+//
+// The template's name, the number of arguments and one entry per argument make
+// up the identity of an instance. No name has that shape, so an instance can
+// never be mistaken for a plain type or for an instance of anything else.
+pub(crate) fn expand_instance(template: TokenStream, args: Vec<TokenStream>) -> TokenStream {
+    let arity = args.len();
+    quote! { (#template, [(); #arity], (#(#args,)*)) }
+}
+
+// A named type in template argument position, told apart from a nested
+// instance by its single element.
+pub(crate) fn expand_argument(named: TokenStream) -> TokenStream {
+    quote! { (#named,) }
+}

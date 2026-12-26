@@ -1,0 +1,5 @@
+error: the instance `::demo::Handle< ::demo::Node>` is already named `NodeHandle`
+  --> tests/ui/template_duplicate.rs:13:14
+   |
+13 |         type NodeHandleAgain;
+   |              ^^^^^^^^^^^^^^^

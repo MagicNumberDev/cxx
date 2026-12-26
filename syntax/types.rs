@@ -5,8 +5,9 @@ use crate::syntax::instantiate::ImplKey;
 use crate::syntax::map::{OrderedMap, UnorderedMap};
 use crate::syntax::query::TypeQuery;
 use crate::syntax::report::Errors;
-use crate::syntax::resolve::Resolution;
+use crate::syntax::resolve::{Resolution, TypeNames};
 use crate::syntax::set::UnorderedSet;
+use crate::syntax::template::{self, Instance};
 use crate::syntax::trivial::{self, TrivialReason};
 use crate::syntax::unpin::{self, UnpinReason};
 use crate::syntax::visit::{self, Visit};
@@ -34,6 +35,13 @@ pub(crate) struct Types<'a> {
     pub associated_fn: UnorderedMap<&'a Ident, Vec<&'a ExternFn>>,
     pub struct_improper_ctypes: UnorderedSet<&'a Ident>,
     pub toposorted_structs: Vec<&'a Struct>,
+    /// `#[cxx_template]` declarations by the Rust name of the template.
+    pub templates: UnorderedMap<&'a Ident, &'a ExternType>,
+    /// Resolved `#[cxx_instance(...)]` template expressions.
+    pub instances: Vec<Instance<'a>>,
+    /// Index into `instances` for each `#[cxx_instance(...)]` declaration, by
+    /// the Rust name it introduces.
+    pub instance_index: UnorderedMap<&'a Ident, usize>,
 }
 
 pub(crate) struct ConditionalImpl<'a> {
@@ -56,6 +64,7 @@ impl<'a> Types<'a> {
         let mut impls = OrderedMap::new();
         let mut resolutions = UnorderedMap::new();
         let mut associated_fn = UnorderedMap::new();
+        let mut templates = UnorderedMap::new();
         let struct_improper_ctypes = UnorderedSet::new();
         let toposorted_structs = Vec::new();
 
@@ -151,6 +160,16 @@ impl<'a> Types<'a> {
                     enums.insert(ident, enm);
                     add_resolution(&enm.name, &enm.attrs, &enm.generics);
                 }
+                Api::CxxType(ety) if ety.template.is_some() => {
+                    // A template is not a type of its own. Only its instances
+                    // are usable, and they are resolved below once every name
+                    // has been collected.
+                    let ident = &ety.name.rust;
+                    if !type_names.insert(ident) {
+                        duplicate_name(cx, ety, ItemName::Type(ident));
+                    }
+                    templates.insert(ident, ety);
+                }
                 Api::CxxType(ety) => {
                     let ident = &ety.name.rust;
                     if !type_names.insert(ident)
@@ -213,9 +232,17 @@ impl<'a> Types<'a> {
             }
         }
 
+        let (instances, instance_index) =
+            template::resolve_instances(cx, apis, &templates, &resolutions, &rust);
+        let type_names = TypeNames {
+            resolutions: &resolutions,
+            instances: &instances,
+            instance_index: &instance_index,
+        };
+
         for api in apis {
             if let Api::Impl(imp) = api
-                && let Some(key) = imp.ty.impl_key(&resolutions)
+                && let Some(key) = imp.ty.impl_key(&type_names)
             {
                 impls.insert(key, ConditionalImpl::from(imp));
             }
@@ -233,7 +260,7 @@ impl<'a> Types<'a> {
             &cxx,
             &aliases,
             &impls,
-            &resolutions,
+            &type_names,
         );
 
         let required_unpin =
@@ -254,12 +281,15 @@ impl<'a> Types<'a> {
             associated_fn,
             struct_improper_ctypes,
             toposorted_structs,
+            templates,
+            instances,
+            instance_index,
         };
 
         types.toposorted_structs = toposort::sort(cx, apis, &types);
 
         for (ty, cfg) in &types.all {
-            let Some(impl_key) = ty.impl_key(&types.resolutions) else {
+            let Some(impl_key) = ty.impl_key(&types.type_names()) else {
                 continue;
             };
             if impl_key.is_implicit_impl_ok(&types) {

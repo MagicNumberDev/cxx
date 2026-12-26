@@ -179,3 +179,211 @@ fn test_vec_of_box() {
     assert!(rs.contains("__return: *mut ::cxx::private::RustVec<::cxx::alloc::boxed::Box<R>>"));
     assert!(rs.contains("fn __foo() -> ::cxx::alloc::vec::Vec<::cxx::alloc::boxed::Box<R>>"));
 }
+
+/// A named instance is an opaque C++ type. Its identity, and the link symbols
+/// of the generic instantiations pertaining to it, come from the template
+/// expression rather than from the local Rust name.
+#[test]
+fn test_template_instance() {
+    let rs = bridge(quote! {
+        mod ffi {
+            unsafe extern "C++" {
+                #[cxx_template]
+                type Handle<T>;
+
+                #[cxx_template]
+                type Pair<T, U>;
+
+                type Node;
+
+                #[cxx_instance(Handle<Node>)]
+                type NodeHandle;
+
+                #[cxx_instance(Pair<Node, Handle<Node>>)]
+                type NodeEntry;
+
+                #[cxx_instance(Pair<Handle<Node>, Node>)]
+                type ReverseEntry;
+
+                fn make_handle() -> UniquePtr<NodeHandle>;
+                fn take_entry(entry: UniquePtr<NodeEntry>);
+                fn take_reverse_entry(entry: UniquePtr<ReverseEntry>);
+            }
+        }
+    });
+
+    // Discard whitespace and trailing commas so that the assertions do not
+    // depend on formatting.
+    let rs: String = rs
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect::<String>()
+        .replace(",)", ")");
+
+    // A template is not a type of its own...
+    assert!(!rs.contains("structHandle"));
+    assert!(!rs.contains("structPair"));
+    assert!(!rs.contains("forHandle"));
+    assert!(!rs.contains("forPair"));
+
+    // ...while each instance is an ordinary opaque C++ type locally.
+    let opaque = "{_private:::cxx::private::Opaque,}";
+    assert!(rs.contains(&format!("pubstructNodeHandle{opaque}")));
+    assert!(rs.contains(&format!("pubstructNodeEntry{opaque}")));
+    assert!(rs.contains(&format!("pubstructReverseEntry{opaque}")));
+
+    // The identity of an instance is the template expression. Its type-level
+    // form spells out the template's name, the number of arguments, and each
+    // argument.
+    let node = "(::cxx::N,::cxx::o,::cxx::d,::cxx::e)";
+    let named = format!("({node})");
+    let handle =
+        format!("((::cxx::H,::cxx::a,::cxx::n,::cxx::d,::cxx::l,::cxx::e),[();1usize],({named}))");
+    let pair = "(::cxx::P,::cxx::a,::cxx::i,::cxx::r)";
+    assert!(rs.contains(&format!("typeId={handle};")));
+    assert!(rs.contains(&format!("typeId=({pair},[();2usize],({named},{handle}));")));
+    assert!(rs.contains(&format!("typeId=({pair},[();2usize],({handle},{named}));")));
+
+    // The same holds for the link symbols of generic instantiations. Instances
+    // that differ only in the order of their arguments stay distinct.
+    let handle = "cxxbridge1$unique_ptr$Handle$cxxbridge1$n$1$Node$";
+    let entry =
+        "cxxbridge1$unique_ptr$Pair$cxxbridge1$n$1$Node$cxxbridge1$t$5$Handle$cxxbridge1$n$1$Node$";
+    let reverse =
+        "cxxbridge1$unique_ptr$Pair$cxxbridge1$t$5$Handle$cxxbridge1$n$1$Node$cxxbridge1$n$1$Node$";
+    for symbol in [handle, entry, reverse] {
+        for operation in ["null", "raw", "get", "release", "drop"] {
+            assert!(
+                rs.contains(&format!("link_name=\"{symbol}{operation}\"")),
+                "{symbol}"
+            );
+        }
+    }
+
+    assert!(rs.contains("UniquePtrTargetforNodeHandle{"));
+    assert!(rs.contains("UniquePtrTargetforNodeEntry{"));
+    assert!(rs.contains("UniquePtrTargetforReverseEntry{"));
+}
+
+/// The cfg attributes of a template instance are kept on everything generated
+/// for it, so that rustc drops the instance together with its uses.
+#[test]
+fn test_template_instance_cfg() {
+    let rs = bridge(quote! {
+        mod ffi {
+            unsafe extern "C++" {
+                #[cfg(feature = "has_templates")]
+                #[cxx_template]
+                type Handle<T>;
+
+                type Node;
+
+                #[cfg(feature = "has_templates")]
+                #[cxx_instance(Handle<Node>)]
+                type NodeHandle;
+
+                #[cfg(feature = "has_templates")]
+                fn make_handle() -> UniquePtr<NodeHandle>;
+
+                fn node() -> UniquePtr<Node>;
+            }
+        }
+    });
+
+    // Discard whitespace so that the assertions do not depend on formatting.
+    let rs: String = rs.chars().filter(|c| !c.is_whitespace()).collect();
+
+    let cfg = "#[cfg(feature=\"has_templates\")]";
+    for item in [
+        "#[repr(C)]pubstructNodeHandle{",
+        "#[automatically_derived]unsafeimpl::cxx::ExternTypeforNodeHandle{",
+        "pubfnmake_handle()",
+        "#[automatically_derived]unsafeimpl::cxx::memory::UniquePtrTargetforNodeHandle{",
+    ] {
+        assert!(rs.contains(&format!("{cfg}{item}")), "{item}");
+    }
+
+    // Types that have nothing to do with the instance are left alone.
+    assert!(rs.contains("pubstructNode{"));
+    assert!(rs.contains("pubfnnode()"));
+    assert!(rs.contains("unsafeimpl::cxx::memory::UniquePtrTargetforNode{"));
+}
+
+/// Templates and arguments that share a name but live in different namespaces
+/// are different templates and different types. Both make their way into the
+/// identity of an instance, so that the instances stay apart.
+#[test]
+fn test_template_instance_namespaces() {
+    let rs = bridge(quote! {
+        mod ffi {
+            unsafe extern "C++" {
+                #[namespace = "a"]
+                type Node;
+
+                #[namespace = "b"]
+                #[cxx_name = "Node"]
+                type OtherNode;
+
+                #[namespace = "a"]
+                #[cxx_template]
+                type Handle<T>;
+
+                #[namespace = "b"]
+                #[cxx_name = "Handle"]
+                #[cxx_template]
+                type OtherHandle<T>;
+
+                #[cxx_instance(Handle<Node>)]
+                type HandleOfNode;
+
+                #[cxx_instance(Handle<OtherNode>)]
+                type HandleOfOtherNode;
+
+                #[cxx_instance(OtherHandle<OtherNode>)]
+                type OtherHandleOfOtherNode;
+
+                fn make_handle() -> UniquePtr<HandleOfNode>;
+                fn make_handle_of_other_node() -> UniquePtr<HandleOfOtherNode>;
+                fn make_other_handle() -> UniquePtr<OtherHandleOfOtherNode>;
+            }
+        }
+    });
+
+    // Discard whitespace and trailing commas so that the assertions do not
+    // depend on formatting.
+    let rs: String = rs
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect::<String>()
+        .replace(",)", ")");
+
+    // The identity of an instance records the namespace of the template and
+    // of each of its arguments.
+    let node = "(::cxx::a,(),::cxx::N,::cxx::o,::cxx::d,::cxx::e)";
+    let other_node = "(::cxx::b,(),::cxx::N,::cxx::o,::cxx::d,::cxx::e)";
+    let handle = "(::cxx::a,(),::cxx::H,::cxx::a,::cxx::n,::cxx::d,::cxx::l,::cxx::e)";
+    let other_handle = "(::cxx::b,(),::cxx::H,::cxx::a,::cxx::n,::cxx::d,::cxx::l,::cxx::e)";
+    for (template, argument) in [
+        (&handle, &node),
+        (&handle, &other_node),
+        (&other_handle, &other_node),
+    ] {
+        assert!(
+            rs.contains(&format!("typeId=({template},[();1usize],(({argument})));")),
+            "{template}<{argument}>"
+        );
+    }
+
+    // The same holds for the link symbols of the generic instantiations.
+    let handle = "cxxbridge1$unique_ptr$a$Handle$cxxbridge1$n$2$a$Node$";
+    let handle_of_other_node = "cxxbridge1$unique_ptr$a$Handle$cxxbridge1$n$2$b$Node$";
+    let other_handle = "cxxbridge1$unique_ptr$b$Handle$cxxbridge1$n$2$b$Node$";
+    for symbol in [handle, handle_of_other_node, other_handle] {
+        for operation in ["null", "raw", "get", "release", "drop"] {
+            assert!(
+                rs.contains(&format!("link_name=\"{symbol}{operation}\"")),
+                "{symbol}"
+            );
+        }
+    }
+}

@@ -6,7 +6,7 @@ use std::fmt::{self, Display, Write};
 
 // A mangled symbol consisting of segments separated by '$'.
 // Example: cxxbridge1$string$new
-#[derive(Eq, Hash, PartialEq)]
+#[derive(Clone, Eq, Hash, PartialEq)]
 pub(crate) struct Symbol(String);
 
 impl Display for Symbol {
@@ -22,7 +22,7 @@ impl ToTokens for Symbol {
 }
 
 impl Symbol {
-    fn push(&mut self, segment: &dyn Display) {
+    pub(crate) fn push(&mut self, segment: &dyn Display) {
         let len_before = self.0.len();
         if !self.0.is_empty() {
             self.0.push('$');

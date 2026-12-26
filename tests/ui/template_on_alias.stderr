@@ -1,0 +1,5 @@
+error: #[cxx_template] is not supported on a type alias
+ --> tests/ui/template_on_alias.rs:7:9
+  |
+7 |         type Alias = crate::outside::Alias;
+  |         ^^^^^^^^^^

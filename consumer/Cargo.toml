@@ -1,0 +1,15 @@
+# An independent consumer of this fork's cxx and cxx-build. It is deliberately
+# not a member of the workspace: it builds the way a downstream crate would.
+[package]
+name = "cxx-extension-consumer"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+cxx = { path = ".." }
+
+[build-dependencies]
+cxx-build = { path = "../bridge/build" }

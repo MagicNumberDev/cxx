@@ -751,3 +751,26 @@ fn r_try_return_mutsliceu8(slice: &mut [u8]) -> Result<&mut [u8], Error> {
 fn r_aliased_function(x: i32) -> String {
     x.to_string()
 }
+
+// The instance declared in `module::templates`, reached from another file. The
+// alias is checked to have the identity written in its #[cxx_instance]. An
+// instance is identified by the C++ names of its template and arguments, so
+// the local names here may all differ from the ones over there.
+#[cxx::bridge(namespace = "tests")]
+pub mod templates_ref {
+    unsafe extern "C++" {
+        include!("tests/ffi/tests.h");
+
+        #[cxx_name = "C"]
+        type Node = crate::ffi::C;
+
+        #[cxx_name = "Handle"]
+        #[cxx_template]
+        type HandleRef<T>;
+
+        #[cxx_instance(HandleRef<Node>)]
+        type HandleOfNode = crate::module::templates::HandleOfNode;
+
+        fn c_template_handle_value_ref(handle: &HandleOfNode) -> usize;
+    }
+}

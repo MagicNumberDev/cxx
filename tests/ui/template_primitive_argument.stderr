@@ -1,0 +1,5 @@
+error: primitive type `u32` is not supported as a template argument yet
+ --> tests/ui/template_primitive_argument.rs:7:31
+  |
+7 |         #[cxx_instance(Handle<u32>)]
+  |                               ^^^

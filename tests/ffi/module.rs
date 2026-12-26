@@ -90,3 +90,54 @@ pub mod ffi2 {
     impl UniquePtr<F> {}
     impl UniquePtr<G> {}
 }
+
+// Named instances of C++ class templates. `HandleOfNode` and friends are
+// local Rust names for `tests::Handle<tests::C>` and so on; the header has no
+// declaration under any of these names.
+#[cxx::bridge(namespace = "tests")]
+pub mod templates {
+    unsafe extern "C++" {
+        include!("tests/ffi/tests.h");
+
+        // The argument of the instances below. Its C++ name is what identifies
+        // the instance, so the local name may differ from the one in `ffi`.
+        #[cxx_name = "C"]
+        type Node = crate::ffi::C;
+
+        #[cxx_template]
+        type Handle<T>;
+
+        #[cxx_template]
+        type Pair<T, U>;
+
+        #[cxx_instance(Handle<Node>)]
+        type HandleOfNode;
+
+        #[cxx_instance(Handle<HandleOfNode>)]
+        type HandleOfHandleOfNode;
+
+        #[cxx_instance(Pair<HandleOfNode, HandleOfHandleOfNode>)]
+        type PairOfHandles;
+
+        fn c_template_live_handles() -> usize;
+        fn c_template_handle_value(handle: &HandleOfNode) -> usize;
+        fn c_template_handle_set(handle: Pin<&mut HandleOfNode>, value: usize) -> usize;
+        fn c_template_make_handle(value: usize) -> UniquePtr<HandleOfNode>;
+        fn c_template_take_handle(handle: UniquePtr<HandleOfNode>) -> usize;
+        fn c_template_nested_value(pair: &PairOfHandles) -> usize;
+        fn c_template_make_nested(value: usize) -> UniquePtr<PairOfHandles>;
+    }
+
+    extern "Rust" {
+        fn r_template_take_handle(handle: UniquePtr<HandleOfNode>) -> usize;
+        fn r_template_make_handle(value: usize) -> UniquePtr<HandleOfNode>;
+    }
+}
+
+pub fn r_template_take_handle(handle: cxx::UniquePtr<templates::HandleOfNode>) -> usize {
+    templates::c_template_handle_value(&handle)
+}
+
+pub fn r_template_make_handle(value: usize) -> cxx::UniquePtr<templates::HandleOfNode> {
+    templates::c_template_make_handle(value)
+}

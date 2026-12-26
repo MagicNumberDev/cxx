@@ -231,6 +231,44 @@ std::unique_ptr<E> c_return_opaque_ptr();
 E &c_return_opaque_mut_pin(E &e);
 std::unique_ptr<::F::F> c_return_ns_opaque_ptr();
 
+// A class template and a struct template, for exercising named instances of
+// templates in the bridge. `live` counts the instances of each specialization
+// that exist, so that tests can observe where ownership ends up.
+template <typename T>
+class Handle {
+public:
+  static size_t live;
+
+  explicit Handle(T inner) : value(std::move(inner)) { ++live; }
+  Handle(Handle &&other) noexcept : value(std::move(other.value)) { ++live; }
+  Handle(const Handle &other) = delete;
+  Handle &operator=(const Handle &other) = delete;
+  ~Handle() { --live; }
+
+  const T &get() const { return value; }
+  T &get() { return value; }
+
+private:
+  T value;
+};
+
+template <typename T> size_t Handle<T>::live = 0;
+
+template <typename K, typename V>
+struct Pair {
+  K key;
+  V value;
+};
+
+size_t c_template_live_handles();
+size_t c_template_handle_value(const Handle<C> &handle);
+size_t c_template_handle_value_ref(const Handle<C> &handle);
+size_t c_template_handle_set(Handle<C> &handle, size_t value);
+std::unique_ptr<Handle<C>> c_template_make_handle(size_t value);
+size_t c_template_take_handle(std::unique_ptr<Handle<C>> handle);
+size_t c_template_nested_value(const Pair<Handle<C>, Handle<Handle<C>>> &pair);
+std::unique_ptr<Pair<Handle<C>, Handle<Handle<C>>>> c_template_make_nested(size_t value);
+
 const std::vector<uint8_t> &c_lifetime_elision_fn(const C &c);
 rust::String cOverloadedFunction(int32_t x);
 rust::String cOverloadedFunction(rust::Str x);

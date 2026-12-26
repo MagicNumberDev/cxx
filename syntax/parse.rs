@@ -8,7 +8,8 @@ use crate::syntax::repr::Repr;
 use crate::syntax::{
     Api, Array, Derive, Doc, Enum, EnumRepr, ExternFn, ExternType, FnKind, ForeignName, Impl,
     Include, IncludeKind, Lang, Lifetimes, NamedType, Namespace, Pair, Ptr, Receiver, Ref,
-    Signature, SliceRef, Struct, Ty1, Type, TypeAlias, Var, Variant, attrs, error,
+    Signature, SliceRef, Struct, Template, TemplateInstance, Ty1, Type, TypeAlias, Var, Variant,
+    attrs, error,
 };
 use proc_macro2::{Delimiter, Group, Span, TokenStream, TokenTree};
 use quote::{format_ident, quote, quote_spanned};
@@ -434,7 +435,8 @@ fn parse_foreign_mod(
     }
 
     let mut types = items.iter().filter_map(|item| match item {
-        Api::CxxType(ety) | Api::RustType(ety) => Some(&ety.name),
+        Api::CxxType(ety) if ety.template.is_none() => Some(&ety.name),
+        Api::RustType(ety) => Some(&ety.name),
         Api::TypeAlias(alias) => Some(&alias.name),
         _ => None,
     });
@@ -487,6 +489,9 @@ fn parse_extern_type(
     let mut namespace = namespace.clone();
     let mut cxx_name = None;
     let mut rust_name = None;
+    let mut template = false;
+    let mut instance = None;
+    let ident = foreign_type.ident;
     let mut attrs = attrs.clone();
     attrs.extend(attrs::parse(
         cx,
@@ -498,14 +503,24 @@ fn parse_extern_type(
             namespace: Some(&mut namespace),
             cxx_name: Some(&mut cxx_name),
             rust_name: Some(&mut rust_name),
+            template: Some(&mut template),
+            instance: Some(&mut instance),
             ..Default::default()
         },
     ));
 
     let type_token = foreign_type.type_token;
     let visibility = visibility_pub(&foreign_type.vis, type_token.span);
-    let name = pair(namespace, &foreign_type.ident, cxx_name, rust_name);
-    let generics = extern_type_lifetimes(cx, foreign_type.generics);
+    let name = pair(namespace, &ident, cxx_name, rust_name);
+    let (template, instance, generics) = template_declaration(
+        cx,
+        lang,
+        type_token,
+        &ident,
+        template,
+        instance,
+        foreign_type.generics,
+    );
     let colon_token = None;
     let bounds = Vec::new();
     let semi_token = foreign_type.semi_token;
@@ -527,7 +542,101 @@ fn parse_extern_type(
         bounds,
         semi_token,
         trusted,
+        template,
+        instance,
     })
+}
+
+/// Interprets the `#[cxx_template]` and `#[cxx_instance(...)]` attributes of a
+/// type declared in an extern block, and collects its generic parameters
+/// accordingly: a template records its type parameters, while any other type
+/// records only its lifetimes.
+fn template_declaration(
+    cx: &mut Errors,
+    lang: Lang,
+    type_token: Token![type],
+    ident: &Ident,
+    template: bool,
+    mut instance: Option<TemplateInstance>,
+    generics: Generics,
+) -> (Option<Template>, Option<TemplateInstance>, Lifetimes) {
+    if lang == Lang::Rust {
+        if template || instance.is_some() {
+            cx.error(
+                quote!(#type_token #ident),
+                "templates can only be declared in an extern \"C++\" block",
+            );
+        }
+        // The type parameters of a template are nothing an ordinary type could
+        // make sense of either, so leave them undiagnosed.
+        let lifetimes = if template {
+            Lifetimes::default()
+        } else {
+            extern_type_lifetimes(cx, generics)
+        };
+        return (None, None, lifetimes);
+    }
+
+    if template && instance.is_some() {
+        if let Some(instance) = &instance {
+            cx.error(
+                &instance.template,
+                "a template declaration cannot also name a template instance",
+            );
+        }
+        instance = None;
+    }
+
+    if template {
+        let params = template_params(cx, &generics, ident);
+        (Some(Template { params }), instance, Lifetimes::default())
+    } else {
+        (None, instance, extern_type_lifetimes(cx, generics))
+    }
+}
+
+fn template_params(cx: &mut Errors, generics: &Generics, decl: &Ident) -> Vec<Ident> {
+    if let Some(where_clause) = &generics.where_clause {
+        cx.error(
+            where_clause,
+            "where-clause on a template declaration is not supported",
+        );
+    }
+
+    let mut params = Vec::new();
+    for pair in generics.params.pairs() {
+        let (param, _) = pair.into_tuple();
+        match param {
+            GenericParam::Lifetime(param) => {
+                let msg = "lifetime parameter on a template declaration is not supported yet";
+                cx.error(param, msg);
+            }
+            GenericParam::Type(param) => {
+                if param.colon_token.is_none() && param.default.is_none() {
+                    if params.contains(&param.ident) {
+                        cx.error(&param.ident, "duplicate template parameter");
+                    }
+                    params.push(param.ident.clone());
+                } else {
+                    let msg = "bounds and default values on a template parameter are not supported";
+                    cx.error(param, msg);
+                }
+            }
+            GenericParam::Const(param) => {
+                let msg = "non-type template parameter is not supported yet";
+                cx.error(param, msg);
+            }
+        }
+    }
+
+    if generics.params.is_empty() {
+        cx.error(
+            decl,
+            "a #[cxx_template] declaration requires at least one type parameter",
+        );
+    }
+
+    params
 }
 
 fn parse_extern_fn(
@@ -787,7 +896,15 @@ fn parse_extern_verbatim_type(
     let type_token: Token![type] = input.parse()?;
     let ident: Ident = input.parse()?;
     let generics: Generics = input.parse()?;
-    let lifetimes = extern_type_lifetimes(cx, generics);
+    // The type parameters of a template are counted, not rejected as unsupported.
+    let has_template_attr = unparsed_attrs
+        .iter()
+        .any(|attr| attr.path().is_ident("cxx_template"));
+    let lifetimes = if has_template_attr {
+        Lifetimes::default()
+    } else {
+        extern_type_lifetimes(cx, generics.clone())
+    };
     let lookahead = input.lookahead1();
     if lookahead.peek(Token![=]) {
         // type Alias = crate::path::to::Type;
@@ -812,7 +929,7 @@ fn parse_extern_verbatim_type(
             visibility,
             type_token,
             ident,
-            lifetimes,
+            generics,
             input,
             lang,
             trusted,
@@ -894,6 +1011,8 @@ fn parse_type_alias(
     let mut namespace = namespace.clone();
     let mut cxx_name = None;
     let mut rust_name = None;
+    let mut template = false;
+    let mut instance = None;
     let mut attrs = attrs.clone();
     attrs.extend(attrs::parse(
         cx,
@@ -905,6 +1024,8 @@ fn parse_type_alias(
             namespace: Some(&mut namespace),
             cxx_name: Some(&mut cxx_name),
             rust_name: Some(&mut rust_name),
+            template: Some(&mut template),
+            instance: Some(&mut instance),
             ..Default::default()
         },
     ));
@@ -913,6 +1034,13 @@ fn parse_type_alias(
         let span = quote!(#type_token #semi_token);
         let msg = "type alias in extern \"Rust\" block is not supported";
         return Err(Error::new_spanned(span, msg));
+    }
+
+    if template {
+        cx.error(
+            quote!(#type_token #ident),
+            "#[cxx_template] is not supported on a type alias",
+        );
     }
 
     let visibility = visibility_pub(&visibility, type_token.span);
@@ -930,6 +1058,7 @@ fn parse_type_alias(
         eq_token,
         ty,
         semi_token,
+        instance,
     }))
 }
 
@@ -939,7 +1068,7 @@ fn parse_extern_type_bounded(
     visibility: Visibility,
     type_token: Token![type],
     ident: Ident,
-    generics: Lifetimes,
+    generics: Generics,
     input: ParseStream,
     lang: Lang,
     trusted: bool,
@@ -990,6 +1119,8 @@ fn parse_extern_type_bounded(
     let mut namespace = namespace.clone();
     let mut cxx_name = None;
     let mut rust_name = None;
+    let mut template = false;
+    let mut instance = None;
     let mut attrs = attrs.clone();
     attrs.extend(attrs::parse(
         cx,
@@ -1001,12 +1132,16 @@ fn parse_extern_type_bounded(
             namespace: Some(&mut namespace),
             cxx_name: Some(&mut cxx_name),
             rust_name: Some(&mut rust_name),
+            template: Some(&mut template),
+            instance: Some(&mut instance),
             ..Default::default()
         },
     ));
 
     let visibility = visibility_pub(&visibility, type_token.span);
     let name = pair(namespace, &ident, cxx_name, rust_name);
+    let (template, instance, generics) =
+        template_declaration(cx, lang, type_token, &ident, template, instance, generics);
 
     Ok(match lang {
         Lang::Cxx | Lang::CxxUnwind => Api::CxxType,
@@ -1025,6 +1160,8 @@ fn parse_extern_type_bounded(
         bounds,
         semi_token,
         trusted,
+        template,
+        instance,
     }))
 }
 

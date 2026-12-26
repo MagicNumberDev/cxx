@@ -116,8 +116,12 @@ pub(crate) fn concise_rust_name(ty: &Type) -> String {
 pub(crate) fn concise_cxx_name(ty: &Type, types: &Types) -> String {
     match ty {
         Type::Ident(named_type) => {
-            let res = types.resolve(&named_type.rust);
-            display_namespaced(res.name).to_string()
+            if let Some(instance) = types.instance_to_fully_qualified(&named_type.rust) {
+                instance
+            } else {
+                let res = types.resolve(&named_type.rust);
+                display_namespaced(res.name).to_string()
+            }
         }
         Type::RustBox(ty1) => {
             let inner = concise_cxx_name(&ty1.inner, types);

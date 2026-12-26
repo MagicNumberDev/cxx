@@ -83,6 +83,9 @@ impl Check<'_> {
 
 fn check_type_ident(cx: &mut Check, name: &NamedType) {
     let ident = &name.rust;
+    if check_not_template(cx, ident) {
+        return;
+    }
     if Atom::from(ident).is_none()
         && !cx.types.structs.contains_key(ident)
         && !cx.types.enums.contains_key(ident)
@@ -92,6 +95,33 @@ fn check_type_ident(cx: &mut Check, name: &NamedType) {
         let msg = format!("unsupported type: {}", ident);
         cx.error(ident, msg);
     }
+}
+
+// Reports that a template was used where a type is required. Returns whether
+// an error was reported.
+fn check_not_template(cx: &mut Check, ident: &Ident) -> bool {
+    if cx.types.templates.contains_key(ident) {
+        let msg = format!(
+            "`{0}` is a template rather than a type; name an instance of it with #[cxx_instance({0}<...>)]",
+            ident,
+        );
+        cx.error(ident, msg);
+        true
+    } else {
+        false
+    }
+}
+
+// Whether a smart pointer or container type may hold the given named type.
+fn check_instance_container(cx: &mut Check, ptr: &Ty1, what: &str) -> bool {
+    if let Type::Ident(ident) = &ptr.inner
+        && cx.types.instance_index.contains_key(&ident.rust)
+    {
+        let msg = format!("{} of a template instance is not supported yet", what);
+        cx.error(ptr, msg);
+        return false;
+    }
+    true
 }
 
 fn check_type_box(cx: &mut Check, ptr: &Ty1) {
@@ -163,6 +193,9 @@ fn check_type_unique_ptr(cx: &mut Check, ptr: &Ty1) {
 }
 
 fn check_type_shared_ptr(cx: &mut Check, ptr: &Ty1) {
+    if !check_instance_container(cx, ptr, "shared_ptr") {
+        return;
+    }
     if let Type::Ident(ident) = &ptr.inner {
         if cx.types.rust.contains(&ident.rust) {
             cx.error(ptr, "shared_ptr of a Rust type is not supported yet");
@@ -186,6 +219,9 @@ fn check_type_shared_ptr(cx: &mut Check, ptr: &Ty1) {
 }
 
 fn check_type_weak_ptr(cx: &mut Check, ptr: &Ty1) {
+    if !check_instance_container(cx, ptr, "weak_ptr") {
+        return;
+    }
     if let Type::Ident(ident) = &ptr.inner {
         if cx.types.rust.contains(&ident.rust) {
             cx.error(ptr, "weak_ptr of a Rust type is not supported yet");
@@ -209,6 +245,9 @@ fn check_type_weak_ptr(cx: &mut Check, ptr: &Ty1) {
 }
 
 fn check_type_cxx_vector(cx: &mut Check, ptr: &Ty1) {
+    if !check_instance_container(cx, ptr, "C++ vector") {
+        return;
+    }
     if let Type::Ident(ident) = &ptr.inner {
         if cx.types.rust.contains(&ident.rust) {
             cx.error(
@@ -507,6 +546,13 @@ fn check_api_fn(cx: &mut Check, efn: &ExternFn) {
                     mutability = mutability,
                 );
                 cx.error(span, msg);
+            } else if check_not_template(cx, &receiver.ty.rust) {
+                // Reported by check_not_template.
+            } else if cx.types.instance_index.contains_key(&receiver.ty.rust) {
+                cx.error(
+                    span,
+                    "member functions on a template instance are not supported yet; use a free function that takes the instance as an argument",
+                );
             } else if cx.types.enums.contains_key(&receiver.ty.rust) {
                 cx.error(
                     span,
@@ -533,7 +579,14 @@ fn check_api_fn(cx: &mut Check, efn: &ExternFn) {
             }
         }
         FnKind::Assoc(self_type) => {
-            if cx.types.enums.contains_key(self_type) {
+            if check_not_template(cx, self_type) {
+                // Reported by check_not_template.
+            } else if cx.types.instance_index.contains_key(self_type) {
+                cx.error(
+                    self_type,
+                    "associated functions on a template instance are not supported yet; use a free function that returns the instance",
+                );
+            } else if cx.types.enums.contains_key(self_type) {
                 cx.error(
                     self_type,
                     "unsupported self type; C++ does not allow member functions on enums",
