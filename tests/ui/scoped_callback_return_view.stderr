@@ -1,0 +1,5 @@
+error: a scoped native callback cannot return a borrow or view
+  --> tests/ui/scoped_callback_return_view.rs:13:22
+   |
+13 |         fn visit(cb: fn(CxxRef<A>) -> Outer<'static>);
+   |                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

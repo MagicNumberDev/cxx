@@ -974,6 +974,7 @@ fn write_cxx_function_shim<'a>(out: &mut OutFile<'a>, efn: &'a ExternFn) {
     out.next_section();
     out.set_namespace(&efn.name.namespace);
     out.begin_block(Block::ExternC);
+    let scoped = efn.sig.native_args.iter().any(NativeArg::is_scoped_codec);
     // The conversions run inside trycatch, so the bridge cannot be built
     // without exceptions. MSVC defines _CPPUNWIND when /EH is enabled, GCC and
     // Clang define __cpp_exceptions.
@@ -1047,6 +1048,9 @@ fn write_cxx_function_shim<'a>(out: &mut OutFile<'a>, efn: &'a ExternFn) {
         out.include.type_traits = true;
         let codec = native_return.codec.to_fully_qualified();
         let repr = stringify_type(efn.ret.as_ref().unwrap(), out.types);
+        if scoped {
+            write_codec_destruction_check(out, &codec);
+        }
         writeln!(
             out,
             "  static_assert(!::std::is_rvalue_reference<{}::Native>::value, \"Codec::Native may not be an rvalue reference\");",
@@ -1094,33 +1098,41 @@ fn write_cxx_function_shim<'a>(out: &mut OutFile<'a>, efn: &'a ExternFn) {
             "  static_assert(!::std::is_rvalue_reference<{}::Native>::value, \"Codec::Native may not be an rvalue reference\");",
             codec,
         );
-        if let Some(native_type) = &native_arg.native {
+        if scoped {
+            write_codec_destruction_check(out, &codec);
+        }
+        let native = if let Some(native_type) = &native_arg.native {
             let native = stringify_named_type(native_type, out.types);
             writeln!(
                 out,
                 "  static_assert(::std::is_same<{}::Native, {}>::value, \"Codec::Native must be the native argument type\");",
                 codec, native,
             );
+            native
+        } else {
+            format!("{codec}::Native")
+        };
+        writeln!(
+            out,
+            "  static_assert(::std::is_same<{codec}::Repr, {repr}>::value, \"Codec::Repr must be the bridge argument type\");",
+        );
+        if native_arg.is_scoped_codec() {
             writeln!(
                 out,
-                "  static_assert(::std::is_same<{}::Repr, {}>::value, \"Codec::Repr must be the bridge argument type\");",
-                codec, repr,
+                "  static_assert(::std::is_object<{codec}::Storage>::value && ::std::is_nothrow_destructible<{codec}::Storage>::value, \"Scoped codec Storage must be an object with nonthrowing destruction\");",
             );
             writeln!(
                 out,
-                "  static_assert(::std::is_convertible<decltype(+{}::lift), {} (*)({})>::value, \"Codec::lift must be Native(Repr)\");",
-                codec, native, repr,
+                "  static_assert(::std::is_convertible<decltype(+{codec}::prepare), {codec}::Storage (*)({repr})>::value, \"Scoped codec prepare must be Storage(Repr)\");",
+            );
+            writeln!(
+                out,
+                "  static_assert(::std::is_convertible<decltype(+{codec}::view), {native} (*)({codec}::Storage &)>::value, \"Scoped codec view must be Native(Storage &)\");",
             );
         } else {
             writeln!(
                 out,
-                "  static_assert(::std::is_same<{}::Repr, {}>::value, \"Codec::Repr must be the bridge argument type\");",
-                codec, repr,
-            );
-            writeln!(
-                out,
-                "  static_assert(::std::is_convertible<decltype(+{}::lift), {}::Native (*)({})>::value, \"Codec::lift must be Native(Repr)\");",
-                codec, codec, repr,
+                "  static_assert(::std::is_convertible<decltype(+{codec}::lift), {native} (*)({repr})>::value, \"Codec::lift must be Native(Repr)\");",
             );
         }
     }
@@ -1186,41 +1198,24 @@ fn write_cxx_function_shim<'a>(out: &mut OutFile<'a>, efn: &'a ExternFn) {
         writeln!(out, "::rust::repr::PtrLen throw$;");
         writeln!(out, "  ::rust::behavior::trycatch(");
         writeln!(out, "      [&] {{");
+        // Finish lowering and destroy every local view and owner before the
+        // return slot becomes live. Keep owning handles intact until commit.
+        let indent = if scoped && indirect_return {
+            write!(out, "        auto scoped$result = [&]() -> ");
+            write_type(out, efn.ret.as_ref().unwrap());
+            writeln!(out, " {{");
+            "          "
+        } else {
+            "        "
+        };
         if !efn.sig.native_args.is_empty() {
-            out.include.utility = true;
-            // Take over everything that moves out of Rust before the first
-            // conversion that can throw, so that no exception can skip a
-            // takeover and leak a raw pointer or bitcopied value.
-            for arg in &efn.args {
-                write_arg_takeover(out, arg);
-            }
-            for arg in &efn.args {
-                let Some(native_arg) = native_arg_for(efn, arg) else {
-                    continue;
-                };
-                write!(out, "        ");
-                if let Some(native_type) = &native_arg.native {
-                    write_named_type(out, native_type);
-                } else {
-                    write!(out, "{}::Native", native_arg.codec.to_fully_qualified());
-                }
-                let source = if arg_takeover_needed(&arg.ty, out.types) {
-                    format!("::std::move(arg${})", arg.name.cxx)
-                } else {
-                    arg.name.cxx.to_string()
-                };
-                writeln!(
-                    out,
-                    " native${} = {}::lift({});",
-                    arg.name.cxx,
-                    native_arg.codec.to_fully_qualified(),
-                    source,
-                );
-            }
+            write_codec_arguments(out, efn, scoped, indent);
         }
-        write!(out, "        ");
+        write!(out, "{indent}");
     }
-    if indirect_return {
+    if scoped && indirect_return {
+        write!(out, "return ");
+    } else if indirect_return {
         out.include.new = true;
         write!(out, "new (return$) ");
         write_indirect_return_type(out, efn.ret.as_ref().unwrap());
@@ -1316,6 +1311,23 @@ fn write_cxx_function_shim<'a>(out: &mut OutFile<'a>, efn: &'a ExternFn) {
     if efn.sig.native_return.is_some() {
         write!(out, ")");
     }
+    if scoped && indirect_return {
+        out.include.new = true;
+        writeln!(out, ";");
+        writeln!(out, "        }}();");
+        writeln!(
+            out,
+            "        static_assert(::std::is_nothrow_move_constructible<decltype(scoped$result)>::value && ::std::is_nothrow_destructible<decltype(scoped$result)>::value, \"Scoped codec requires nonthrowing return transfer and destruction\");",
+        );
+        // The slot points to uninitialized storage. As for typed union
+        // payloads, remove top-level const only from the placement address.
+        write!(
+            out,
+            "        ::new (const_cast<void *>(static_cast<const void *>(return$))) "
+        );
+        write_indirect_return_type(out, efn.ret.as_ref().unwrap());
+        write!(out, "(::std::move(scoped$result)");
+    }
     match &efn.ret {
         Some(Type::RustBox(_)) => write!(out, ".into_raw()"),
         Some(Type::UniquePtr(_)) => write!(out, ".release()"),
@@ -1351,6 +1363,74 @@ fn native_arg_for<'a>(efn: &'a ExternFn, arg: &Var) -> Option<&'a NativeArg> {
         .find(|native_arg| native_arg.name == arg.name.rust)
 }
 
+fn write_codec_destruction_check(out: &mut OutFile, codec: &str) {
+    writeln!(
+        out,
+        "  static_assert(::std::is_nothrow_destructible<{codec}::Native>::value, \"Scoped codec requires nonthrowing Native destruction\");",
+    );
+}
+
+fn write_codec_arguments(out: &mut OutFile, efn: &ExternFn, scoped: bool, indent: &str) {
+    out.include.utility = true;
+    // Rust has relinquished every transferred argument, including those
+    // without an adapter. No throwing conversion may skip a later takeover.
+    for arg in &efn.args {
+        if arg_takeover_needed(&arg.ty, out.types) {
+            write!(out, "{indent}");
+            write_arg_takeover(out, arg);
+            if scoped {
+                let name = &arg.name.cxx;
+                writeln!(
+                    out,
+                    "{indent}static_assert(::std::is_nothrow_move_constructible<decltype(arg${name})>::value && ::std::is_nothrow_destructible<decltype(arg${name})>::value, \"Scoped codec requires nonthrowing argument takeover and destruction\");",
+                );
+            }
+        }
+    }
+    // Prepare in declaration order. Any moves from prepare's return value
+    // (including on C++11) finish before the first view is formed.
+    for arg in &efn.args {
+        let Some(adapter) = native_arg_for(efn, arg) else {
+            continue;
+        };
+        let name = &arg.name.cxx;
+        let codec = adapter.codec.to_fully_qualified();
+        let source = if arg_takeover_needed(&arg.ty, out.types) {
+            format!("::std::move(arg${name})")
+        } else {
+            name.to_string()
+        };
+        if adapter.is_scoped_codec() {
+            writeln!(
+                out,
+                "{indent}{codec}::Storage storage${name} = {codec}::prepare({source});"
+            );
+        } else {
+            write!(out, "{indent}");
+            if let Some(native) = &adapter.native {
+                write_named_type(out, native);
+            } else {
+                write!(out, "{codec}::Native");
+            }
+            writeln!(out, " native${name} = {codec}::lift({source});");
+        }
+    }
+    // Each view borrows its final, unmoved local. They all outlive the call
+    // and lower, and unwind before any of the storage objects.
+    if scoped {
+        for arg in &efn.args {
+            if let Some(adapter) = native_arg_for(efn, arg).filter(|a| a.is_scoped_codec()) {
+                let name = &arg.name.cxx;
+                let codec = adapter.codec.to_fully_qualified();
+                writeln!(
+                    out,
+                    "{indent}{codec}::Native native${name} = {codec}::view(storage${name});"
+                );
+            }
+        }
+    }
+}
+
 // Whether the C++ shim must move this argument into a named owner before the
 // native call: the argument is an owning type, or is passed through the
 // indirect ABI as a value the Rust side has already given up.
@@ -1365,20 +1445,17 @@ fn write_arg_takeover(out: &mut OutFile, arg: &Var) {
     let name = &arg.name.cxx;
     match &arg.ty {
         Type::RustBox(_) => {
-            write!(out, "        ");
             write_type(out, &arg.ty);
             write!(out, " arg${} = ", name);
             write_type(out, &arg.ty);
             writeln!(out, "::from_raw({});", name);
         }
         Type::UniquePtr(_) => {
-            write!(out, "        ");
             write_type(out, &arg.ty);
             writeln!(out, " arg${}({});", name, name);
         }
         Type::RustVec(_) => {
             out.builtin.unsafe_bitcopy = true;
-            write!(out, "        ");
             write_type(out, &arg.ty);
             writeln!(out, " arg${}(::rust::unsafe_bitcopy, *{});", name, name);
         }
@@ -1386,17 +1463,16 @@ fn write_arg_takeover(out: &mut OutFile, arg: &Var) {
             out.builtin.unsafe_bitcopy = true;
             writeln!(
                 out,
-                "        ::rust::String arg${}(::rust::unsafe_bitcopy, *{});",
+                "::rust::String arg${}(::rust::unsafe_bitcopy, *{});",
                 name, name,
             );
         }
         ty if out.types.needs_indirect_abi(ty) => {
             out.include.utility = true;
-            write!(out, "        ");
             write_type(out, ty);
             writeln!(out, " arg${}(::std::move(*{}));", name, name);
         }
-        _ => {}
+        _ => unreachable!(),
     }
 }
 

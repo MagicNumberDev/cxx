@@ -1,5 +1,7 @@
 #pragma once
 #include <array>
+#include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <list>
 #include <map>
@@ -30,6 +32,35 @@ using Numbers = std::vector<std::optional<std::int32_t>>;
 using Pointers = std::vector<std::shared_ptr<std::int32_t>>;
 using PairArrays =
     std::list<std::pair<std::int32_t, std::array<std::uint16_t, 3>>>;
+
+inline std::unique_ptr<PairArrays> make_pairs() {
+  auto pairs = std::make_unique<PairArrays>();
+  pairs->emplace_back(71, std::array<std::uint16_t, 3>{5, 8, 13});
+  pairs->emplace_back(-19, std::array<std::uint16_t, 3>{21, 34, 55});
+  return pairs;
+}
+
+inline std::atomic<std::size_t> destroyed_pairs{0};
+inline std::size_t pair_drops() noexcept {
+  return destroyed_pairs.load(std::memory_order_relaxed);
+}
+
+// Transfer the allocation intact. Count only completed native destruction,
+// independent of temporary smart pointer objects created by the bridge.
+inline std::shared_ptr<PairArrays> share_pairs(std::unique_ptr<PairArrays> p) {
+  if (!p) {
+    return {};
+  }
+  return std::shared_ptr<PairArrays>(p.release(), [](PairArrays *pairs) noexcept {
+    delete pairs;
+    destroyed_pairs.fetch_add(1, std::memory_order_relaxed);
+  });
+}
+
+inline std::size_t pair_owners(const std::shared_ptr<PairArrays> &p) noexcept {
+  return static_cast<std::size_t>(p.use_count());
+}
+
 struct Store {
   std::map<std::int32_t, std::int32_t> weights{{7, 91}};
   Entries rows{2};

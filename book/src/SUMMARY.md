@@ -19,6 +19,8 @@
     - [extern "C++"](extern-c++.md)
     - [Shared types](shared.md)
     - [Attributes](attributes.md)
+    - [Native access and C++ inheritance](native-capabilities.md)
+    - [Codecs and callbacks](extension-codecs.md)
     - [Async functions](async.md)
     - [Error handling](binding/result.md)
 

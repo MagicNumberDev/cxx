@@ -125,6 +125,282 @@ fn native_reference_contracts() {
     }
 }
 
+fn check_borrow_signature(decl: &str, diagnostic: Option<&str>) {
+    let src = format!(
+        r#"#[cxx::bridge] mod ffi {{
+        struct View<'v> {{ text: &'v str }}
+        struct Outer<'o> {{ views: [View<'o>; 2] }}
+        struct Owned {{ text: String }}
+        unsafe extern "C++" {{
+            type A;
+            type B;
+            {decl}
+        }}
+    }}"#
+    );
+    match (
+        generate_header_and_cc(src.parse().unwrap(), &Opt::default()),
+        diagnostic,
+    ) {
+        (Ok(_), None) => {}
+        (Ok(_), Some(expected)) => panic!("accepted {decl}, expected {expected}"),
+        (Err(e), Some(expected)) => assert!(e.to_string().contains(expected), "{decl}: {e}"),
+        (Err(e), None) => panic!("{decl}: {e}"),
+    }
+}
+
+#[test]
+fn recursive_borrow_contracts() {
+    for ret in [
+        "&'a str",
+        "View<'a>",
+        "Result<View<'a>>",
+        "Outer<'a>",
+        "Vec<View<'a>>",
+    ] {
+        check_borrow_signature(
+            &format!("fn f<'a>(x: CxxRef<'a, A>) -> {ret};"),
+            Some("safe Rust borrow"),
+        );
+    }
+    check_borrow_signature(
+        "fn f<'a>(x: CxxRef<'a, A>, text: &'a str) -> Outer<'a>;",
+        Some("safe Rust borrow"),
+    );
+    check_borrow_signature(
+        "fn f(cb: fn(CxxRef<A>) -> Outer<'static>);",
+        Some("scoped native callback"),
+    );
+    check_borrow_signature("fn f(x: CxxRef<A>) -> Owned;", None);
+    check_borrow_signature("fn f<'a>(x: &'a A) -> View<'a>;", None);
+    check_borrow_signature("fn f(cb: fn(CxxRef<A>) -> Owned);", None);
+}
+
+#[test]
+fn native_projection_permissions() {
+    for decl in [
+        "fn f(x: CxxRef<A>) -> CxxMut<B>;",
+        "fn f<'a>(x: CxxRef<'a, A>) -> CxxMut<'a, B>;",
+        "fn f(self: CxxRef<A>) -> CxxMut<B>;",
+        "fn f<'a>(self: CxxRef<'a, A>) -> CxxMut<'a, B>;",
+        "fn f<'a>(self: &'a A) -> CxxMut<'a, B>;",
+        "unsafe fn f(self: CxxRef<A>) -> CxxMut<A>;",
+        "unsafe fn f(self: CxxRef<A>) -> CxxMut<i32>;",
+        "unsafe fn f<'a, 'b>(self: CxxRef<'a, A>) -> CxxMut<'b, B>;",
+        "unsafe fn f(x: CxxRef<A>) -> CxxMut<B>;",
+        "fn f(self: CxxRef<A>, other: CxxMut<B>) -> CxxMut<B>;",
+        "fn f<'a>(x: CxxRef<'a, A>, y: CxxMut<'a, B>) -> CxxMut<'a, B>;",
+        "fn f<'a>(self: CxxRef<'a, A>, y: CxxMut<'a, B>) -> CxxMut<'a, B>;",
+        "fn f<'a>(x: Outer<'a>, y: CxxMut<'a, B>) -> CxxMut<'a, B>;",
+    ] {
+        check_borrow_signature(decl, Some("matching input lifetime and access permission"));
+    }
+    for decl in [
+        "unsafe fn f(self: CxxRef<A>) -> CxxMut<B>;",
+        "unsafe fn f<'a>(self: &'a A) -> CxxMut<'a, B>;",
+        "fn f(x: CxxMut<A>) -> CxxMut<B>;",
+        "fn f(self: CxxMut<A>, other: CxxRef<B>) -> CxxMut<B>;",
+        "fn f<'a, 'b>(x: Outer<'b>, y: CxxMut<'a, B>) -> CxxMut<'a, B>;",
+        "fn f<'a, 'b>(x: CxxRef<'b, A>, y: CxxMut<'a, B>) -> CxxMut<'a, B>;",
+    ] {
+        check_borrow_signature(decl, None);
+    }
+}
+
+#[test]
+fn native_return_tracks_inner_and_receiver_lifetimes() {
+    for decl in [
+        "fn f<'a>(self: CxxMut<'a, A>, x: CxxRef<'a, B>) -> CxxMut<B>;",
+        "fn f<'a>(self: CxxMut<'a, A>, x: CxxRef<'a, B>) -> CxxMut<'a, B>;",
+        "fn f<'a>(self: Pin<&'a mut A>, x: CxxRef<'a, B>) -> CxxMut<B>;",
+        "fn f<'a, 'b>(x: CxxRef<'b, Outer<'a>>, y: CxxMut<'a, B>) -> CxxMut<'a, B>;",
+        "fn f<'a, 'b>(x: &'b Outer<'a>, y: CxxMut<'a, B>) -> CxxMut<'a, B>;",
+    ] {
+        check_borrow_signature(decl, Some("matching input lifetime and access permission"));
+    }
+    for decl in [
+        "fn f<'a, 'b>(self: CxxMut<'a, A>, x: CxxRef<'b, B>) -> CxxMut<B>;",
+        "fn f<'a, 'b>(self: Pin<&'a mut A>, x: CxxRef<'b, B>) -> CxxMut<B>;",
+        "fn f<'a, 'b>(x: CxxRef<'b, Outer<'b>>, y: CxxMut<'a, B>) -> CxxMut<'a, B>;",
+        "fn f(x: CxxMut<A>, cb: fn()) -> CxxMut<A>;",
+        "fn f(x: CxxMut<A>, cb: fn(u32) -> u32) -> CxxMut<A>;",
+        "fn f<'a>(x: CxxMut<'a, A>, cb: fn()) -> CxxMut<'a, A>;",
+    ] {
+        check_borrow_signature(decl, None);
+    }
+    // A callback is still not an owning codec argument.
+    check_borrow_signature(
+        "#[cxx_arg(name = cb, via = demo::Adapter)] fn f(cb: fn()) -> Result<()>;",
+        Some("requires an owning"),
+    );
+}
+
+#[test]
+fn codec_representations_are_owned_recursively() {
+    for decl in [
+        r#"#[cxx_return(via = "demo::Codec")] fn f<'a>(x: &'a A) -> Result<Outer<'a>>;"#,
+        r#"#[cxx_return(native = B, via = "demo::Codec")] fn f<'a>(x: &'a A) -> Result<Vec<View<'a>>>;"#,
+        r#"#[cxx_arg(name = "x", via = "demo::Codec")] fn f<'a>(x: Outer<'a>) -> Result<()>;"#,
+        r#"#[cxx_arg(name = "x", native = B, via = "demo::Codec")] fn f<'a>(x: Vec<View<'a>>) -> Result<()>;"#,
+        r#"type Alias = crate::Wrapper<&'static str>; #[cxx_return(via = "demo::Codec")] fn f() -> Result<UniquePtr<Alias>>;"#,
+    ] {
+        check_borrow_signature(decl, Some("requires an owning"));
+    }
+    check_borrow_signature(
+        r#"#[cxx_return(via = "demo::Codec")] fn f() -> Result<Owned>;"#,
+        None,
+    );
+}
+
+#[test]
+fn borrow_analysis_tracks_instantiations_and_aliases() {
+    // Visiting View<'b> first must not suppress the later View<'a>.
+    let pair = "struct Pair<'x, 'y> { first: View<'y>, second: View<'x> }";
+    let decl = "fn f<'a, 'b>(x: Pair<'a, 'b>, y: CxxMut<'a, B>) -> CxxMut<'a, B>;";
+    let src = format!(
+        r#"#[cxx::bridge] mod ffi {{
+        struct View<'v> {{ text: &'v str }}
+        {pair}
+        unsafe extern "C++" {{ type B; {decl} }}
+    }}"#
+    );
+    let Err(err) = generate_header_and_cc(src.parse().unwrap(), &Opt::default()) else {
+        panic!("missed second lifetime in {decl}");
+    };
+    assert!(err.to_string().contains("access permission"), "{err}");
+    for (path, expected) in [
+        ("Inner", Some("requires an owning")),
+        ("self::Inner", Some("requires an owning")),
+        ("crate::external::Inner", None),
+        ("super::Inner", None),
+        ("self::external::Inner", None),
+        ("::other::Inner", None),
+    ] {
+        let decl = format!(
+            r#"type Inner = crate::Wrapper<&'static str>; type Alias = {path};
+            #[cxx_return(via = "demo::Codec")] fn f() -> Result<UniquePtr<Alias>>;"#
+        );
+        check_borrow_signature(&decl, expected);
+    }
+    // A recursive field must not cause unbounded traversal or mask a sibling.
+    let src = r#"#[cxx::bridge] mod ffi {
+        struct Node<'a> { children: Vec<Node<'a>>, text: &'a str }
+        unsafe extern "C++" { type A; fn f<'a>(x: CxxRef<'a, A>) -> Node<'a>; }
+    }"#;
+    let Err(err) = generate_header_and_cc(src.parse().unwrap(), &Opt::default()) else {
+        panic!("missed borrow in recursive structure");
+    };
+    assert!(err.to_string().contains("safe Rust borrow"), "{err}");
+}
+
+#[test]
+fn scoped_codec_is_explicit() {
+    for (attr, scoped) in [
+        (r#"name = "x", via = "demo::OwnerCodec::CxxScoped""#, false),
+        ("name = x, via = demo::CxxScoped", false),
+        ("name = x, via = demo::OwnerCodec::CxxScoped, scoped", true),
+        (r#"name = "x", via = "demo::Adapter", scoped"#, true),
+        ("name = x, native = A, via = demo::Adapter, scoped", true),
+    ] {
+        let src = format!(
+            r#"#[cxx::bridge] mod ffi {{ unsafe extern "C++" {{
+            type A;
+            #[cxx_arg({attr})]
+            fn f(x: UniquePtr<A>) -> Result<u32>;
+        }} }}"#
+        );
+        let generated = generate_header_and_cc(src.parse().unwrap(), &Opt::default()).unwrap();
+        let cc = str::from_utf8(&generated.implementation).unwrap();
+        assert_eq!(cc.contains("::lift("), !scoped, "{attr}");
+        assert_eq!(cc.contains("::prepare("), scoped, "{attr}");
+        assert_eq!(cc.contains("::view("), scoped, "{attr}");
+    }
+    check_borrow_signature(
+        "#[cxx_arg(name = x, via = demo::CxxScoped)] fn f<'a>(x: UniquePtr<A>, s: &'a str) -> Result<View<'a>>;",
+        None,
+    );
+    check_borrow_signature(
+        "#[cxx_arg(name = x, via = demo::Adapter, scoped)] fn f<'a>(x: UniquePtr<A>, s: &'a str) -> Result<View<'a>>;",
+        Some("scoped codec cannot return"),
+    );
+}
+
+#[test]
+fn scoped_codec_flag_syntax() {
+    for (attr, message) in [
+        (
+            "cxx_return(via = demo::Adapter, scoped)",
+            "only supported on #[cxx_arg]",
+        ),
+        (
+            "cxx_arg(name = x, via = demo::Adapter, scoped, scoped)",
+            "duplicate `scoped`",
+        ),
+        (
+            "cxx_arg(name = x, via = demo::Adapter, scoped = true)",
+            "takes no value",
+        ),
+        (
+            "cxx_arg(name = x, scoped, via = demo::Adapter)",
+            "expected `via`",
+        ),
+        (
+            "cxx_arg(name = self, via = demo::Adapter, scoped)",
+            "cannot convert the receiver",
+        ),
+    ] {
+        check_borrow_signature(
+            &format!("#[{attr}] fn f(x: UniquePtr<A>) -> Result<u32>;"),
+            Some(message),
+        );
+    }
+}
+
+#[test]
+fn scoped_codec_storage_cannot_escape() {
+    let attr = "#[cxx_arg(name = owner, via = demo::OwnerCodec::CxxScoped, scoped)]";
+    for ret in [
+        "&'a str",
+        "Outer<'a>",
+        "Vec<View<'a>>",
+        "CxxStringView<'a>",
+        "CxxRef<'a, A>",
+        "Option<CxxRef<'a, A>>",
+    ] {
+        let decl = format!("{attr} fn f<'a>(other: &'a A, owner: UniquePtr<A>) -> Result<{ret}>;");
+        check_borrow_signature(&decl, Some("scoped codec cannot return"));
+    }
+    check_borrow_signature(
+        &format!("{attr} unsafe fn f<'a>(owner: UniquePtr<A>, other: &'a A) -> Result<Outer<'a>>;"),
+        Some("scoped codec cannot return"),
+    );
+    for ret in ["CxxRef<'a, A>", "CxxStringView<'a>", "Outer<'a>"] {
+        let decl = format!(
+            r#"{attr} #[cxx_return(via = "demo::Lower")]
+            fn f<'a>(owner: UniquePtr<A>, other: &'a A) -> Result<{ret}>;"#
+        );
+        check_borrow_signature(&decl, Some("requires an owning"));
+    }
+    check_borrow_signature(
+        &format!(
+            r#"{attr} #[cxx_return(via = "demo::Lower")]
+        fn f(owner: UniquePtr<A>) -> Result<Owned>;"#
+        ),
+        None,
+    );
+    check_borrow_signature(
+        r#"#[cxx_arg(name = "owner", via = "demo::CxxScoped::Other")]
+        fn f<'a>(owner: UniquePtr<A>, other: &'a A) -> Result<View<'a>>;"#,
+        None,
+    );
+    for ret in ["()", "Owned", "Vec<Owned>", "UniquePtr<B>"] {
+        check_borrow_signature(
+            &format!("{attr} fn f(owner: UniquePtr<A>) -> Result<{ret}>;"),
+            None,
+        );
+    }
+}
+
 #[test]
 fn span_requires_a_slice_and_matching_permission() {
     for (decl, diagnostic) in [

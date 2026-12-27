@@ -1,0 +1,11 @@
+error: a scoped codec cannot return a borrow, view or native reference
+  --> tests/ui/scoped_codec_borrowed_return.rs:11:66
+   |
+11 |         fn text<'a>(other: &'a A, owner: UniquePtr<A>) -> Result<&'a str>;
+   |                                                                  ^^^^^^^
+
+error: a scoped codec cannot return a borrow, view or native reference
+  --> tests/ui/scoped_codec_borrowed_return.rs:14:73
+   |
+14 |         unsafe fn view<'a>(owner: UniquePtr<A>, other: &'a A) -> Result<View<'a>>;
+   |                                                                         ^^^^^^^^

@@ -17,12 +17,19 @@ fn main() {
         .compile("cxxbridge1");
 
     println!("cargo:rerun-if-changed=src/cxx.cc");
-    println!("cargo:rerun-if-changed=include/cxx.h");
     println!("cargo:rustc-cfg=built_with_cargo");
 
-    if let Some(manifest_dir) = &manifest_dir_opt {
-        let cxx_h = manifest_dir.join("include").join("cxx.h");
-        println!("cargo:HEADER={}", cxx_h.to_string_lossy());
+    for (key, name) in [
+        ("HEADER", "cxx.h"),
+        ("HEADER_CODEC", "cxx_codec.h"),
+        ("HEADER_FUNCTION", "cxx_function.h"),
+    ] {
+        println!("cargo:rerun-if-changed=include/{name}");
+        if let Some(manifest_dir) = &manifest_dir_opt {
+            let header = manifest_dir.join("include").join(name);
+            assert!(header.is_file(), "missing header: {}", header.display());
+            println!("cargo:{key}={}", header.display());
+        }
     }
 
     println!("cargo:rustc-check-cfg=cfg(built_with_cargo)");

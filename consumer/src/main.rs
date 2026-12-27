@@ -5,6 +5,7 @@ mod arc;
 mod arc_threads;
 mod collections;
 mod composition;
+mod container_codec;
 mod events;
 mod manual;
 mod mixed;
@@ -36,10 +37,102 @@ fn exercise<Handle: cxx::memory::UniquePtrTarget>(
     assert_eq!(2, release_handle(handle));
 }
 
+fn exercise_scoped_codecs() {
+    use templates::ffi::{make_owner, owner_destroyed, owner_live, scoped_pair, take_scoped_trace};
+
+    let before = owner_destroyed();
+    templates::ffi::check_owner_moves().unwrap();
+    assert_eq!(owner_destroyed() - before, 2);
+
+    // P, V, T, L mark prepare, view, target and lower. Only constructed
+    // storage is destroyed, in reverse order. No failure skips the tail.
+    assert_eq!(owner_live(), 0);
+    for (first, second, message, trace) in [
+        (-1, 20, "prepare failed", "P"),
+        (10, -1, "prepare failed", "PP1"),
+        (-2, 20, "view failed", "PPV21"),
+        (10, -2, "view failed", "PPVV21"),
+        (10, -3, "target failed", "PPVVT21"),
+        (10, -4, "lower failed", "PPVVTL21"),
+    ] {
+        let before = owner_destroyed();
+        let err = scoped_pair(make_owner(first), make_owner(second), make_owner(30))
+            .err()
+            .unwrap();
+        assert_eq!(err.what(), message);
+        assert_eq!(take_scoped_trace(), trace);
+        assert_eq!(owner_destroyed() - before, 3);
+        assert_eq!(owner_live(), 0);
+    }
+
+    let before = owner_destroyed();
+    let independent = scoped_pair(make_owner(10), make_owner(20), make_owner(30)).unwrap();
+    assert_eq!(take_scoped_trace(), "PPVVTL21");
+    assert_eq!(owner_destroyed() - before, 3);
+    assert_eq!(owner_live(), 1);
+    assert_eq!(independent.id(), 20);
+    drop(independent);
+    assert_eq!(owner_destroyed() - before, 4);
+    assert_eq!(owner_live(), 0);
+
+    // Two nested calls release slots 4 and 3 before the outer lower runs.
+    let before = owner_destroyed();
+    let outer = scoped_pair(make_owner(10), make_owner(21), make_owner(30)).unwrap();
+    assert_eq!(take_scoped_trace(), "PPVVTPPVVTL43PPVVTL43L21");
+    assert_eq!(outer.id(), 21);
+    assert_eq!(owner_live(), 1);
+    assert_eq!(owner_destroyed() - before, 10);
+    drop(outer);
+    assert_eq!(owner_destroyed() - before, 11);
+    assert_eq!(owner_live(), 0);
+}
+
+fn exercise_scoped_threads() {
+    use templates::ffi::{make_owner, owner_destroyed, owner_live, scoped_pair, take_scoped_trace};
+
+    // Keep every worker's result and unread trace alive at the same time.
+    let ids = [40, 41, 42, 43];
+    let ready = std::sync::Barrier::new(ids.len());
+    let calls = templates::ffi::owner_target_calls();
+    let before = owner_destroyed();
+    std::thread::scope(|scope| {
+        for id in ids {
+            let ready = &ready;
+            scope.spawn(move || {
+                let result = scoped_pair(make_owner(10), make_owner(id), make_owner(30));
+                ready.wait();
+                let owner = result.unwrap();
+                assert_eq!(owner.id(), id);
+                assert_eq!(owner_live(), 1);
+                assert_eq!(owner_destroyed(), 3);
+                assert_eq!(take_scoped_trace(), "PPVVTL21");
+                drop(owner);
+                assert_eq!(owner_destroyed(), 4);
+                assert_eq!(templates::ffi::owner_target_calls(), 0);
+                let err = templates::ffi::observe_codec_throws(make_owner(id)).unwrap_err();
+                assert_eq!(err.what(), "owner target threw");
+                assert_eq!(templates::ffi::owner_target_calls(), 1);
+                assert_eq!(owner_destroyed(), 5);
+                assert_eq!(owner_live(), 0);
+                for _ in 0..16 {
+                    exercise_scoped_codecs();
+                }
+            });
+        }
+    });
+    assert_eq!(owner_live(), 0);
+    assert_eq!(owner_destroyed(), before);
+    assert_eq!(templates::ffi::owner_target_calls(), calls);
+    assert_eq!(take_scoped_trace(), "");
+}
+
 fn main() {
+    use templates::ffi::{TextKind, scoped_text_kind};
+
     reuse::exercise();
     mixed::exercise();
     composition::exercise();
+    container_codec::exercise();
     sequences::exercise();
     outcome::exercise();
     arc::exercise();
@@ -174,6 +267,9 @@ fn main() {
     assert_eq!(1, templates::ffi::owner_destroyed() - destroyed);
     assert_eq!(0, templates::ffi::owner_live());
 
+    exercise_scoped_codecs();
+    exercise_scoped_threads();
+
     // Views over stable storage: short, long, empty, embedded NUL and empty
     // slices are all inspected and copied while the storage is alive.
     let cases: [&str; 4] = [
@@ -183,6 +279,13 @@ fn main() {
         "this string is definitely longer than the short string optimization buffer",
     ];
     for text in cases {
+        let kind = if text.is_empty() {
+            TextKind::Empty
+        } else {
+            TextKind::Nonempty
+        };
+        assert_eq!(scoped_text_kind(text.to_owned()).unwrap(), kind);
+        assert_eq!(templates::ffi::scoped_text(text.to_owned()).unwrap(), text);
         let report = templates::ffi::safe_text_observe(text.to_owned()).unwrap();
         assert!(report.alive);
         assert_eq!(text.len() as u32, report.length);

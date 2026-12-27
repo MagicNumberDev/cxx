@@ -3,16 +3,38 @@
 An independent crate that builds against this fork's `cxx` and `cxx-build` the
 way a downstream crate would. It is not a member of the workspace.
 
+Run the C++17 examples from the repository root. [main.rs](src/main.rs) runs
+the assertions and prints `ok` on success. Enable exceptions and RTTI for the
+consumer, including `/EHsc` on MSVC.
+
+```sh
+cargo run --locked --manifest-path consumer/Cargo.toml --target-dir target/consumer
+```
+
+See [Native access and C++ inheritance](../book/src/native-capabilities.md)
+for borrow sources, migration of `unsafe fn inventory` and operation reuse.
+[Codecs and callbacks](../book/src/extension-codecs.md) explains conversion
+failures and how to choose a callback lifetime.
+
+`cxx-build` exposes the optional headers alongside `rust/cxx.h`. Include
+`"rust/cxx_codec.h"` for [standard container codecs](include/demo/container_codec.hpp)
+or `"rust/cxx_function.h"` for [callback helpers](include/demo/native_events.hpp).
+For a manual build, install [cxx_codec.h](../include/cxx_codec.h) and
+[cxx_function.h](../include/cxx_function.h) as needed under the same `rust/`
+include directory. `cxxbridge --header` emits only `rust/cxx.h`. If an include
+fails, check the include root and use headers from the same revision.
+
 | Path | What it shows |
 | --- | --- |
-| `src/references.rs` | Native handles, multiple inheritance, virtual dispatch, aliasing shared pointers and exceptions. |
-| `src/native_events.rs`, `src/native_events.cc` | Scoped Rust closures and synchronous reentry through three native callback signatures. |
-| `src/manual.rs` | The handwritten bridge: a `using` in the header for the template instance, `unique_ptr` in place of by-value handles, and a `Box<Transform>` callback. This is the behavioral reference. |
-| `src/templates.rs` | Named instances of templates (`#[cxx_template]`, `#[cxx_instance(Handle<Node>)]`), a native return and argument converted by a codec (`#[cxx_return]`, `#[cxx_arg]`), an owning callback argument (`#[cxx_arg]` without `native`), and a C++-created function wrapper called explicitly from Rust. The header needs no `using` for the instance; the generated code spells it as the template does. |
+| [src/references.rs](src/references.rs) | An independent writable projection from a const method, virtual dispatch and aliasing shared pointers. |
+| [src/container_codec.rs](src/container_codec.rs) | By-value `Vec<bool>`, optional vectors, `UniqueValue` and cleanup after conversion failures. |
+| [src/native_events.rs](src/native_events.rs), [src/native_events.cc](src/native_events.cc) | Borrowed and retained Rust closures and explicit copying of native functions. |
+| [src/manual.rs](src/manual.rs) | A handwritten template alias, `unique_ptr` handles and a `Box<Transform>` callback. |
+| [src/templates.rs](src/templates.rs) | Named template instances, argument and return codecs, scoped views and an owning callback. |
 | `src/optional.rs` | Borrowed strings and immovable elements, owned optionals, restricted mutation and a fixed-size vector of optionals. |
 | `src/composition.rs` | Both nesting orders, repeated constructors, pointer projections, weak expiration, null states and shared ownership. |
 | `owner/`, `src/reuse.rs` | Two crates use different Rust names for one native specialization and share operations for standard types. |
-| `src/mutation.rs`, `src/mutation.cc` | Explicit growth of a move-only vector, failed construction, replacement, reentry and resource counts. |
+| [src/mutation.rs](src/mutation.rs), [src/mutation.cc](src/mutation.cc) | Vector growth, replacement, reentry, checked casts across multiple inheritance and virtual destruction. |
 | `src/window.rs`, `include/demo/window.hpp` | A downstream container used as both a parent and a child, with an immovable leaf. |
 | `src/events.rs`, `include/demo/events.hpp` | Borrow two binary views during a reentrant callback. Only a copied snapshot survives delivery. |
 | `include/demo/types.hpp`, `src/demo.cc` | Native types, factories and implementations. |
@@ -23,17 +45,33 @@ way a downstream crate would. It is not a member of the workspace.
 | `expected/generated.rs` | Separate C++23 example for borrowing the value or error of `std::expected`. |
 | `optional-ref/` | Standalone C++26 reference specialization probe, separate from the C++17 build. |
 
-`templates.rs` also contains the O2a sample: `#[cxx_instance(optional<StableNode>)] type Opt` borrows a `std::optional` owned by `OptionalStore` through a named template instance. `StableNode` deletes copy and move; reads compare the container and element addresses, check that no construction or copy happened, and pass the same container back to C++. `get_node` is the safe projection over the private pointer helper; its lifetime is tied to the borrow of the optional, and resetting the store while a projection is alive is rejected by the borrow checker (`tests/ui/optional_*`). The O1 codec paths remain the by-value comparison.
+## Following the examples
 
-The manual and template bridges exercise self-unregistration. Each slot copies the callable under a mutex and invokes it after unlocking. Replacing a slot swaps the previous callable out for destruction after unlocking, so captures may reenter from `Drop`.
+[The templates bridge](src/templates.rs) names `std::optional<StableNode>`
+with `#[cxx_instance(optional<StableNode>)]`. `get_node` borrows the original
+immovable element from `OptionalStore`. Reset requires exclusive access after
+the borrow ends. The by-value examples use a codec instead.
 
-The manual and template bridges share one implementation. A bridge defines an entry point for every function it declares, named after the function's Rust name, so the second bridge has its own C++ functions (`instance_handle_*`), which forward to the first set. The owning callback is a function template in the header: a header listed in `include!` is included before the bridge declares its types, so `Transform` and its `call` can only be looked up where the template is instantiated.
+For a borrowed conversion, follow `exercise_scoped_codecs` in [main.rs](src/main.rs)
+through `scoped_pair` to [the C++ implementation](src/demo.cc). Add `scoped`
+after `via` for each argument that needs temporary storage. Even a codec named
+`CxxScoped` uses `lift` without the flag. The example checks cleanup after
+failures in `prepare`, `view`, the target and `lower`. `exercise_scoped_threads`
+runs independent calls on several threads, including nested calls.
 
-Run it from the repository root:
+For a nested value, follow `exercise_nested` in [container_codec.rs](src/container_codec.rs)
+to `NestedValue` in [container_codec.hpp](include/demo/container_codec.hpp).
+`UniqueValue` moves the entire native vector through a `UniquePtr` and
+preserves absent, empty and populated rows. A null owner fails before the
+call. Use `make_nested(true)` for an empty vector.
 
-```sh
-cargo run --locked --manifest-path consumer/Cargo.toml --target-dir target/consumer
-```
+The manual and template bridges use separate entry points for the same C++
+implementation. Their slots copy the callable under a mutex, then invoke it
+and destroy displaced targets outside the lock. In the native event examples,
+`exercise_borrowed` checks same-thread reentry, expired copies and wrong-thread
+calls. `exercise_retained` cancels a worker's copy independently of the original.
+`exercise_worker_drop` checks final release on the worker after both success
+and failure. `exercise_native` checks moves, throwing copies and shared captures.
 
 ## Reading sequences and returning handles
 
@@ -137,6 +175,13 @@ artifacts from different Git revisions work together. A host or plugin's
 public ABI remains a separate downstream contract.
 
 ## Sharing native operations
+
+[The provider](owner/src/lib.rs) and [the importer](src/reuse.rs) both use
+`#[cxx_alias(PairArrays = CxxList<CxxPair<i32, CxxArray<u16, 3>>>)]` on the
+bridge module. `read_pairs` uses `ffi::PairArrays` in Rust while the bridge
+signature spells out the composition. The alias adds no operations.
+`exercise_owned_pairs` passes `OwnedPairs` to `share_pairs` and checks that
+`SharedPairs` preserves the object address until the last owner drops.
 
 `owner/` builds its own Rust and C++ library. `src/reuse.rs` consumes the
 library's `Entry<Item>` under different Rust names and checks the addresses

@@ -1,3 +1,6 @@
+mod borrow;
+
+use self::borrow::Borrows;
 use crate::syntax::application::{Argument, Constructor};
 use crate::syntax::atom::Atom::{self, *};
 use crate::syntax::atom::CharKind;
@@ -598,13 +601,18 @@ fn check_type_array(cx: &mut Check, ty: &Array) {
 }
 
 fn check_type_fn(cx: &mut Check, ty: &Signature) {
-    if matches!(ty.ret, Some(Type::NativeRef(_))) {
+    let result = ty
+        .ret
+        .as_ref()
+        .map(|ret| Borrows::of(cx.types, ret))
+        .unwrap_or_default();
+    if result.native {
         cx.error(ty, "a scoped callback cannot return a native reference");
-    } else if ty
-        .args
-        .iter()
-        .any(|arg| matches!(arg.ty, Type::NativeRef(_)))
-        && ty.ret.as_ref().is_some_and(is_borrowed_type)
+    } else if result.any()
+        && ty
+            .args
+            .iter()
+            .any(|arg| Borrows::of(cx.types, &arg.ty).native)
     {
         cx.error(
             ty,
@@ -966,12 +974,13 @@ fn opaque_target(types: &Types, ty: &Type) -> bool {
 }
 
 fn check_native_references(cx: &mut Check, efn: &ExternFn) {
-    let mut has_native_input = efn.receiver().is_some_and(|r| r.native.is_some());
+    let receiver = efn.receiver();
+    let mut has_native_input = receiver.is_some_and(|r| r.native.is_some());
     for arg in &efn.args {
+        has_native_input = has_native_input || Borrows::of(cx.types, &arg.ty).native;
         let Type::NativeRef(r) = &arg.ty else {
             continue;
         };
-        has_native_input = true;
         if efn.lang == Lang::Rust && r.lifetime.ident == "static" {
             cx.error(arg, "native reference input from C++ cannot be 'static");
         }
@@ -985,7 +994,7 @@ fn check_native_references(cx: &mut Check, efn: &ExternFn) {
     }
     let Some(ret) = &efn.ret else { return };
     let Type::NativeRef(r) = ret else {
-        if has_native_input && efn.unsafety.is_none() && is_borrowed_type(ret) {
+        if has_native_input && efn.unsafety.is_none() && Borrows::of(cx.types, ret).any() {
             cx.error(
                 ret,
                 "native access cannot justify a safe Rust borrow or view return",
@@ -993,33 +1002,66 @@ fn check_native_references(cx: &mut Check, efn: &ExternFn) {
         }
         return;
     };
-    let elided = r.lifetime.ident == "_";
-    let same = |lt: Option<&Lifetime>| elided || lt == Some(&r.lifetime);
-    let receiver = efn.receiver();
-    let receiver_ok = receiver.is_some_and(|s| {
-        same(s.lifetime.as_ref())
-            && (!r.mutable()
-                || s.mutable
-                || (opaque_target(cx.types, &r.inner)
-                    && matches!(&r.inner,Type::Ident(i) if i.rust != s.ty.rust)))
-    });
-    let mut sources = 0;
-    let mut compatible = false;
-    for arg in &efn.args {
-        let (lt, write) = match &arg.ty {
-            Type::NativeRef(source) => (Some(&source.lifetime), source.mutable()),
-            Type::Ref(source) => (source.lifetime.as_ref(), source.mutable),
-            _ => continue,
-        };
-        sources += 1;
-        compatible |= same(lt) && (!r.mutable() || write);
-    }
-    let valid = if elided && receiver.is_some() {
-        receiver_ok
+    // Native receivers are normalized by the parser. An ordinary Rust
+    // receiver can still supply a named lifetime for an elided return. Use
+    // it when looking for conflicting inputs, not just when selecting self.
+    let output = if r.lifetime.ident == "_" {
+        receiver
+            .and_then(|s| s.lifetime.as_ref())
+            .unwrap_or(&r.lifetime)
     } else {
-        receiver_ok || compatible && (!elided || sources == 1)
+        &r.lifetime
     };
-    if !valid || r.lifetime.ident == "static" && efn.unsafety.is_none() {
+    let elided = output.ident == "_";
+    let same = |lt: Option<&Lifetime>| elided || lt == Some(output);
+    // A const method may expose independently writable storage, but neither
+    // its name nor the result type proves this. Require an explicit unsafe
+    // contract even for distinct opaque classes. Never upgrade the receiver.
+    let projection = |s: &Receiver| {
+        if efn.unsafety.is_none() || efn.lang == Lang::Rust || !opaque_target(cx.types, &r.inner) {
+            return false;
+        }
+        let owner = Type::Ident(NamedType::new(s.ty.rust.clone()));
+        let names = cx.types.type_names();
+        opaque_target(cx.types, &owner)
+            && NativeType::resolve(&owner, &names)
+                .zip(NativeType::resolve(&r.inner, &names))
+                .is_some_and(|(owner, target)| owner != target)
+    };
+    let mut sources = 0;
+    let mut permitted = true;
+    if let Some(s) = receiver
+        && same(s.lifetime.as_ref())
+    {
+        sources += 1;
+        permitted = !r.mutable() || s.mutable || projection(s);
+    }
+    // Elided method outputs always come from self. For an explicit lifetime,
+    // checking just one compatible argument would let a second, read-only
+    // source acquire write permission by sharing its lifetime.
+    if !elided || receiver.is_none() {
+        for arg in &efn.args {
+            // An outer handle or reference can have a different lifetime
+            // from the borrows stored in its target. Neither kind of wrapper
+            // upgrades those inner borrows to writable sources.
+            let (source, inner) = match &arg.ty {
+                Type::NativeRef(r) => (Some((Some(&r.lifetime), r.mutable())), &r.inner),
+                Type::Ref(r) => (Some((r.lifetime.as_ref(), r.mutable)), &r.inner),
+                ty => (None, ty),
+            };
+            if r.mutable() && Borrows::of(cx.types, inner).overlaps(output) {
+                permitted = false;
+            }
+            if let Some((lt, write)) = source
+                && same(lt)
+            {
+                sources += 1;
+                permitted &= !r.mutable() || write;
+            }
+        }
+    }
+    let valid = permitted && sources != 0 && (!elided || sources == 1);
+    if !valid || output.ident == "static" && efn.unsafety.is_none() {
         cx.error(
             ret,
             "native reference return needs a matching input lifetime and access permission",
@@ -1116,9 +1158,11 @@ fn check_native_return(cx: &mut Check, efn: &ExternFn, native_return: &NativeRet
         &efn.ret,
         Some(Type::SharedPtr(_) | Type::UniquePtr(_) | Type::RustBox(_) | Type::RustVec(_))
     );
-    let allow_value =
-        native_return.native.is_none() && matches!(&efn.ret, Some(ty) if !is_borrowed_type(ty));
-    if !is_owning && !allow_value {
+    let owned_repr = efn
+        .ret
+        .as_ref()
+        .is_some_and(|ty| !Borrows::of(cx.types, ty).any());
+    if !owned_repr || (!is_owning && native_return.native.is_some()) {
         match &efn.ret {
             Some(ty) => {
                 let desc = describe(cx.types, ty);
@@ -1146,23 +1190,24 @@ fn check_native_return(cx: &mut Check, efn: &ExternFn, native_return: &NativeRet
     }
 }
 
-fn is_borrowed_type(ty: &Type) -> bool {
-    ty.string_view().is_some()
-        || matches!(
-            ty,
-            Type::NativeRef(_)
-                | Type::Ref(_)
-                | Type::Ptr(_)
-                | Type::Str(_)
-                | Type::Span(_)
-                | Type::SliceRef(_)
-                | Type::Fn(_)
-        )
-}
-
 fn check_native_args(cx: &mut Check, efn: &ExternFn) {
     if efn.sig.native_args.is_empty() {
         return;
+    }
+    // The shim destroys scoped argument storage before Rust gets the result,
+    // even without a return codec. No other input can extend that storage.
+    if efn.native_return.is_none()
+        && efn
+            .native_args
+            .iter()
+            .any(crate::syntax::NativeArg::is_scoped_codec)
+        && let Some(ret) = &efn.ret
+        && Borrows::of(cx.types, ret).any()
+    {
+        cx.error(
+            ret,
+            "a scoped codec cannot return a borrow, view or native reference",
+        );
     }
     let mut seen = UnorderedSet::new();
     for native_arg in &efn.sig.native_args {
@@ -1196,9 +1241,11 @@ fn check_native_args(cx: &mut Check, efn: &ExternFn) {
             );
             continue;
         };
+        let borrowed = Borrows::of(cx.types, &arg.ty).any();
         if let Some(native) = &native_arg.native {
             match &arg.ty {
-                Type::SharedPtr(_) | Type::UniquePtr(_) | Type::RustBox(_) | Type::RustVec(_) => {}
+                Type::SharedPtr(_) | Type::UniquePtr(_) | Type::RustBox(_) | Type::RustVec(_)
+                    if !borrowed => {}
                 ty => {
                     let desc = describe(cx.types, ty);
                     cx.error(
@@ -1211,7 +1258,7 @@ fn check_native_args(cx: &mut Check, efn: &ExternFn) {
                 }
             }
             check_native_type(cx, native, "argument");
-        } else if is_borrowed_type(&arg.ty) {
+        } else if borrowed {
             let desc = describe(cx.types, &arg.ty);
             cx.error(
                 &arg.ty,

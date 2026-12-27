@@ -1,5 +1,8 @@
 //! Both APIs project the very same objects from independent native libraries.
 #[cxx::bridge(namespace = "composition")]
+#[cxx_alias(PairArrays = CxxList<CxxPair<i32, CxxArray<u16, 3>>>)]
+#[cxx_alias(OwnedPairs = UniquePtr<CxxList<CxxPair<i32, CxxArray<u16, 3>>>>)]
+#[cxx_alias(SharedPairs = SharedPtr<CxxList<CxxPair<i32, CxxArray<u16, 3>>>>)]
 mod ffi {
     unsafe extern "C++" {
         include!("composition.hpp");
@@ -21,12 +24,13 @@ mod ffi {
         #[cxx_name = "pointers"]
         fn handles(s: &Store) -> &CxxVector<SharedPtr<i32>>;
         #[cxx_name = "pair_array_list"]
-        fn imported_pair_array_list(
-            s: &Store,
-        ) -> &CxxList<CxxPair<i32, CxxArray<u16, 3>>>;
+        fn imported_pair_array_list(s: &Store) -> &CxxList<CxxPair<i32, CxxArray<u16, 3>>>;
         #[cxx_name = "item_of"]
         fn element_of(row: &Record) -> &Element;
         fn value(row: &Record) -> i32;
+        fn share_pairs(
+            p: UniquePtr<CxxList<CxxPair<i32, CxxArray<u16, 3>>>>,
+        ) -> Result<SharedPtr<CxxList<CxxPair<i32, CxxArray<u16, 3>>>>>;
     }
     #[cxx_reuse(composition_owner::ffi)]
     impl CxxMap<i32, i32> {}
@@ -35,11 +39,50 @@ mod ffi {
     #[cxx_reuse(composition_owner::ffi)]
     impl CxxVector<SharedPtr<i32>> {}
     #[cxx_reuse(composition_owner::ffi)]
-    impl CxxList<CxxPair<i32, CxxArray<u16, 3>>> {}
+    impl UniquePtr<CxxList<CxxPair<i32, CxxArray<u16, 3>>>> {}
     #[cxx_reuse(composition_owner::ffi)]
-    impl CxxPair<i32, CxxArray<u16, 3>> {}
-    #[cxx_reuse(composition_owner::ffi)]
-    impl CxxArray<u16, 3> {}
+    impl SharedPtr<CxxList<CxxPair<i32, CxxArray<u16, 3>>>> {}
+}
+
+// Both directions type-check without spelling either bridge's private tags.
+fn share(handle: composition_owner::ffi::OwnedPairs) -> composition_owner::ffi::SharedPairs {
+    let call: fn(ffi::OwnedPairs) -> Result<ffi::SharedPairs, cxx::Exception> = ffi::share_pairs;
+    call(handle).unwrap()
+}
+
+fn exercise_owned_pairs() {
+    use composition_owner::ffi as owner;
+    let drops = owner::pair_drops();
+    let unique = owner::make_pairs().unwrap();
+    assert!(!unique.is_null());
+    assert_eq!(unique.len(), 2);
+    let address = unique.as_ptr();
+    let pair = unique.get(1).unwrap();
+    let pair_address = std::ptr::from_ref(pair);
+    let cell = std::ptr::from_ref(pair.second().get(2).unwrap());
+    assert_eq!(*pair.first(), -19);
+
+    let shared = share(unique);
+    assert_eq!(owner::pair_owners(&shared), 1);
+    assert_eq!(shared.as_ptr(), address);
+    let copy: ffi::SharedPairs = shared.clone();
+    assert_eq!(owner::pair_owners(&copy), 2);
+    drop(shared);
+    assert_eq!(owner::pair_drops(), drops);
+    assert_eq!(owner::pair_owners(&copy), 1);
+    assert_eq!(copy.as_ptr(), address);
+    let pair = copy.get(1).unwrap();
+    assert_eq!(std::ptr::from_ref(pair), pair_address);
+    assert_eq!(std::ptr::from_ref(pair.second().get(2).unwrap()), cell);
+    assert_eq!(pair.second().get(2), Some(&55));
+    assert_eq!(*copy.get(0).unwrap().first(), 71);
+    drop(copy);
+    assert_eq!(owner::pair_drops(), drops + 1);
+}
+
+fn read_pairs(store: &ffi::Store) -> &composition_owner::ffi::PairArrays {
+    let read: fn(&ffi::Store) -> &ffi::PairArrays = ffi::imported_pair_array_list;
+    read(store)
 }
 
 pub fn exercise() {
@@ -77,7 +120,8 @@ pub fn exercise() {
     assert_eq!(handles.get(1).unwrap().as_ref(), Some(&31));
 
     let owner_pairs = owner::pair_array_list(&s);
-    let pairs = ffi::imported_pair_array_list(&s);
+    exercise_owned_pairs();
+    let pairs = read_pairs(&s);
     assert!(std::ptr::eq(pairs, owner_pairs));
 
     let mut owner_rows = Vec::new();

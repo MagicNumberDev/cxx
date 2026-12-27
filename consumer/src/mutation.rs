@@ -38,6 +38,17 @@ mod ffi {
         fn live() -> usize;
         fn moves() -> usize;
         fn drops() -> usize;
+
+        type Base;
+        type Derived;
+        fn make_base(derived: bool) -> Result<UniquePtr<Base>>;
+        fn as_base<'a>(value: CxxRef<'a, Derived>) -> CxxRef<'a, Base>;
+        fn as_derived<'a>(value: CxxRef<'a, Base>) -> Result<CxxRef<'a, Derived>>;
+        fn base_is_adjusted(value: CxxRef<Derived>) -> bool;
+        fn is_const(self: CxxRef<Base>) -> bool;
+        #[cxx_name = "is_const"]
+        fn is_const_mut(self: CxxMut<Base>) -> bool;
+        fn derived_drops() -> usize;
     }
     #[cxx_reserve]
     impl CxxVector<CxxOptional<Ticket>> {}
@@ -50,7 +61,35 @@ fn ids(slots: &Slots) -> Vec<Option<i32>> {
         .collect()
 }
 
+#[cfg_attr(test, test)]
+fn borrowed_casts() {
+    let drops = ffi::derived_drops();
+    let mut owner = ffi::make_base(true).unwrap();
+    // SAFETY: the factory retains no aliases. The casts and overload probes
+    // never invalidate the object, retain a pointer or call back into Rust.
+    let writable = unsafe { owner.cxx_mut() }.unwrap();
+    assert!(!ffi::is_const_mut(writable));
+    let base = writable.as_const();
+    let derived = ffi::as_derived(base).unwrap();
+    assert!(ffi::base_is_adjusted(derived));
+    let roundtrip = ffi::as_base(derived);
+    assert_eq!(roundtrip.as_ptr(), base.as_ptr());
+    assert!(ffi::is_const(roundtrip));
+    assert_eq!(ffi::derived_drops(), drops);
+    drop(owner);
+    assert_eq!(ffi::derived_drops(), drops + 1);
+
+    let plain = ffi::make_base(false).unwrap();
+    // SAFETY: the same stable storage contract holds on a failed downcast.
+    let base = unsafe { plain.cxx_ref() }.unwrap();
+    assert!(ffi::as_derived(base).is_err());
+    assert!(ffi::is_const(base));
+    drop(plain);
+    assert_eq!(ffi::derived_drops(), drops + 1);
+}
+
 pub fn exercise() {
+    borrowed_casts();
     let drops = ffi::drops();
     assert!(ffi::make_slots(true).is_err());
     assert_eq!(ffi::live(), 0);

@@ -548,3 +548,202 @@ fn operation_markers_are_unique_per_identity_and_reused_across_crates() {
     assert!(!reuse_compact.contains("Lookup<"));
     assert!(!reuse_compact.contains("RustRead<"));
 }
+
+#[test]
+fn aliases_are_only_names_for_checked_signatures() {
+    let items = quote! {
+        pub mod ffi {
+            unsafe extern "C++" {
+                fn legacy(v: &CxxVector<i32>) -> UniquePtr<CxxString>;
+                fn make() -> UniquePtr<CxxDeque<CxxVariant<i64, CxxString>>>;
+                fn consume(arg: UniquePtr<CxxDeque<CxxVariant<i64, CxxString>>>);
+            }
+        }
+    };
+    let original = bridge(items.clone());
+    let named = bridge(quote! {
+        #[cxx_alias(Owned = UniquePtr<CxxDeque<CxxVariant<i64, CxxString>>>)]
+        #[cxx_alias(Choice = CxxVariant<i64, CxxString>)]
+        #items
+    });
+    let mut file: File = syn::parse_str(&named).unwrap();
+    let syn::Item::Mod(module) = &mut file.items[0] else {
+        unreachable!()
+    };
+    let (_, items) = module.content.as_mut().unwrap();
+    let aliases = items.drain(..2).collect::<Vec<_>>();
+    for alias in &aliases {
+        assert!(matches!(alias, syn::Item::Type(t) if matches!(t.vis, syn::Visibility::Public(_))));
+    }
+    // Removing only the new names leaves every signature, shim and impl intact.
+    assert_eq!(prettyplease::unparse(&file), original);
+    assert!(compact(&named).contains("pubtypeChoice=::cxx::CxxVariant<(i64,::cxx::CxxString)>;"));
+}
+
+#[test]
+fn alias_cfg_and_pointer_access_follow_the_original_uses() {
+    let read = compact(&bridge(quote! {
+        #[cxx_alias(View = SharedPtr<CxxList<i32>>)]
+        #[cxx_alias(Nodes = CxxList<i32>)]
+        pub mod ffi {
+            unsafe extern "C++" {
+                #[cfg(a)]
+                fn read(p: &SharedPtr<CxxList<i32>>);
+                #[cfg(b)]
+                fn inspect(v: &CxxList<i32>);
+            }
+        }
+    }));
+    assert!(read.contains("#[cfg(a)]pubtypeView=::cxx::memory::PtrRef<"));
+    assert!(read.contains("#[cfg(any(a,b))]pubtypeNodes=::cxx::CxxList<i32>"));
+    assert!(!read.contains("SharedPtrTarget"));
+    assert!(!read.contains("$drop\""));
+    let owned = compact(&bridge(quote! {
+        #[cxx_alias(Handle = UniquePtr<CxxList<i32>>)]
+        pub mod ffi {
+            unsafe extern "C++" {
+                #[cfg(a)]
+                fn make() -> UniquePtr<CxxList<i32>>;
+                #[cfg(b)]
+                fn inspect(v: &CxxList<i32>);
+            }
+        }
+    }));
+    assert!(owned.contains("#[cfg(a)]pubtypeHandle=::cxx::UniquePtr<"));
+    assert!(
+        owned.contains("#[cfg(a)]#[automatically_derived]unsafeimpl::cxx::memory::UniquePtrTarget")
+    );
+    assert_eq!(owned.matches("$drop\"").count(), 1);
+}
+
+fn bridge_error(module: TokenStream) -> String {
+    expand::bridge(syn::parse2::<Module>(module).unwrap())
+        .unwrap_err()
+        .into_compile_error()
+        .to_string()
+}
+
+#[test]
+fn alias_selector_cannot_add_or_shadow_a_type() {
+    let absent = bridge_error(quote! {
+        #[cxx_alias(Owner = UniquePtr<CxxArray<i32, 3>>)]
+        mod ffi { unsafe extern "C++" { fn read(v: &CxxArray<i32, 3>); } }
+    });
+    assert!(absent.contains("cannot request new operations"));
+    let extent = bridge_error(quote! {
+        #[cxx_alias(Cells = CxxArray<i32, 4>)]
+        mod ffi { unsafe extern "C++" { fn read(v: &CxxArray<i32, 3>); } }
+    });
+    assert!(extent.contains("not used in this bridge"));
+    for name in ["cxxbridgeNativeOps", "Duplicate", "Existing", "i32"] {
+        let id = quote::format_ident!("{name}");
+        let err = bridge_error(quote! {
+            #[cxx_alias(Duplicate = CxxList<i32>)]
+            #[cxx_alias(#id = CxxList<i32>)]
+            mod ffi { unsafe extern "C++" { type Existing; fn read(v: &CxxList<i32>); } }
+        });
+        assert!(err.contains("duplicate or reserved"), "{err}");
+    }
+}
+
+#[test]
+fn recursive_reuse_checks_the_exact_provider_and_access() {
+    let rs = compact(&bridge(quote! {
+        #[cxx_alias(Handle = UniquePtr<CxxList<CxxPair<i32, CxxArray<u16, 3>>>>)]
+        mod ffi {
+            #[cxx_reuse(left::ffi)]
+            impl UniquePtr<CxxList<CxxPair<i32, CxxArray<u16, 3>>>> {}
+            #[cxx_reuse(right::ffi)]
+            impl CxxVector<SharedPtr<CxxList<u32>>> {}
+            unsafe extern "C++" { fn local() -> SharedPtr<CxxList<i64>>; }
+        }
+    }));
+    assert_eq!(rs.matches("NativeRead<left::ffi::").count(), 3);
+    assert_eq!(rs.matches("NativeRead<right::ffi::").count(), 1);
+    assert!(rs.contains("asleft::ffi::cxxbridgePointerTag<::cxx::memory::UniquePtrKind,false>"));
+    assert!(rs.contains("asright::ffi::cxxbridgePointerTag<::cxx::memory::SharedPtrKind,true>"));
+    assert!(rs.contains("require_provider<T:::cxx::memory::UniquePtrTarget<"));
+    assert!(rs.contains("require_provider<T:::cxx::memory::PointerRead<"));
+    assert!(rs.contains("require_provider<T:::cxx::private::VectorRead<"));
+    // Only the third (local) type contributes ownership and read symbols.
+    for operation in ["$measure\"", "$project\"", "$drop\"", "$clone\""] {
+        assert_eq!(rs.matches(operation).count(), 1, "{operation}");
+    }
+    assert!(!rs.contains("$read\""));
+}
+
+#[test]
+fn recursive_reuse_reports_the_conflicting_specialization() {
+    let error = bridge_error(quote! {
+        mod ffi {
+            #[cxx_reuse(first)] impl CxxList<CxxArray<i32, 3>> {}
+            #[cxx_reuse(second)] impl CxxPair<CxxArray<i32, 3>, u8> {}
+        }
+    });
+    for part in [
+        "conflicting providers",
+        "::std::array< ::std::int32_t, 3>",
+        "`first`",
+        "`second`",
+        "first provider selected here",
+    ] {
+        assert!(error.contains(part), "{error}");
+    }
+    let collision = bridge_error(quote! {
+        mod ffi {
+            #[cxx_reuse(owner)] impl CxxList<CxxPair<i32, i32>> {}
+            impl CxxPair<i32, i32> {}
+        }
+    });
+    assert!(collision.contains("both imported and defined locally"));
+    assert!(collision.contains("::std::pair"));
+}
+
+#[test]
+fn conditional_owner_keeps_read_only_projection() {
+    let rs = compact(&bridge(quote! {
+        #[cxx_alias(Handle = SharedPtr<CxxList<i32>>)]
+        pub mod ffi {
+            unsafe extern "C++" {
+                fn inspect(p: &SharedPtr<CxxList<i32>>);
+                #[cfg(factory)]
+                fn make() -> SharedPtr<CxxList<i32>>;
+            }
+        }
+    }));
+    let handle = rs
+        .split_once("pubtypeHandle=")
+        .unwrap()
+        .1
+        .split_once(';')
+        .unwrap()
+        .0;
+    assert!(handle.ends_with("::Handle"));
+    assert!(rs.contains(&format!("fninspect(p:&{handle}")));
+    assert!(rs.contains(
+        "#[cfg(factory)]#[automatically_derived]unsafeimpl::cxx::memory::SharedPtrTarget"
+    ));
+    assert!(rs.contains(
+        "#[cfg(not(factory))]#[automatically_derived]unsafeimpl::cxx::memory::PointerRead"
+    ));
+    assert!(rs.contains("typeHandle=::cxx::memory::PtrRef<"));
+    for symbol in ["$read\"", "$clone\"", "$drop\""] {
+        assert_eq!(rs.matches(symbol).count(), 1, "{symbol}");
+    }
+}
+
+#[test]
+fn reuse_checks_lookup_only_for_explicit_requests() {
+    let explicit = compact(&bridge(quote! {
+        mod ffi { #[cxx_reuse(owner)] impl CxxMap<i32, i32> {} }
+    }));
+    let nested = compact(&bridge(quote! {
+        mod ffi { #[cxx_reuse(owner)] impl CxxList<CxxMap<i32, i32>> {} }
+    }));
+    assert!(explicit.contains("+owner::cxxbridgeLookup"));
+    assert!(!nested.contains("+owner::cxxbridgeLookup"));
+    for rs in [explicit, nested] {
+        assert!(rs.contains("NativeVisit<owner::cxxbridgeOpsNativeRead_"));
+        assert!(!rs.contains("pubtypecxxbridgeOpsNativeRead_"));
+    }
+}

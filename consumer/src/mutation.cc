@@ -43,4 +43,34 @@ void clear_first(Slots &slots) { slots.at(0).reset(); }
 std::size_t live() { return live_resources; }
 std::size_t moves() { return moved; }
 std::size_t drops() { return destroyed; }
+
+namespace {
+thread_local std::size_t destroyed_derived = 0;
+} // namespace
+
+// Two polymorphic bases exercise adjustment to a secondary base subobject.
+struct Prefix {
+  virtual ~Prefix() = default;
+};
+struct Derived final : Prefix, Base {
+  ~Derived() override { ++destroyed_derived; }
+};
+
+std::unique_ptr<Base> make_base(bool derived) {
+  if (derived) {
+    return std::make_unique<Derived>();
+  }
+  return std::make_unique<Base>();
+}
+const Base &as_base(const Derived &value) noexcept {
+  return static_cast<const Base &>(value);
+}
+const Derived &as_derived(const Base &value) {
+  return dynamic_cast<const Derived &>(value);
+}
+bool base_is_adjusted(const Derived &value) noexcept {
+  return static_cast<const void *>(std::addressof(value)) !=
+         static_cast<const void *>(std::addressof(as_base(value)));
+}
+std::size_t derived_drops() noexcept { return destroyed_derived; }
 } // namespace mutation

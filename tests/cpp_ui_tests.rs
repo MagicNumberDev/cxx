@@ -879,6 +879,209 @@ fn test_extension_requires_matching_header() {
         .expect_error_containing("cxx extensions protocol version mismatch");
 }
 
+// Only the trailing scoped flag opts in. A legacy codec named CxxScoped
+// still uses lift, even alongside a scoped argument in the same call.
+fn scoped_codec_test(members: &str) -> cpp_compile::Test {
+    let test = cpp_compile::Test::new(quote! {
+        #[cxx::bridge(namespace = "tests")]
+        mod ffi {
+            unsafe extern "C++" {
+                include!("include.h");
+
+                #[cxx_arg(name = "a", via = "tests::Codec::CxxScoped", scoped)]
+                #[cxx_arg(name = "b", via = "tests::CxxScoped")]
+                fn result(a: u32, b: u32) -> Result<u32>;
+
+                #[cxx_arg(name = "b", via = "tests::CxxScoped")]
+                fn legacy(b: u32) -> Result<u32>;
+
+                #[cxx_arg(name = "a", via = "tests::Codec", scoped)]
+                fn scoped_void(a: u32) -> Result<()>;
+            }
+        }
+    });
+    test.write_file(
+        "include.h",
+        &format!(
+            indoc! {r#"
+            #pragma once
+            #include "rust/cxx.h"
+            #include <cstdint>
+            namespace tests {{
+            struct CxxScoped {{
+              using Repr = std::uint32_t;
+              using Native = int;
+              using Storage = int;
+              static Native lift(Repr);
+              static Native view(Storage &) = delete;
+            }};
+            struct Codec {{
+              using CxxScoped = Codec;
+              using Repr = std::uint32_t;
+              {members}
+            }};
+            std::uint32_t result(Codec::Native, int);
+            std::uint32_t legacy(int);
+            void scoped_void(Codec::Native);
+            }} // namespace tests
+        "#},
+            members = members
+        ),
+    );
+    test
+}
+
+#[test]
+fn scoped_codec_uses_cxx11_lvalues_and_requires_exceptions() {
+    let test = scoped_codec_test(indoc! {"
+        using Storage = int;
+        using Native = const int &;
+        static Storage prepare(Repr);
+        static Native view(Storage &) noexcept;
+        static Native lift(Repr) = delete;
+    "});
+    test.compile_with_std("c++11").assert_success();
+    test.compile_without_exceptions()
+        .expect_error_containing("#[cxx_arg] requires C++ exceptions to be enabled");
+}
+
+#[test]
+fn scoped_codec_returns_const_enum_alias() {
+    let test = cpp_compile::Test::new(quote! {
+        #[cxx::bridge(namespace = "tests")]
+        mod ffi {
+            enum Value {
+                Zero,
+                One,
+            }
+            unsafe extern "C++" {
+                include!("include.h");
+                #[cxx_name = "Alias"]
+                type Value;
+                #[cxx_arg(name = x, via = tests::Adapter, scoped)]
+                fn classify(x: u32) -> Result<Value>;
+            }
+        }
+    });
+    test.write_file(
+        "include.h",
+        indoc! {"
+            #pragma once
+            #include <cstdint>
+            namespace tests {
+            enum class Value : std::uint8_t { Zero = 0, One = 1 };
+            using Alias = const Value;
+            struct Adapter {
+              using Repr = std::uint32_t;
+              using Storage = Repr;
+              using Native = const Storage &;
+              static Storage prepare(Repr);
+              static Native view(Storage &);
+            };
+            Alias classify(Adapter::Native);
+            } // namespace tests
+        "},
+    );
+    test.compile_with_std(if cfg!(target_env = "msvc") {
+        "c++14"
+    } else {
+        "c++11"
+    })
+    .assert_success();
+}
+
+#[test]
+fn scoped_codec_checks_prepare_and_view_signatures() {
+    scoped_codec_test(indoc! {"
+        using Storage = int;
+        using Native = int;
+        static Storage prepare(const Repr &);
+        static Native view(Storage &);
+    "})
+    .compile()
+    .expect_error_containing("Scoped codec prepare must be Storage(Repr)");
+    scoped_codec_test(indoc! {"
+        using Storage = int;
+        using Native = int;
+        static Storage prepare(Repr);
+        static Native view(Storage);
+    "})
+    .compile()
+    .expect_error_containing("Scoped codec view must be Native(Storage &)");
+}
+
+#[test]
+fn scoped_codec_requires_owned_storage_and_nonthrowing_cleanup() {
+    for storage in [
+        "using Storage = int &;",
+        "struct Storage { ~Storage() noexcept(false); };",
+    ] {
+        scoped_codec_test(&format!(
+            indoc! {"
+            {storage}
+            using Native = int;
+            static Storage prepare(Repr);
+            static Native view(Storage &);
+        "},
+            storage = storage
+        ))
+        .compile()
+        .expect_error_containing(
+            "Scoped codec Storage must be an object with nonthrowing destruction",
+        );
+    }
+    scoped_codec_test(indoc! {"
+        using Storage = int;
+        struct Native { ~Native() noexcept(false); };
+        static Storage prepare(Repr);
+        static Native view(Storage &);
+    "})
+    .compile()
+    .expect_error_containing("Scoped codec requires nonthrowing Native destruction");
+}
+
+// A relocatable type can still throw on move. Neither taking over the
+// unadapted tail nor committing the result is allowed to do so.
+#[test]
+fn scoped_codec_rejects_throwing_abi_transfers() {
+    let test = cpp_compile::Test::new(quote! {
+        #[cxx::bridge(namespace = "tests")]
+        mod ffi {
+            unsafe extern "C++" {
+                include!("include.h");
+                type T = crate::T;
+                #[cxx_arg(name = a, via = tests::Adapter, scoped)]
+                fn transfer(a: u32, tail: T) -> Result<T>;
+            }
+        }
+    });
+    test.write_file(
+        "include.h",
+        indoc! {"
+            #include <cstdint>
+            #include <type_traits>
+            namespace tests {
+            struct T {
+              using IsRelocatable = std::true_type;
+              T(T &&) noexcept(false);
+              int x;
+            };
+            struct Adapter {
+              using Repr = std::uint32_t;
+              using Storage = int;
+              using Native = const int &;
+              static Storage prepare(Repr);
+              static Native view(Storage &);
+            };
+            T transfer(Adapter::Native, T);
+            } // namespace tests
+        "},
+    );
+    let result = test.compile();
+    result.expect_error_containing("Scoped codec requires nonthrowing argument takeover");
+    result.expect_error_containing("Scoped codec requires nonthrowing return transfer");
+}
+
 fn native_arg_ref_test(native: &str, parameter: &str) -> cpp_compile::Test {
     let test = cpp_compile::Test::new(quote! {
         #[cxx::bridge(namespace = "tests")]

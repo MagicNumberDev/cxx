@@ -6,6 +6,8 @@ static PROBE_DROPS: AtomicUsize = AtomicUsize::new(0);
 static NEXT_PROBE_ID: AtomicU64 = AtomicU64::new(1);
 
 #[cxx::bridge(namespace = "mixed")]
+#[cxx_alias(Items = CxxDeque<CxxVariant<i64, CxxString, CxxOptional<OptionalNode>>>)]
+#[cxx_alias(OwnedItems = UniquePtr<CxxDeque<CxxVariant<i64, CxxString, CxxOptional<OptionalNode>>>>)]
 mod ffi {
     extern "Rust" {
         type Probe;
@@ -125,9 +127,7 @@ mod ffi {
     impl CxxDeque<CxxVariant<i64, CxxString, CxxOptional<OptionalNode>>> {}
 }
 
-type Item = cxx::CxxVariant<(i64, cxx::CxxString, cxx::CxxOptional<ffi::OptionalNode>)>;
-type Items = cxx::CxxDeque<Item>;
-type OwnedItems = cxx::UniquePtr<Items, ffi::cxxbridgeNativeOps>;
+use ffi::{Items, OwnedItems};
 type Business = Result<OwnedItems, Box<Probe>>;
 
 #[derive(Debug)]

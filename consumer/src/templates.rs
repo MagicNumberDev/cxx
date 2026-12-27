@@ -14,6 +14,15 @@ fn call_closure(closure: &Closure, n: i32) -> i32 {
     (closure.0)(n)
 }
 
+// Enter the same generated shim from inside its target. Both a normal
+// return and a failed lower must restore the outer pair of live owners.
+fn reenter_scoped_pair() -> bool {
+    use ffi::{make_owner, scoped_pair};
+    let call = |id| scoped_pair(make_owner(10), make_owner(id), make_owner(30));
+    call(20).is_ok_and(|p| p.as_ref().is_some_and(|owner| owner.id() == 20))
+        && call(-4).is_err_and(|err| err.what() == "lower failed")
+}
+
 #[cxx::bridge(namespace = "demo")]
 pub mod ffi {
     struct OptInt {
@@ -33,7 +42,15 @@ pub mod ffi {
         alive: bool,
     }
 
+    #[derive(Debug)]
+    enum TextKind {
+        Empty,
+        Nonempty,
+    }
+
     extern "Rust" {
+        fn reenter_scoped_pair() -> bool;
+
         type Closure;
 
         fn call_closure(closure: &Closure, n: i32) -> i32;
@@ -137,6 +154,7 @@ pub mod ffi {
         // Codec lifetime observation and the explicit C++ shim that keeps
         // storage alive for the target call and result copy.
         type LivingOwner;
+        fn id(self: &LivingOwner) -> i32;
         fn make_owner(id: i32) -> UniquePtr<LivingOwner>;
         fn owner_live() -> usize;
         fn owner_destroyed() -> usize;
@@ -155,6 +173,29 @@ pub mod ffi {
         #[cxx_return(via = "demo::ThrowingTicketCodec")]
         #[cxx_arg(name = "owner", via = "demo::ObserveCodec")]
         fn observe_lower_throws(owner: UniquePtr<LivingOwner>) -> Result<u32>;
+
+        // The C++ result borrows the second storage until lower copies it.
+        // The unconverted third owner must survive a failure in either adapter.
+        #[cxx_return(via = "demo::OwnerCodec")]
+        #[cxx_arg(name = "second", via = "demo::OwnerCodec::CxxScoped", scoped)]
+        #[cxx_arg(name = "first", via = "demo::OwnerCodec::CxxScoped", scoped)]
+        fn scoped_pair(
+            first: UniquePtr<LivingOwner>,
+            second: UniquePtr<LivingOwner>,
+            tail: UniquePtr<LivingOwner>,
+        ) -> Result<UniquePtr<LivingOwner>>;
+        fn take_scoped_trace() -> String;
+        fn check_owner_moves() -> Result<()>;
+
+        #[cxx_arg(name = "text", via = "demo::TextCodec", scoped)]
+        #[cxx_return(via = "demo::TextCodec")]
+        fn scoped_text(text: String) -> Result<String>;
+
+        // The C++ alias adds top-level const to the Rust return slot type.
+        #[cxx_name = "TextKindAlias"]
+        type TextKind;
+        #[cxx_arg(name = text, via = demo::TextCodec, scoped)]
+        fn scoped_text_kind(text: String) -> Result<TextKind>;
 
         fn observe_safe(owner: UniquePtr<LivingOwner>) -> Result<bool>;
         fn observe_safe_throws(owner: UniquePtr<LivingOwner>) -> Result<bool>;

@@ -1,0 +1,5 @@
+error: native access cannot justify a safe Rust borrow or view return
+ --> tests/ui/cxx_ref_return_view.rs:9:47
+  |
+9 |         fn view<'a>(source: CxxRef<'a, A>) -> View<'a>;
+  |                                               ^^^^^^^^

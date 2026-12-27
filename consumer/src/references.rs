@@ -8,7 +8,7 @@ mod ffi {
         type Player;
         fn player() -> Result<UniquePtr<Player>>;
         #[cxx_name = "getInventory"]
-        fn inventory<'a>(self: &'a Player) -> CxxMut<'a, Inventory>;
+        unsafe fn inventory<'a>(self: &'a Player) -> CxxMut<'a, Inventory>;
         fn same(a: CxxMut<Inventory>, b: CxxMut<Inventory>) -> bool;
         #[rust_name = "inspect_read"]
         fn inspect(v: CxxRef<'_, Inventory>) -> i32;
@@ -71,8 +71,10 @@ pub fn exercise() {
         assert!(null.cxx_ref().is_none() && null.cxx_mut().is_none());
     }
     let player = ffi::player().unwrap();
-    let a = player.inventory();
-    let b = player.inventory();
+    // SAFETY: User owns a stable mutable Storage subobject for the entire
+    // borrow of player. Inventory operations allow aliases and never replace
+    // the storage, including when both handles designate the same object.
+    let (a, b) = unsafe { (player.inventory(), player.inventory()) };
     assert!(ffi::same(a, b));
     assert_eq!(ffi::inspect_read(a.as_const()), 17);
     assert_eq!(ffi::inspect_write(a), -1);

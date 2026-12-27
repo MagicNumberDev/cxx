@@ -199,6 +199,8 @@ impl Project {
 //           include/
 //              rust/
 //                 cxx.h
+//                 cxx_codec.h
+//                 cxx_function.h
 //              $CARGO_PKG_NAME/
 //                 .../
 //                    lib.rs.h
@@ -382,17 +384,34 @@ fn make_crate_dir(prj: &Project) -> PathBuf {
 
 fn make_include_dir(prj: &Project) -> Result<PathBuf> {
     let include_dir = prj.out_dir.join("cxxbridge").join("include");
-    let cxx_h = include_dir.join("rust").join("cxx.h");
-    let ref shared_cxx_h = prj.shared_dir.join("rust").join("cxx.h");
-    if let Some(original) = env::var_os("DEP_CXXBRIDGE1_HEADER") {
-        out::absolute_symlink_file(&original, cxx_h)?;
-        let _ = out::absolute_symlink_file(&original, shared_cxx_h);
-    } else if out::write(shared_cxx_h, bridge::include::HEADER.as_bytes()).is_ok() {
-        out::relative_symlink_file(shared_cxx_h, cxx_h)?;
-    } else {
-        // The shared directory is only a debugging convenience and may not be
-        // writable, for example when the build script runs in a sandbox.
-        out::write(cxx_h, bridge::include::HEADER.as_bytes())?;
+    let rust_dir = include_dir.join("rust");
+    let shared_dir = prj.shared_dir.join("rust");
+    // Without a direct dependency on cxx, use the headers bundled in cxx-build.
+    for (name, key, contents) in [
+        ("cxx.h", "DEP_CXXBRIDGE1_HEADER", bridge::include::HEADER),
+        (
+            "cxx_codec.h",
+            "DEP_CXXBRIDGE1_HEADER_CODEC",
+            include_str!("bridge/include/cxx_codec.h"),
+        ),
+        (
+            "cxx_function.h",
+            "DEP_CXXBRIDGE1_HEADER_FUNCTION",
+            include_str!("bridge/include/cxx_function.h"),
+        ),
+    ] {
+        let header = rust_dir.join(name);
+        let shared = shared_dir.join(name);
+        if let Some(original) = env::var_os(key) {
+            out::absolute_symlink_file(&original, header)?;
+            let _ = out::absolute_symlink_file(&original, shared);
+        } else if out::write(&shared, contents.as_bytes()).is_ok() {
+            out::relative_symlink_file(shared, header)?;
+        } else {
+            // The shared directory is only a debugging convenience and may not be
+            // writable, for example when the build script runs in a sandbox.
+            out::write(header, contents.as_bytes())?;
+        }
     }
     Ok(include_dir)
 }

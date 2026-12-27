@@ -30,7 +30,7 @@ pub(crate) struct Types<'a> {
     pub required_trivial: UnorderedMap<&'a Ident, Vec<TrivialReason<'a>>>,
     #[cfg_attr(not(proc_macro), expect(dead_code))]
     pub required_unpin: UnorderedMap<&'a Ident, UnpinReason<'a>>,
-    pub impls: OrderedMap<ImplKey<'a>, ConditionalImpl<'a>>,
+    pub impls: Implementations<'a>,
     pub imports: UnorderedMap<&'a Type, &'a syn::Path>,
     pub resolutions: UnorderedMap<&'a Ident, Resolution<'a>>,
     #[cfg_attr(not(proc_macro), expect(dead_code))]
@@ -44,6 +44,24 @@ pub(crate) struct Types<'a> {
     /// Index into `instances` for each `#[cxx_instance(...)]` declaration, by
     /// the Rust name it introduces.
     pub instance_index: UnorderedMap<&'a Ident, usize>,
+}
+
+// A shared borrow of a tagged pointer must not contribute to the cfg of
+// its owner. The build generator sees only retained declarations. The Rust
+// generator also needs the complementary cfg when the owner is conditional.
+pub(crate) struct Implementations<'a> {
+    pub primary: OrderedMap<ImplKey<'a>, ConditionalImpl<'a>>,
+    // A fallback is keyed by the full native pointer, including its kind.
+    pub projections: OrderedMap<NativeType, (ImplKey<'a>, ComputedCfg<'a>)>,
+}
+
+#[cfg(not(proc_macro))]
+impl<'a> Implementations<'a> {
+    pub(crate) fn keys(&self) -> impl Iterator<Item = &ImplKey<'a>> {
+        self.primary
+            .keys()
+            .chain((&self.projections).into_iter().map(|(_, (key, _))| key))
+    }
 }
 
 pub(crate) struct ConditionalImpl<'a> {
@@ -66,7 +84,7 @@ impl<'a> Types<'a> {
         let mut aliases = UnorderedMap::new();
         let mut untrusted = UnorderedMap::new();
         let mut impls = OrderedMap::new();
-        let mut imports = UnorderedMap::new();
+        let mut providers = UnorderedMap::new();
         let mut resolutions = UnorderedMap::new();
         let mut associated_fn = UnorderedMap::new();
         let mut templates = UnorderedMap::new();
@@ -84,6 +102,7 @@ impl<'a> Types<'a> {
                 all: &'s mut OrderedMap<&'a Type, ComputedCfg<'a>>,
                 direct: &'s mut OrderedMap<&'a Type, ComputedCfg<'a>>,
                 operations: &'s mut OrderedMap<&'a Type, ComputedCfg<'a>>,
+                shared: bool,
                 credential: bool,
                 nested: bool,
                 cfg: ComputedCfg<'a>,
@@ -101,7 +120,13 @@ impl<'a> Types<'a> {
                     // a Rust borrow. Don't even instantiate reads of the target.
                     let credential = self.credential;
                     self.credential |= matches!(ty, Type::NativeRef(_));
-                    if !self.credential {
+                    let shared = self.shared;
+                    self.shared = matches!(ty, Type::Ref(r) if !r.mutable);
+                    let shared_handle = shared
+                        && ty
+                            .native_constructor()
+                            .is_some_and(|p| p.pointer == crate::syntax::PointerMode::Tagged);
+                    if !self.credential && !shared_handle {
                         self.operations
                             .entry(ty)
                             .and_modify(|c| c.merge_or(self.cfg.clone()))
@@ -125,6 +150,7 @@ impl<'a> Types<'a> {
                     }
                     visit::visit_type(self, ty);
                     self.nested = nested;
+                    self.shared = shared;
                     self.credential = credential;
                 }
             }
@@ -133,6 +159,7 @@ impl<'a> Types<'a> {
                 all,
                 direct,
                 operations,
+                shared: false,
                 credential: false,
                 nested: false,
                 cfg: cfg.into(),
@@ -291,11 +318,7 @@ impl<'a> Types<'a> {
                 && let Some(key) = imp.ty.impl_key(&type_names)
             {
                 if let Some(source) = &imp.reuse {
-                    if !imp.ty.native_application()
-                        && !imp.ty.rust_container()
-                        && (!key.inner().leaf().is_atom()
-                            || key.inner().native_constructor().is_none())
-                    {
+                    if !can_reuse(&imp.ty) {
                         cx.error(imp, "#[cxx_reuse] requires a nested standard type; use a type alias for a named leaf");
                         continue;
                     }
@@ -306,24 +329,7 @@ impl<'a> Types<'a> {
                         );
                         continue;
                     }
-                    if (imp.ty.native_application() || imp.ty.rust_container())
-                        && let Some(prev) = imports.insert(&imp.ty, source)
-                        && prev.to_token_stream().to_string()
-                            != source.to_token_stream().to_string()
-                    {
-                        cx.error(imp, "conflicting providers for the same native operation");
-                    }
-                    let mut ty = &imp.ty;
-                    while let Some(node) = ty.native_constructor() {
-                        if node.needs_marker()
-                            && let Some(prev) = imports.insert(ty, source)
-                            && prev.to_token_stream().to_string()
-                                != source.to_token_stream().to_string()
-                        {
-                            cx.error(imp, "conflicting providers for the same native operation");
-                        }
-                        ty = &node.inner;
-                    }
+                    import_operations(cx, &imp.ty, source, &type_names, &mut providers);
                 }
                 if let ImplKey::NativeRead(read) = &key
                     && imp.reuse.is_none()
@@ -356,6 +362,22 @@ impl<'a> Types<'a> {
             }
         }
 
+        // The generators look up the source by the spelling at each use site,
+        // but aliases of the same specialization must agree on the provider.
+        let mut imports = UnorderedMap::new();
+        if apis
+            .iter()
+            .any(|api| matches!(api, Api::Impl(imp) if imp.reuse.is_some()))
+        {
+            for ty in all.keys().copied() {
+                if let Some(key) = ty.impl_key(&type_names)
+                    && let Some(&source) = providers.get(&key)
+                {
+                    imports.insert(ty, source);
+                }
+            }
+        }
+
         // All these APIs may contain types passed by value. We need to ensure
         // we check that this is permissible. We do this _after_ scanning all
         // the APIs above, in case some function or struct references a type
@@ -384,7 +406,10 @@ impl<'a> Types<'a> {
             untrusted,
             required_trivial,
             required_unpin,
-            impls,
+            impls: Implementations {
+                primary: impls,
+                projections: OrderedMap::new(),
+            },
             imports,
             resolutions,
             associated_fn,
@@ -404,7 +429,7 @@ impl<'a> Types<'a> {
             if !key.is_implicit_impl_ok(&types) {
                 continue;
             }
-            let mut request = |key, cfg: &ComputedCfg<'a>| match types.impls.entry(key) {
+            let mut request = |key, cfg: &ComputedCfg<'a>| match types.impls.primary.entry(key) {
                 Entry::Vacant(entry) => {
                     entry.insert(ConditionalImpl::from(cfg.clone()));
                 }
@@ -429,13 +454,73 @@ impl<'a> Types<'a> {
         for api in apis {
             if let Api::Impl(imp) = api
                 && imp.reuse.is_none()
-                && types.imports.contains_key(&imp.ty)
+                && let Some(provider) = types.imports.get(&imp.ty)
             {
                 cx.error(
                     imp,
-                    "a native operation cannot be both imported and defined locally",
+                    format!(
+                        "a native operation cannot be both imported and defined locally: `{}` from `{}`",
+                        NativeType::resolve(&imp.ty, &types.type_names()).unwrap().to_fully_qualified(),
+                        provider.to_token_stream(),
+                    ),
                 );
             }
+        }
+
+        // The parser classifies extension pointers before cfg stripping. If
+        // a factory disappears, request just the projection of the remaining
+        // borrow. Reuse any projection already needed by a nested occurrence.
+        for (ty, cfg) in &types.all {
+            let Type::Ref(r) = ty else { continue };
+            if r.mutable
+                || !r
+                    .inner
+                    .native_constructor()
+                    .is_some_and(|p| p.pointer == crate::syntax::PointerMode::Tagged)
+            {
+                continue;
+            }
+            let names = types.type_names();
+            let Some(owner) = r.inner.impl_key(&names) else {
+                continue;
+            };
+            if !owner.is_implicit_impl_ok(&types) && !types.impls.primary.contains_key(&owner) {
+                continue;
+            }
+            if let Some(full) = types.impls.primary.get(&owner)
+                && (full.cfg == *cfg
+                    || matches!(
+                        full.cfg,
+                        ComputedCfg::Leaf(crate::syntax::cfg::CfgExpr::Unconditional)
+                    ))
+            {
+                continue;
+            }
+            let Some(identity) = NativeType::resolve(&r.inner, &names) else {
+                continue;
+            };
+            let mut key = owner.key().clone();
+            key.symbol = crate::syntax::mangle::instance(&identity);
+            if let Some(read) = types
+                .impls
+                .primary
+                .keys()
+                .find(|k| matches!(k, ImplKey::PointerRead(p) if p.symbol == key.symbol))
+            {
+                let read = read.key().clone();
+                types
+                    .impls
+                    .primary
+                    .entry(ImplKey::PointerRead(read))
+                    .and_modify(|c| c.cfg.merge_or(cfg.clone()));
+                continue;
+            }
+            types
+                .impls
+                .projections
+                .entry(identity)
+                .and_modify(|(_, existing)| existing.merge_or(cfg.clone()))
+                .or_insert((ImplKey::PointerRead(key), cfg.clone()));
         }
 
         let mut unresolved_structs = types.structs.keys();
@@ -593,6 +678,55 @@ impl<'a> From<&'a Impl> for ConditionalImpl<'a> {
         ConditionalImpl {
             cfg: ComputedCfg::Leaf(&imp.cfg),
             explicit_impl: Some(imp),
+        }
+    }
+}
+
+// A named leaf already carries its provider through the extern type alias.
+// Flat runtime operations and upstream handles keep their original ABI.
+fn can_reuse(ty: &Type) -> bool {
+    ty.native_application()
+        || ty.rust_container()
+        || ty.native_constructor().is_some_and(|node| {
+            node.needs_marker() && (ty.leaf().is_atom() || ty.leaf().native_application())
+        })
+}
+
+// Visit the already classified operations, including all ordered arguments.
+// A nested smart pointer is a PointerRead, never an implicit owner request.
+fn import_operations<'a>(
+    cx: &mut Errors,
+    ty: &'a Type,
+    source: &'a syn::Path,
+    names: &TypeNames,
+    providers: &mut UnorderedMap<ImplKey<'a>, &'a syn::Path>,
+) {
+    if can_reuse(ty)
+        && let Some(key) = ty.impl_key(names)
+        && let Some(previous) = providers.insert(key, source)
+        && previous.to_token_stream().to_string() != source.to_token_stream().to_string()
+    {
+        cx.error(
+            source,
+            format!(
+                "conflicting providers for the same native operation on `{}`: `{}` and `{}`",
+                NativeType::resolve(ty, names).unwrap().to_fully_qualified(),
+                previous.to_token_stream(),
+                source.to_token_stream(),
+            ),
+        );
+        cx.error(previous, "first provider selected here");
+    }
+    match ty {
+        Type::Apply(app) => {
+            for arg in &app.args {
+                import_operations(cx, arg, source, names, providers);
+            }
+        }
+        _ => {
+            if let Some(node) = ty.native_constructor() {
+                import_operations(cx, &node.inner, source, names, providers);
+            }
         }
     }
 }

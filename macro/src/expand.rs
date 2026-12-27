@@ -30,11 +30,16 @@ use syn::{GenericParam, Generics, Lifetime, Result, Token, Visibility, parse_quo
 pub(crate) fn bridge(mut ffi: Module) -> Result<TokenStream> {
     let ref mut errors = Errors::new();
 
+    // Module-level #[cxx_alias(Name = Type)] is a Rust-only projection.
+    // Keep selectors out of the API list seen by both operation collectors.
+    let (aliases, attributes): (Vec<_>, Vec<_>) = mem::take(&mut ffi.attrs)
+        .into_iter()
+        .partition(|attr| attr.path().is_ident("cxx_alias"));
     let mut cfg = CfgExpr::Unconditional;
     let mut doc = Doc::new();
     let attrs = attrs::parse(
         errors,
-        mem::take(&mut ffi.attrs),
+        attributes,
         attrs::Parser {
             cfg: Some(&mut cfg),
             doc: Some(&mut doc),
@@ -64,7 +69,106 @@ pub(crate) fn bridge(mut ffi: Module) -> Result<TokenStream> {
     check::typecheck(errors, apis, types, generator);
     errors.propagate()?;
 
-    expand(ffi, doc, attrs, apis, types)
+    let aliases = expand_aliases(aliases, types)?;
+    expand(ffi, doc, attrs, apis, types, aliases)
+}
+
+// Parse each selector in isolation using the bridge's existing type grammar.
+// Only the type and cfg from the checked bridge may reach the output. In
+// particular, naming a nested pointer must not turn a projection into an owner.
+fn expand_aliases(aliases: Vec<syn::Attribute>, types: &Types) -> Result<TokenStream> {
+    use crate::syntax::PointerMode;
+    use crate::syntax::file::Item;
+    use syn::parse::ParseStream;
+
+    let mut names = UnorderedSet::new();
+    let mut out = TokenStream::new();
+    for attr in aliases {
+        let (name, ty) = attr.parse_args_with(|input: ParseStream| {
+            let name: Ident = input.parse()?;
+            input.parse::<Token![=]>()?;
+            let ty: syn::Type = input.parse()?;
+            Ok((name, ty))
+        })?;
+        if name
+            .to_string()
+            .trim_start_matches("r#")
+            .starts_with("cxxbridge")
+            || syntax::Atom::from(&name).is_some()
+            || syntax::application::Constructor::from_name(&name).is_some()
+            || types.resolutions.contains_key(&name)
+            || types.templates.contains_key(&name)
+            || !names.insert(name.clone())
+        {
+            return Err(syn::Error::new(
+                name.span(),
+                "duplicate or reserved bridge alias name",
+            ));
+        }
+        let mut errors = Errors::new();
+        let mut selector = syntax::parse_items(
+            &mut errors,
+            vec![Item::Impl(syn::parse2(quote!(impl #ty {}))?)],
+            false,
+            &Namespace::ROOT,
+        );
+        errors.propagate()?;
+        let Some(Api::Impl(mut selector)) = selector.pop() else {
+            unreachable!()
+        };
+        if !selector.ty.is_native_container() && !matches!(selector.ty, Type::Apply(_)) {
+            return Err(syn::Error::new_spanned(ty, "expected a bridge composition"));
+        }
+        // An isolated selector does not know about named template instances
+        // or whether a handle occurs only as a projection. Match only modes
+        // that actually exist, preferring a by-value use when there is one.
+        for mode in [PointerMode::Tagged, PointerMode::Borrowed] {
+            if types.all.contains_key(&selector.ty) {
+                break;
+            }
+            if let Type::UniquePtr(ptr) | Type::SharedPtr(ptr) | Type::WeakPtr(ptr) =
+                &mut selector.ty
+            {
+                ptr.pointer = mode;
+            }
+        }
+        let Some((&actual, cfg)) = (&types.all).into_iter().find(|(t, _)| **t == &selector.ty)
+        else {
+            return Err(syn::Error::new_spanned(
+                ty,
+                "alias target is not used in this bridge; an alias cannot request new operations",
+            ));
+        };
+        // Nested native arguments and value carriers have already passed
+        // closed_target. Flat smart pointers can still carry a lifetime.
+        if types.contains_elided_lifetime(actual)
+            || matches!(actual.leaf(), Type::Ident(id) if !id.generics.lifetimes.is_empty())
+        {
+            return Err(syn::Error::new_spanned(
+                ty,
+                "bridge aliases require a type without borrowed lifetimes",
+            ));
+        }
+        // Spell an unambiguous owner directly. A shared reference with a
+        // separately gated factory must use the cfg-selected handle instead.
+        let mut target = TokenStream::new();
+        if let Some(node) = actual.native_constructor()
+            && node.pointer == PointerMode::Tagged
+            && let Some(key) = actual.impl_key(&types.type_names())
+            && types
+                .impls
+                .primary
+                .get(&key)
+                .is_some_and(|op| op.cfg == *cfg)
+        {
+            node.write_rust_type(&mut target, &node.inner, node.inner.leaf());
+        } else {
+            actual.to_tokens(&mut target);
+        }
+        let cfg = cfg.into_attr();
+        out.extend(quote! { #cfg pub type #name = #target; });
+    }
+    Ok(out)
 }
 
 fn needs_pointer_atomics(sig: &Signature) -> bool {
@@ -172,8 +276,8 @@ fn expand(
     attrs: OtherAttrs,
     apis: &[Api],
     types: &Types,
+    mut expanded: TokenStream,
 ) -> Result<TokenStream> {
-    let mut expanded = TokenStream::new();
     let mut hidden = TokenStream::new();
     let mut forbid = TokenStream::new();
 
@@ -233,6 +337,22 @@ fn expand(
     {
         expanded.extend(quote! { #[doc(hidden)] pub enum cxxbridgeNativeOps {} });
     }
+    expanded.extend(expand_pointer_tags(types));
+    // A map or set reached through another type requests reads only. An
+    // explicit impl additionally requires lookup in the selected provider.
+    if types
+        .into_iter()
+        .any(|ty| matches!(ty, Type::Apply(a) if a.kind.lookup()))
+    {
+        expanded.extend(quote! {
+            #[doc(hidden)]
+            #[diagnostic::on_unimplemented(
+                message = "missing lookup operation for `{Self}` in the selected bridge",
+                note = "add an explicit impl for this collection in the #[cxx_reuse] provider"
+            )]
+            pub trait cxxbridgeLookup {}
+        });
+    }
     let mut markers = MarkerRegistry::new();
     // A borrowed smart pointer uses a tag even if its only use is an
     // opaque native credential and no read operation is instantiated.
@@ -255,9 +375,17 @@ fn expand(
         }
     }
 
-    for (impl_key, conditional_impl) in &types.impls {
+    for (impl_key, conditional_impl) in &types.impls.primary {
         let key = impl_key.key();
-        if matches!(impl_key, ImplKey::PointerRead(_)) && types.imports.contains_key(key.outer) {
+        if matches!(impl_key, ImplKey::Lookup(_)) {
+            let ty = key.outer;
+            let cfg = conditional_impl.cfg.into_attr();
+            expanded.extend(quote! { #cfg impl cxxbridgeLookup for #ty {} });
+        }
+        if let Some(provider) = types.imports.get(key.outer)
+            && key.outer.native_constructor().is_some()
+        {
+            expanded.extend(expand_import_check(impl_key, conditional_impl, provider));
             continue;
         }
         match impl_key {
@@ -311,16 +439,7 @@ fn expand(
                 _ => "native-operation",
             };
             let identity = marker_identity(key.outer, types);
-            if !markers.claim(&marker, operation, &identity, key.begin_span)? {
-                if types.imports.get(key.outer).is_some() {
-                    continue;
-                }
-            } else if let Some(source) = types.imports.get(key.outer) {
-                expanded.extend(quote! {
-                    #cfg #[doc(hidden)] #[allow(unused_imports)] pub use #source::#marker;
-                });
-                continue;
-            } else {
+            if markers.claim(&marker, operation, &identity, key.begin_span)? {
                 expanded.extend(quote! { #cfg #[doc(hidden)] pub enum #marker {} });
             }
         }
@@ -353,7 +472,8 @@ fn expand(
                 expanded.extend(expand_weak_ptr(ident, types, conditional_impl));
             }
             ImplKey::PointerRead(key) => {
-                expanded.extend(expand_pointer_read(key, conditional_impl, types));
+                let tag = operation_marker(key, conditional_impl, types);
+                expanded.extend(expand_pointer_read(key, conditional_impl, types, tag));
             }
             ImplKey::VectorReserve(key) => {
                 expanded.extend(expand_vector_reserve(key, conditional_impl, types));
@@ -408,6 +528,101 @@ fn expand(
         )]
         #vis #mod_token #ident #expanded
     })
+}
+
+// This trait names a concrete handle, it grants no pointer operations. Only
+// the tag is imported. The pointer kind and target are fixed by this bridge.
+fn expand_pointer_tags(types: &Types) -> TokenStream {
+    use crate::syntax::PointerMode;
+    let mut tags = TokenStream::new();
+    for (ty, cfg) in &types.all {
+        let Some(node) = ty.native_constructor() else {
+            continue;
+        };
+        let borrowed = node.pointer == PointerMode::Borrowed;
+        if node.pointer == PointerMode::Default
+            || (borrowed && !node.inner.leaf().native_application())
+        {
+            continue;
+        }
+        let inner = &node.inner;
+        let kind = node.pointer_kind();
+        let name = &node.name;
+        let leaf = inner.leaf();
+        let tag = if leaf.native_application() {
+            match types.imports.get(ty) {
+                Some(provider) => quote_spanned! {provider.segments[0].ident.span()=>
+                    <#inner as #provider::cxxbridgePointerTag<::cxx::memory::#kind, #borrowed>>::Tag
+                },
+                None => quote!(cxxbridgeNativeOps),
+            }
+        } else if leaf.is_atom() {
+            node.standard_marker().into_token_stream()
+        } else {
+            quote!(#leaf)
+        };
+        let key = ty.impl_key(&types.type_names()).unwrap();
+        let active = types.impls.primary.get(&key).map_or(cfg, |op| &op.cfg);
+        let enabled = active.into_attr();
+        let handle = if borrowed {
+            quote!(::cxx::memory::PtrRef<#inner, ::cxx::memory::#kind, Self::Tag>)
+        } else {
+            quote!(::cxx::#name<#inner, Self::Tag>)
+        };
+        tags.extend(quote! {
+            #enabled impl cxxbridgePointerTag<::cxx::memory::#kind, #borrowed> for #inner {
+                type Tag = #tag;
+                type Handle = #handle;
+            }
+        });
+        if borrowed || enabled.is_none() || active == cfg {
+            continue;
+        }
+        // A conditional factory can disappear while a shared borrow survives.
+        // The same signature then refers to a view with no owner operations.
+        let owner = active.as_meta();
+        let uses = cfg.into_attr();
+        let identity = marker_identity(ty, types);
+        let existing = types.impls.primary.keys().find(
+            |k| matches!(k, ImplKey::PointerRead(p) if p.symbol == mangle::instance(&identity)),
+        );
+        let view = if let Some(read) = existing {
+            let outer = read.key().outer;
+            quote!(#outer)
+        } else {
+            let marker = operation_marker_ident("PointerRead_", &identity);
+            let marker_def = quote! { #[doc(hidden)] pub enum #marker {} };
+            if let Some((read, condition)) = types.impls.projections.get(&identity) {
+                let op = ConditionalImpl::from(condition.clone());
+                let body = expand_pointer_read(read.key(), &op, types, quote!(#marker));
+                tags.extend(
+                    quote! { #uses #[cfg(not(#owner))] #marker_def #[cfg(not(#owner))] #body },
+                );
+            } else {
+                tags.extend(quote! { #uses #[cfg(not(#owner))] #marker_def });
+            }
+            quote!(::cxx::memory::PtrRef<#inner, ::cxx::memory::#kind, #marker>)
+        };
+        tags.extend(quote! {
+            #uses #[cfg(not(#owner))]
+            impl cxxbridgePointerTag<::cxx::memory::#kind, false> for #inner {
+                type Tag = ();
+                type Handle = #view;
+            }
+        });
+    }
+    if tags.is_empty() && !types.into_iter().any(Type::native_application) {
+        return tags;
+    }
+    quote! {
+        #[doc(hidden)]
+        #[diagnostic::on_unimplemented(
+            message = "missing pointer operation for `{Self}` and `{Kind}` in the selected bridge (borrowed = {BORROWED})",
+            note = "provide the requested pointer kind and access mode in the #[cxx_reuse] provider"
+        )]
+        pub trait cxxbridgePointerTag<Kind, const BORROWED: bool> { type Tag; type Handle; }
+        #tags
+    }
 }
 
 fn expand_struct(strct: &Struct) -> TokenStream {
@@ -2643,6 +2858,49 @@ fn vector_unique_ptr(
     }
 }
 
+// Verify the exact operation at the import, even when no method is called.
+// A provider for the same target with only a read is not a pointer owner.
+fn expand_import_check(
+    impl_key: &ImplKey,
+    conditional: &ConditionalImpl,
+    provider: &syn::Path,
+) -> TokenStream {
+    let key = impl_key.key();
+    let cfg = conditional.cfg.into_attr();
+    let node = key.outer.native_constructor().unwrap();
+    let inner = &node.inner;
+    let kind = node.pointer_kind();
+    let mut export = TokenStream::new();
+    let tag = if inner.leaf().is_atom() {
+        let marker = node.standard_marker();
+        if !matches!(impl_key, ImplKey::PointerRead(_)) {
+            export = quote! { #cfg #[doc(hidden)] pub type #marker = #provider::#marker; };
+        }
+        quote!(#marker)
+    } else if node.pointer != syntax::PointerMode::Default {
+        let borrowed = node.pointer == syntax::PointerMode::Borrowed;
+        quote!(<#inner as cxxbridgePointerTag<::cxx::memory::#kind, #borrowed>>::Tag)
+    } else {
+        quote!(#provider::cxxbridgeNativeOps)
+    };
+    let bound = match impl_key {
+        ImplKey::UniquePtr(_) => quote!(::cxx::memory::UniquePtrTarget<#tag>),
+        ImplKey::SharedPtr(_) => quote!(::cxx::memory::SharedPtrTarget<#tag>),
+        ImplKey::WeakPtr(_) => quote!(::cxx::memory::WeakPtrTarget<#tag>),
+        ImplKey::PointerRead(_) => quote!(::cxx::memory::PointerRead<::cxx::memory::#kind, #tag>),
+        ImplKey::VectorRead(_) => quote!(::cxx::private::VectorRead<#tag>),
+        ImplKey::CxxOptional(_) => quote!(::cxx::optional::OptionalElement<#tag>),
+        _ => unreachable!(),
+    };
+    quote_spanned! {key.begin_span=>
+        #export
+        #cfg const _: () = {
+            fn require_provider<T: #bound>() {}
+            let _ = require_provider::<#inner>;
+        };
+    }
+}
+
 // The tag is a trait argument, never stored in the borrowed object. A local
 // leaf satisfies coherence even if the element itself is a foreign generic.
 fn operation_marker(
@@ -2676,9 +2934,11 @@ fn expand_rust_container(
     let cfg = conditional.cfg.into_attr();
     let marker = rust_read_marker(key, types);
     if let Some(provider) = types.imports.get(ty) {
-        return quote! {
+        let lookup = (a.kind.lookup() && conditional.explicit_impl.is_some())
+            .then(|| quote!(+ #provider::cxxbridgeLookup));
+        return quote_spanned! {provider.segments[0].ident.span()=>
             #cfg const _: () = {
-                fn check<T: ::cxx::private::RustRead<#provider::#marker>>() {}
+                fn check<T: ::cxx::private::RustRead<#provider::#marker> #lookup>() {}
                 let _ = check::<#ty>;
             };
         };
@@ -2770,9 +3030,22 @@ fn expand_native_read(
     let cfg = conditional.cfg.into_attr();
     let marker = native_read_marker(key, types);
     if let Some(provider) = types.imports.get(ty) {
-        return quote! {
+        let Type::Apply(a) = ty else { unreachable!() };
+        let lookup = (a.kind.lookup() && conditional.explicit_impl.is_some())
+            .then(|| quote!(+ #provider::cxxbridgeLookup));
+        let visit = (a.kind.lookup() || a.kind.sequence())
+            .then(|| quote!(+ ::cxx::private::NativeVisit<#provider::#marker>));
+        let mut fields = TokenStream::new();
+        if matches!(a.kind, Kind::CxxTuple | Kind::CxxVariant) {
+            for (i, arg) in a.args.iter().enumerate() {
+                fields.extend(
+                    quote!(+ ::cxx::private::NativeField<#provider::#marker, #i, Field = #arg>),
+                );
+            }
+        }
+        return quote_spanned! {provider.segments[0].ident.span()=>
             #cfg const _: () = {
-                fn check<T: ::cxx::private::NativeRead<#provider::#marker>>() {}
+                fn check<T: ::cxx::private::NativeRead<#provider::#marker> #lookup #visit #fields>() {}
                 let _ = check::<#ty>;
             };
         };
@@ -2856,9 +3129,9 @@ fn expand_pointer_read(
     key: &NamedImplKey,
     conditional: &ConditionalImpl,
     types: &Types,
+    tag: TokenStream,
 ) -> TokenStream {
     let cfg = conditional.cfg.into_attr();
-    let tag = operation_marker(key, conditional, types);
     let kind = key.outer.native_constructor().unwrap().pointer_kind();
     let (generics, inner) = generics::split_for_impl(key, conditional, types);
     let read = format!("{}$read", key.symbol);
@@ -2921,7 +3194,8 @@ fn expand_vector_read(
     types: &Types,
 ) -> TokenStream {
     let cfg = conditional.cfg.into_attr();
-    let exclude_full = if let Some(full) = types.impls.get(&ImplKey::CxxVector(key.clone())) {
+    let exclude_full = if let Some(full) = types.impls.primary.get(&ImplKey::CxxVector(key.clone()))
+    {
         if full.cfg.into_attr().is_none() {
             return TokenStream::new();
         }

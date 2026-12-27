@@ -174,10 +174,10 @@ std::int32_t invoke_saved(std::int32_t n) { return transform_slot.invoke(n); }
 void clear() { transform_slot.replace(nullptr); }
 
 namespace {
-std::size_t living_owners = 0;
-std::size_t destroyed_owners = 0;
-const void *last_owner_address = nullptr;
-std::size_t owner_calls = 0;
+thread_local std::size_t living_owners = 0;
+thread_local std::size_t destroyed_owners = 0;
+thread_local const void *last_owner_address = nullptr;
+thread_local std::size_t owner_calls = 0;
 
 std::uint64_t fnv1a(const std::uint8_t *data, std::size_t length) {
   std::uint64_t hash = 1469598103934665603ULL;
@@ -224,18 +224,16 @@ LivingOwner::LivingOwner(LivingOwner &&other) noexcept
 }
 
 LivingOwner &LivingOwner::operator=(LivingOwner &&other) noexcept {
-  if (this != &other) {
-    if (owns_ && !other.owns_) {
-      --living_owners;
-      ++destroyed_owners;
-    } else if (!owns_ && other.owns_) {
-      ++living_owners;
-    }
-    owns_ = other.owns_;
+  if (this == &other) {
+    return *this;
   }
-  id_ = other.id_;
-  other.id_ = -1;
-  other.owns_ = false;
+  // The incoming resource is already counted. Only the displaced one dies.
+  if (owns_) {
+    --living_owners;
+    ++destroyed_owners;
+  }
+  id_ = std::exchange(other.id_, -1);
+  owns_ = std::exchange(other.owns_, false);
   last_owner_address = this;
   return *this;
 }
@@ -251,10 +249,129 @@ std::size_t LivingOwner::live() { return living_owners; }
 std::size_t LivingOwner::destroyed() { return destroyed_owners; }
 const void *LivingOwner::last_address() { return last_owner_address; }
 
+void check_owner_moves() {
+  const auto live = LivingOwner::live();
+  const auto destroyed = LivingOwner::destroyed();
+  LivingOwner first(1), second(2);
+  auto &alias = first;
+  first = std::move(alias);
+  if (first.id() != 1 || LivingOwner::live() != live + 2 ||
+      LivingOwner::destroyed() != destroyed) {
+    throw std::logic_error("self-move changed the owner");
+  }
+  first = std::move(second);
+  if (first.id() != 2 || second.id() != -1 || LivingOwner::live() != live + 1 ||
+      LivingOwner::destroyed() != destroyed + 1) {
+    throw std::logic_error("move assignment did not release the old owner");
+  }
+  second = std::move(first);
+  if (second.id() != 2 || first.id() != -1 || LivingOwner::live() != live + 1 ||
+      LivingOwner::destroyed() != destroyed + 1) {
+    throw std::logic_error("move into an empty owner changed the counts");
+  }
+}
+
 ObserveCodec::Native ObserveCodec::lift(ObserveCodec::Repr value) {
   // The by-value Repr dies before the target runs; returning a view into it
   // would dangle. The token only compares addresses and never dereferences.
   return OwnerView{value.get()};
+}
+
+namespace {
+// Record the order without allocating in a destructor. Slots are numbered
+// by construction order, so a successful call must end in 21.
+thread_local char scoped_trace[32];
+thread_local std::size_t trace_size = 0;
+// A nested call temporarily pushes its own pair. The previous pair must
+// still be at its original addresses when the outer lower resumes.
+thread_local const OwnerCodec::Storage *active_storage = nullptr;
+
+void record_scoped(char event) noexcept {
+  if (trace_size < sizeof(scoped_trace)) {
+    scoped_trace[trace_size++] = event;
+  }
+}
+} // namespace
+
+rust::String take_scoped_trace() {
+  rust::String trace(scoped_trace, trace_size);
+  trace_size = 0;
+  return trace;
+}
+
+OwnerCodec::Storage::Storage(Repr owner) noexcept
+    : value(std::move(*owner)), previous(active_storage),
+      position(previous ? previous->position + 1 : 1) {
+  active_storage = this;
+}
+
+OwnerCodec::Storage::~Storage() noexcept {
+  record_scoped(static_cast<char>('0' + position));
+  active_storage = previous;
+}
+
+OwnerCodec::Storage OwnerCodec::prepare(Repr owner) {
+  record_scoped('P');
+  if (!owner || owner->id() == -1) {
+    throw std::runtime_error("prepare failed");
+  }
+  return Storage(std::move(owner));
+}
+
+OwnerCodec::Native OwnerCodec::view(Storage &storage) {
+  record_scoped('V');
+  if (storage.value.id() == -2) {
+    throw std::runtime_error("view failed");
+  }
+  return storage.value;
+}
+
+const LivingOwner &scoped_pair(const LivingOwner &first, const LivingOwner &second,
+                               std::unique_ptr<LivingOwner> tail) {
+  record_scoped('T');
+  if (!active_storage || !active_storage->previous ||
+      &first != &active_storage->previous->value || &second != &active_storage->value ||
+      &second != LivingOwner::last_address() || !tail || first.id() != 10 ||
+      tail->id() != 30) {
+    throw std::logic_error("lost an argument before target");
+  }
+  if (second.id() == -3) {
+    throw std::runtime_error("target failed");
+  }
+  if (second.id() == 21 && !reenter_scoped_pair()) {
+    throw std::logic_error("nested scoped call failed");
+  }
+  return second;
+}
+
+OwnerCodec::Repr OwnerCodec::lower(Native owner) {
+  record_scoped('L');
+  if (!active_storage || !active_storage->previous ||
+      std::addressof(owner) != std::addressof(active_storage->value)) {
+    throw std::logic_error("storage moved or destroyed before lower");
+  }
+  if (owner.id() == -4) {
+    throw std::runtime_error("lower failed");
+  }
+  return make_owner(owner.id());
+}
+
+TextCodec::Storage TextCodec::prepare(Repr text) {
+  return std::string(text.data() ? text.data() : "", text.size());
+}
+
+TextCodec::Native TextCodec::view(Storage &storage) noexcept {
+  return TextView{storage.data(), storage.size()};
+}
+
+TextView scoped_text(TextView text) noexcept { return text; }
+
+TextKindAlias scoped_text_kind(TextView text) noexcept {
+  return text.length == 0 ? TextKind::Empty : TextKind::Nonempty;
+}
+
+TextCodec::Repr TextCodec::lower(Native text) {
+  return rust::String(text.data, text.length);
 }
 
 FailingCounterCodec::Native FailingCounterCodec::lift(FailingCounterCodec::Repr value) {

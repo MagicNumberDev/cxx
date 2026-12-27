@@ -183,9 +183,8 @@ void install(rust::Box<Transform> transform) {
 std::int32_t invoke_saved(std::int32_t n);
 void clear();
 
-// Lifetime observation for codecs. `LivingOwner` is movable, counts live
-// instances, and records its latest address; `OwnerView` is an inert token
-// that never dereferences the owner.
+// These diagnostics count owned resources per thread. Each worker constructs,
+// moves and destroys its own LivingOwners. OwnerView is an inert address token.
 class LivingOwner {
 public:
   explicit LivingOwner(std::int32_t id);
@@ -216,6 +215,45 @@ struct ObserveCodec {
   using Repr = std::unique_ptr<LivingOwner>;
   static Native lift(Repr value);
 };
+
+// #[cxx_arg(name = first, via = demo::OwnerCodec::CxxScoped, scoped)]
+// Only the trailing scoped flag selects prepare/view. The codec can have
+// any name (CxxScoped is just an alias here). Without the flag, the bridge
+// still calls lift(Repr). The scoped bridge takes all transferred inputs, calls
+// prepare(Repr) in parameter order and only then calls view(Storage &) on
+// each final local. Never let a view point into a prepare parameter or a
+// moved temporary. Returning Storage by value requires a viable transfer on
+// C++11. This C++17 example also tests guaranteed elision for immovable storage.
+//
+// Native can be a value view or an lvalue reference. The callee must not
+// retain, invalidate or asynchronously capture it. lower must produce an
+// independent Repr before the last storage is destroyed. Specify lower with
+// #[cxx_return(via = demo::OwnerCodec)]. Rust receives an owned Result<T>.
+// Input takeover, local destruction and final transfer must be nonthrowing.
+// The default outer Result channel catches std::exception from conversions
+// and the target. All views unwind before the scoped storage is released.
+struct OwnerCodec {
+  using CxxScoped = OwnerCodec;
+  using Repr = std::unique_ptr<LivingOwner>;
+  using Native = const LivingOwner &;
+  struct Storage {
+    explicit Storage(Repr owner) noexcept;
+    Storage(const Storage &) = delete;
+    Storage &operator=(const Storage &) = delete;
+    ~Storage() noexcept;
+    LivingOwner value;
+    const Storage *previous;
+    std::size_t position;
+  };
+  static Storage prepare(Repr owner);
+  static Native view(Storage &storage);
+  static Repr lower(Native owner);
+};
+
+const LivingOwner &scoped_pair(const LivingOwner &first, const LivingOwner &second,
+                               std::unique_ptr<LivingOwner> tail);
+rust::String take_scoped_trace();
+void check_owner_moves();
 
 struct FailingCounterCodec {
   using Native = std::int32_t;
@@ -249,6 +287,20 @@ struct TextView {
   const char *data;
   std::size_t length;
 };
+
+struct TextCodec {
+  using Repr = rust::String;
+  using Storage = std::string;
+  using Native = TextView;
+  static Storage prepare(Repr text);
+  static Native view(Storage &storage) noexcept;
+  static Repr lower(Native text);
+};
+TextView scoped_text(TextView text) noexcept;
+
+enum class TextKind : std::uint8_t { Empty, Nonempty };
+using TextKindAlias = const TextKind;
+TextKindAlias scoped_text_kind(TextView text) noexcept;
 
 struct ByteView {
   const std::uint8_t *data;

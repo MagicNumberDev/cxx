@@ -17,10 +17,11 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
-DEFAULT_BASELINE = "2e8802e3"
-DEFAULT_OPTIONAL_V1_REV = "f5670e44"
+DEFAULT_BASELINE = "2e8802e36179eba8bf94f140b72a679636eb4d03"
+DEFAULT_OPTIONAL_V1_REV = "fc3f172eeb4078a92cad140c7391fb5aa91c97d8"
 DEFAULT_WORKDIR = Path("target/close-abi/abi-diff")
 DEFAULT_TARGET_DIR = Path("target/close-abi")
 
@@ -48,6 +49,9 @@ def offline_env() -> dict[str, str]:
         } or lower.endswith("_proxy"):
             env.pop(key, None)
     env["CARGO_NET_OFFLINE"] = "true"
+    # Partial clones must not contact their promisor remote for missing objects.
+    env["GIT_NO_LAZY_FETCH"] = "1"
+    env["GIT_ALLOW_PROTOCOL"] = "file"
     return env
 
 
@@ -82,8 +86,11 @@ def run(
                 sys.stdout.write(proc.stdout)
             if proc.stderr:
                 sys.stderr.write(proc.stderr)
+        hint = ""
+        if cmd[0] == "cargo" and "--offline" in proc.stderr:
+            hint = "\nSupply the cached registry index and crates for this toolchain. See tests/abi/README.md."
         raise RuntimeError(
-            f"command exited with status {proc.returncode}: {display_cmd(cmd)}"
+            f"command exited with status {proc.returncode}: {display_cmd(cmd)}{hint}"
         )
     return proc
 
@@ -123,6 +130,60 @@ def extract_archive(repo: Path, rev: str, archive: Path, destination: Path) -> N
 
         with tarfile.open(archive) as bundle:
             bundle.extractall(destination, filter="tar")
+
+
+def resolve_revision(history: Path, rev: str, role: str, env: dict[str, str]) -> str:
+    git = ["git", "-C", str(history), "rev-parse"]
+    result = run(
+        [*git, "--verify", "--end-of-options", f"{rev}^{{commit}}"],
+        env=env,
+        check=False,
+    )
+    if result.returncode == 0:
+        return result.stdout.strip()
+    shallow = run([*git, "--is-shallow-repository"], env=env, check=False)
+    if shallow.returncode != 0:
+        raise RuntimeError(f"no Git history at {history}. Pass --history-repo with a local clone.")
+    kind = "shallow clone" if shallow.stdout.strip() == "true" else "local clone"
+    raise RuntimeError(
+        f"missing {role} commit {rev} in {kind} at {history}. "
+        "Use a complete local --history-repo containing both revisions "
+        "(CI checkout: fetch-depth: 0). No fetch was attempted."
+    )
+
+
+def prepare_lock(root: Path, env: dict[str, str]) -> None:
+    lock = root / "Cargo.lock"
+    if not lock.is_file():
+        manifest = root / "Cargo.toml"
+        run(
+            ["cargo", "generate-lockfile", "--offline", "--manifest-path", manifest],
+            env=env,
+            echo=True,
+        )
+    print(f"{lock} sha256={sha256(lock)}")
+
+
+def current_cli_root(repo: Path, workdir: Path) -> Path:
+    lock = repo / "Cargo.lock"
+    if lock.is_file():
+        print(f"Using existing {lock} sha256={sha256(lock)}")
+        return repo
+    # Cargo 1.88 has no stable lockfile-path override. Mirror the workspace
+    # inputs, including local edits and relative symlinks, in the run directory.
+    root = workdir / "current-src"
+    root.mkdir()
+    print(f"No root Cargo.lock. Preparing a private workspace at {root}")
+    for name in ("Cargo.toml", "build.rs"):
+        shutil.copyfile(repo / name, root / name)
+    for name in ("bridge", "demo", "flags", "include", "macro", "src", "syntax", "tests", "tools"):
+        shutil.copytree(
+            repo / name,
+            root / name,
+            symlinks=True,
+            ignore=shutil.ignore_patterns("target", ".git", workdir.name),
+        )
+    return root
 
 
 def resolve_tool(value: str, label: str) -> str:
@@ -248,43 +309,76 @@ def optional_ops_object(
     return obj, symbols
 
 
+def optional_clients(version: str) -> dict[str, tuple[str, set[str]]]:
+    segment = "std$optional$i32$"
+    extension = "cxxbridge1$ext$2$" if version == "v2" else ""
+    read = (extension or "cxxbridge1$") + segment
+    owner = "cxxbridge1$unique_ptr$" + extension + segment
+    # Keep has_value as an independent, single-symbol mismatch check.
+    has_value = read + "has_value"
+    borrowed = f"""#include <cstdint>
+#include <optional>
+extern "C" bool {has_value}(std::optional<std::int32_t> const&) noexcept;
+int main() {{
+  std::optional<std::int32_t> value;
+  if ({has_value}(value)) return 1;
+  value.emplace(42);
+  return !{has_value}(value);
+}}
+"""
+    owning = f"""#include <cstdint>
+#include <memory>
+#include <optional>
+using Value = std::optional<std::int32_t>;
+using Owner = std::unique_ptr<Value>;
+extern "C" {{
+const std::int32_t *{read}get(const Value &) noexcept;
+void {owner}null(Owner *) noexcept;
+void {owner}raw(Owner *, Value *) noexcept;
+const Value *{owner}get(const Owner &) noexcept;
+Value *{owner}release(Owner &) noexcept;
+void {owner}drop(Owner *) noexcept;
+}}
+
+// The ABI constructs and destroys the unique_ptr in caller-provided storage.
+union Slot {{
+  Owner ptr;
+  Slot() {{}}
+  ~Slot() {{}}
+}};
+
+int main() {{
+  Slot slot;
+  {owner}null(&slot.ptr);
+  if ({owner}get(slot.ptr)) return 1;
+  {owner}drop(&slot.ptr);
+  auto *value = new Value;
+  {owner}raw(&slot.ptr, value);
+  if ({owner}get(slot.ptr) != value || {read}get(*value)) return 2;
+  value->emplace(42);
+  if ({read}get(*value) != std::addressof(**value)) return 3;
+  auto *released = {owner}release(slot.ptr);
+  if (released != value || {owner}get(slot.ptr)) return 4;
+  {owner}drop(&slot.ptr);
+  {owner}raw(&slot.ptr, released);
+  {owner}drop(&slot.ptr);
+}}
+"""
+    symbols = {owner + op for op in ("null", "raw", "get", "release", "drop")}
+    return {"read": (borrowed, {has_value}), "owner": (owning, symbols | {read + "get"})}
+
+
 def run_optional_probe(
     clang: str,
-    workdir: Path,
+    directory: Path,
     label: str,
     ops_obj: Path,
     client_version: str,
-    should_link: bool,
+    expected: set[str],
     env: dict[str, str],
 ) -> None:
-    directory = workdir / "optional" / f"probe-{label}-{client_version}"
-    directory.mkdir(parents=True, exist_ok=True)
-    version = "" if client_version == "v1" else "ext$2$"
-    symbol = f"cxxbridge1${version}std$optional$i32$has_value"
-    source = directory / "link.cc"
-    write_text(
-        source,
-        "#include <cstdint>\n"
-        "#include <optional>\n"
-        f'extern "C" bool {symbol}(std::optional<std::int32_t> const&) noexcept;\n'
-        "int main() {\n"
-        "  std::optional<std::int32_t> value(42);\n"
-        f"  return !{symbol}(value);\n"
-        "}\n",
-    )
     client_obj = directory / "link.obj"
-    run(
-        [
-            clang,
-            "-std=c++17",
-            "-c",
-            str(source),
-            "-o",
-            str(client_obj),
-        ],
-        env=env,
-    )
-    exe = directory / exe_name("link")
+    exe = directory / exe_name(f"link-{label}")
     link = run(
         [
             clang,
@@ -297,33 +391,34 @@ def run_optional_probe(
         env=env,
         check=False,
     )
-    if should_link:
+    description = f"optional {client_version} client + {label} ops ({directory.name})"
+    if label == client_version:
         if link.returncode != 0:
             raise RuntimeError(
-                f"optional {label} client + {client_version} ops failed to link: "
+                f"{description} failed to link: "
                 + link.stderr[:1000]
             )
         run([str(exe)], env=env)
-        print(f"optional {client_version} client + {label} ops: link and run OK")
+        print(f"{description}: link and run OK")
     else:
         if link.returncode == 0:
             raise RuntimeError(
-                f"optional {label} client + {client_version} ops unexpectedly linked"
+                f"{description} unexpectedly linked"
             )
         unresolved: set[str] = set()
         for line in link.stderr.splitlines():
             if "undefined" in line.lower():
-                unresolved.update(re.findall(r"cxxbridge1\$[A-Za-z0-9_$]+", line))
-        if unresolved != {symbol}:
+                names = re.findall(r"cxxbridge1\$[A-Za-z0-9_$]+", line)
+                if not names:
+                    raise RuntimeError(f"{description} unrelated link error: {line}")
+                unresolved.update(names)
+        if unresolved != expected:
             raise RuntimeError(
-                f"optional {label} client + {client_version} ops failed for wrong "
-                f"reason: expected unresolved {symbol}, got {sorted(unresolved)}; "
+                f"{description} failed for wrong reason: "
+                f"expected unresolved {sorted(expected)}, got {sorted(unresolved)}; "
                 + link.stderr[:1000]
             )
-        print(
-            f"optional {client_version} client + {label} ops: rejected with "
-            f"unresolved {symbol}"
-        )
+        print(f"{description}: rejected with unresolved {sorted(unresolved)}")
 
 
 def build_rust_probe(
@@ -344,6 +439,7 @@ def build_rust_probe(
     copy_fixture(repo, "rust_probe.rs", probe / "src" / "main.rs")
     copy_fixture(repo, "bridge.rs", probe / "src" / "bridge.rs")
     cxx_path_text = cxx_path.resolve().as_posix().replace('"', '\\"')
+    # Match probe_build.rs on both sides. MSVC has no /std:c++11 switch.
     write_text(
         probe / "Cargo.toml",
         '[package]\n'
@@ -353,10 +449,11 @@ def build_rust_probe(
         'publish = false\n'
         '\n[workspace]\n'
         '\n[dependencies]\n'
-        f'cxx = {{ path = "{cxx_path_text}" }}\n'
+        f'cxx = {{ path = "{cxx_path_text}", features = ["c++14"] }}\n'
         '\n[build-dependencies]\n'
         'cc = "1.0"\n',
     )
+    prepare_lock(probe, env)
     probe_env = env.copy()
     probe_env["ABI_CPP_DIR"] = str((probe / "cpp").resolve())
     run(
@@ -364,6 +461,7 @@ def build_rust_probe(
             "cargo",
             "run",
             "--offline",
+            "--locked",
             "--manifest-path",
             str(probe / "Cargo.toml"),
             "--target-dir",
@@ -378,7 +476,14 @@ def build_rust_probe(
 def main() -> None:
     script_repo = Path(__file__).resolve().parents[2]
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--repo", type=Path, default=script_repo)
+    parser.add_argument(
+        "--repo", type=Path, default=script_repo,
+        help="source tree under test (default: the tree containing this script)",
+    )
+    parser.add_argument(
+        "--history-repo", type=Path,
+        help="local Git object source for a separate source export (default: --repo)",
+    )
     parser.add_argument("--baseline", default=DEFAULT_BASELINE)
     parser.add_argument(
         "--optional-v1-rev",
@@ -389,7 +494,10 @@ def main() -> None:
     parser.add_argument("--baseline-cli", type=Path)
     parser.add_argument("--clang", default="clang++")
     parser.add_argument("--nm", default="llvm-nm")
-    parser.add_argument("--workdir", type=Path, default=DEFAULT_WORKDIR)
+    parser.add_argument(
+        "--workdir", type=Path, default=DEFAULT_WORKDIR,
+        help="parent for a fresh run directory, relative to --repo",
+    )
     parser.add_argument("--target-dir", type=Path, default=DEFAULT_TARGET_DIR)
     args = parser.parse_args()
 
@@ -402,17 +510,19 @@ def main() -> None:
         args.target_dir if args.target_dir.is_absolute() else repo / args.target_dir
     )
     target_dir = target_dir.resolve()
-    guarded = {
-        repo,
-        repo.parent,
-        repo / "target",
-        repo / "target" / "close-abi",
-        target_dir,
-    }
-    if workdir in guarded:
-        raise RuntimeError(f"refusing to clean unsafe workdir: {workdir}")
-
+    if workdir in {repo, repo.parent, repo / "target", repo / "target/close-abi", target_dir}:
+        raise RuntimeError(f"choose a dedicated ABI work directory: {workdir}")
+    history = args.history_repo.resolve() if args.history_repo else repo
     env = offline_env()
+    baseline = resolve_revision(history, args.baseline, "upstream baseline", env)
+    v1_rev = resolve_revision(history, args.optional_v1_rev, "Optional v1", env)
+    head = resolve_revision(history, "HEAD", "history HEAD", env)
+    print(f"source tree: {repo}")
+    print(f"history HEAD: {head} ({history})")
+    print(f"script sha256={sha256(Path(__file__))}")
+    print(f"baseline: {baseline}")
+    print(f"optional v1 revision: {v1_rev}")
+
     clang = resolve_tool(args.clang, "clang++")
     nm = resolve_tool(args.nm, "llvm-nm")
     fixtures = repo / "tests" / "abi"
@@ -420,37 +530,17 @@ def main() -> None:
     if not bridge_input.is_file():
         raise RuntimeError(f"missing bridge input: {bridge_input}")
 
-    baseline = run(
-        ["git", "-C", str(repo), "rev-parse", "--verify", f"{args.baseline}^{{commit}}"],
-        env=env,
-    ).stdout.strip()
-    v1_rev = run(
-        [
-            "git",
-            "-C",
-            str(repo),
-            "rev-parse",
-            "--verify",
-            f"{args.optional_v1_rev}^{{commit}}",
-        ],
-        env=env,
-    ).stdout.strip()
-    head = run(["git", "-C", str(repo), "rev-parse", "HEAD"], env=env).stdout.strip()
-    print(f"repo: {repo}")
-    print(f"HEAD: {head}")
-    print(f"baseline: {baseline}")
-    print(f"optional v1 revision: {v1_rev}")
-
-    if workdir.exists():
-        shutil.rmtree(workdir)
-    workdir.mkdir(parents=True)
+    # Allocate a fresh run directory. Never remove an existing caller directory.
+    workdir.mkdir(parents=True, exist_ok=True)
+    workdir = Path(tempfile.mkdtemp(prefix="run-", dir=workdir))
+    print(f"workdir: {workdir}")
     (workdir / "rust").mkdir()
     shutil.copyfile(repo / "include" / "cxx.h", workdir / "rust" / "cxx.h")
 
     print("\n== build baseline CLI from local git object ==")
     baseline_src = workdir / "baseline-src"
     baseline_archive = workdir / "baseline.tar"
-    extract_archive(repo, baseline, baseline_archive, baseline_src)
+    extract_archive(history, baseline, baseline_archive, baseline_src)
     baseline_target = workdir / "baseline-target"
     if args.baseline_cli:
         baseline_cli = args.baseline_cli
@@ -460,11 +550,13 @@ def main() -> None:
         if not baseline_cli.is_file():
             raise RuntimeError(f"baseline CLI not found: {baseline_cli}")
     else:
+        prepare_lock(baseline_src, env)
         run(
             [
                 "cargo",
                 "build",
                 "--offline",
+                "--locked",
                 "--manifest-path",
                 str(baseline_src / "Cargo.toml"),
                 "-p",
@@ -478,7 +570,7 @@ def main() -> None:
         baseline_cli = baseline_target / "debug" / exe_name("cxxbridge")
         if not baseline_cli.is_file():
             raise RuntimeError(f"baseline CLI was not produced: {baseline_cli}")
-    print(f"baseline CLI: {baseline_cli}")
+    print(f"baseline CLI: {baseline_cli} sha256={sha256(baseline_cli)}")
 
     print("\n== build current CLI offline ==")
     if args.current_cli:
@@ -489,6 +581,9 @@ def main() -> None:
         if not current_cli.is_file():
             raise RuntimeError(f"current CLI not found: {current_cli}")
     else:
+        current_src = current_cli_root(repo, workdir)
+        if current_src != repo:
+            prepare_lock(current_src, env)
         run(
             [
                 "cargo",
@@ -496,7 +591,7 @@ def main() -> None:
                 "--offline",
                 "--locked",
                 "--manifest-path",
-                str(repo / "Cargo.toml"),
+                str(current_src / "Cargo.toml"),
                 "-p",
                 "cxxbridge-cmd",
                 "--target-dir",
@@ -508,7 +603,7 @@ def main() -> None:
         current_cli = target_dir / "debug" / exe_name("cxxbridge")
         if not current_cli.is_file():
             raise RuntimeError(f"current CLI was not produced: {current_cli}")
-    print(f"current CLI: {current_cli}")
+    print(f"current CLI: {current_cli} sha256={sha256(current_cli)}")
 
     print("\n== 1. old bridge generation: byte-identical header and implementation ==")
     old_dir = workdir / "old"
@@ -632,11 +727,13 @@ def main() -> None:
         env,
     )
     mixed_symbols = nm_symbol_map(mixed_dir / "bridge.obj", nm, env)
-    if not set(old_symbols) <= set(mixed_symbols):
-        raise RuntimeError(
-            "mixed bridge dropped old symbols: "
-            + ", ".join(sorted(set(old_symbols) - set(mixed_symbols)))
-        )
+    changed = {
+        name: (kind, mixed_symbols.get(name))
+        for name, kind in old_symbols.items()
+        if mixed_symbols.get(name) != kind
+    }
+    if changed:
+        raise RuntimeError(f"mixed bridge changed old symbols (old, new): {changed}")
     extra = set(mixed_symbols) - set(old_symbols)
     expected_extra = {
         "abi$cxxbridge1$206$inspect",
@@ -648,6 +745,9 @@ def main() -> None:
             f"mixed bridge extra symbols differ: got {sorted(extra)}, "
             f"expected {sorted(expected_extra)}"
         )
+    imports = extra - defined_symbols(mixed_symbols)
+    if imports:
+        raise RuntimeError(f"mixed bridge failed to define: {sorted(imports)}")
     print(
         f"mixed bridge: 25 old symbols preserved, 3 extension symbols added "
         f"({', '.join(sorted(extra))})"
@@ -697,7 +797,7 @@ def main() -> None:
     print("include/cxx.h: CXXBRIDGE1_EXTENSIONS_VERSION == 2")
 
     print("\n== 4. C++ old/new object cross-link calls and Point layout ==")
-    for label, directory in (("old", old_dir), ("new", new_dir)):
+    for directory in (old_dir, new_dir):
         copy_fixture(repo, "native.cc", directory / "native.cc")
         copy_fixture(repo, "cross_link.cc", directory / "cross_link.cc")
         compile_cpp(
@@ -717,18 +817,31 @@ def main() -> None:
             env,
         )
     combos = [
-        ("old bridge + new native/driver", old_dir / "bridge.obj", new_dir),
-        ("new bridge + old native/driver", new_dir / "bridge.obj", old_dir),
+        ("old bridge + new native/driver", old_dir, new_dir, new_dir),
+        ("new bridge + old native/driver", new_dir, old_dir, old_dir),
+        ("mixed bridge + old driver", mixed_dir, mixed_dir, old_dir),
     ]
-    for label, bridge_obj, driver_dir in combos:
+    # Compile the mixed native implementation with inspect, then link the
+    # unmodified C++11 driver built against the upstream header.
+    copy_fixture(repo, "native.cc", mixed_dir / "native.cc")
+    compile_cpp(
+        clang,
+        mixed_dir / "native.cc",
+        mixed_dir / "native.obj",
+        "17",
+        [mixed_dir, workdir],
+        env,
+        extra=["-DABI_MIXED"],
+    )
+    for label, bridge_dir, native_dir, driver_dir in combos:
         exe = workdir / f"cross-{label.split()[0]}-{driver_dir.name}.exe"
         run(
             [
                 clang,
-                "-std=c++11",
+                "-std=c++17" if bridge_dir == mixed_dir else "-std=c++11",
                 str(driver_dir / "cross_link.obj"),
-                str(driver_dir / "native.obj"),
-                str(bridge_obj),
+                str(native_dir / "native.obj"),
+                str(bridge_dir / "bridge.obj"),
                 "-o",
                 str(exe),
             ],
@@ -741,7 +854,7 @@ def main() -> None:
 
     print("\n== 5. Optional real v1/v2 operation macros and exact mismatch symbols ==")
     v1_source = run(
-        ["git", "-C", str(repo), "show", f"{v1_rev}:src/cxx.cc"], env=env
+        ["git", "-C", str(history), "show", f"{v1_rev}:src/cxx.cc"], env=env
     ).stdout
     v2_source = (repo / "src" / "cxx.cc").read_text(encoding="utf-8")
     v1_macro = extract_optional_macro(v1_source, "v1")
@@ -770,17 +883,22 @@ def main() -> None:
         f"v1 optional ops: {len(v1_ops)} unversioned symbols; "
         f"v2 optional ops: {len(v2_ops)} ext$2$ symbols; v2 subset of current C++17 runtime"
     )
-    for label, ops_obj in (("v1", v1_obj), ("v2", v2_obj)):
-        for client_version in ("v1", "v2"):
-            run_optional_probe(
-                clang,
-                workdir,
-                label,
-                ops_obj,
-                client_version,
-                should_link=(label == client_version),
+    for version, ops in (("v1", v1_ops), ("v2", v2_ops)):
+        clients = optional_clients(version)
+        requested = {symbol for _, symbols in clients.values() for symbol in symbols}
+        if requested != ops:
+            raise RuntimeError(f"{version} client operations differ from the runtime macro")
+        for name, (code, expected) in clients.items():
+            directory = workdir / "optional" / f"{version}-{name}"
+            directory.mkdir()
+            source = directory / "link.cc"
+            write_text(source, code)
+            run(
+                [clang, "-std=c++17", "-c", source, "-o", directory / "link.obj"],
                 env=env,
             )
+            for label, obj in (("v1", v1_obj), ("v2", v2_obj)):
+                run_optional_probe(clang, directory, label, obj, version, expected, env)
 
     print("\n== 6. Rust/C++ cross-link probes: Point layout and bidirectional calls ==")
     rust_target = workdir / "rust-target"

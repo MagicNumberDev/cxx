@@ -37,6 +37,7 @@ fn main() {
         "src/reuse.rs",
         "src/composition.rs",
         "src/collections.rs",
+        "src/container_codec.rs",
         "src/mutation.rs",
         "src/window.rs",
         "src/text.rs",
@@ -70,6 +71,7 @@ fn main() {
     println!("cargo:rerun-if-changed=include/demo/values.hpp");
     println!("cargo:rerun-if-changed=include/demo/references.hpp");
     println!("cargo:rerun-if-changed=include/demo/collections.hpp");
+    println!("cargo:rerun-if-changed=include/demo/container_codec.hpp");
     println!("cargo:rerun-if-changed=include/demo/sequences.hpp");
     println!("cargo:rerun-if-changed=include/demo/outcome.hpp");
     println!("cargo:rerun-if-changed=include/demo/arc.hpp");

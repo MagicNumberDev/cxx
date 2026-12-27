@@ -81,7 +81,17 @@ impl ToTokens for Var {
 
 impl ToTokens for Ty1 {
     fn to_tokens(&self, tokens: &mut TokenStream) {
-        self.write_rust_type(tokens, &self.inner, self.inner.leaf());
+        // Refer to the target once. The bridge selects the concrete handle
+        // and its coherence witness together, under the same target cfg.
+        if self.pointer == crate::syntax::PointerMode::Tagged {
+            let inner = &self.inner;
+            let kind = self.pointer_kind();
+            tokens.extend(quote_spanned!(self.name.span()=>
+                <#inner as cxxbridgePointerTag<::cxx::memory::#kind, false>>::Handle
+            ));
+        } else {
+            self.write_rust_type(tokens, &self.inner, self.inner.leaf());
+        }
     }
 }
 
@@ -115,7 +125,11 @@ impl Ty1 {
         if self.pointer != PointerMode::Default {
             Token![,](span).to_tokens(tokens);
             if self.inner.leaf().native_application() {
-                tokens.extend(quote_spanned!(span=> cxxbridgeNativeOps));
+                let kind = self.pointer_kind();
+                let borrowed = self.pointer == PointerMode::Borrowed;
+                tokens.extend(quote_spanned!(span=>
+                    <#inner as cxxbridgePointerTag<::cxx::memory::#kind, #borrowed>>::Tag
+                ));
             } else if self.inner.leaf().is_atom() {
                 self.standard_marker().to_tokens(tokens);
             } else {

@@ -1,0 +1,5 @@
+error: native reference return needs a matching input lifetime and access permission
+ --> tests/ui/cxx_ref_mut_projection.rs:6:40
+  |
+6 |         fn project(self: CxxRef<A>) -> CxxMut<B>;
+  |                                        ^^^^^^

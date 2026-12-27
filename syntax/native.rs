@@ -10,7 +10,8 @@
 // `void save(NodeHandle)`. The generated shim calls it through a pointer to
 // that signature. The codec's `lower` turns the native return value into the
 // bridge's return type, and its `lift` turns a bridge argument into the native
-// argument type. Neither the Rust side nor the ABI gets to see the native
+// argument type. An explicit trailing `scoped` on cxx_arg selects prepare/view
+// instead of lift. Neither the Rust side nor the ABI gets to see the native
 // type; only the C++ side of the bridge does.
 
 use crate::syntax::namespace::Namespace;
@@ -47,19 +48,21 @@ impl Hash for NativeReturn {
 }
 
 pub(crate) struct NativeArg {
-    /// The Rust name of the argument being converted, from `name = "..."`.
+    /// The Rust name of the argument being converted.
     pub name: Ident,
     /// The type that the C++ function takes, by its name in the bridge.
     /// Absent when the native type is only named by `Codec::Native`.
     pub native: Option<NamedType>,
     /// The codec that turns the bridge argument into that type, by its C++
-    /// name. It provides `Native`, `Repr` and `static Native lift(Repr)`.
+    /// name. Ordinary codecs provide `lift`; scoped ones use `prepare` and `view`.
     pub codec: Pair,
+    scoped: bool,
 }
 
 impl PartialEq for NativeArg {
     fn eq(&self, other: &Self) -> bool {
         self.name == other.name
+            && self.scoped == other.scoped
             && self.native == other.native
             && self.codec.to_fully_qualified() == other.codec.to_fully_qualified()
     }
@@ -70,6 +73,7 @@ impl Eq for NativeArg {}
 impl Hash for NativeArg {
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.name.hash(state);
+        self.scoped.hash(state);
         self.native.hash(state);
         self.codec.to_fully_qualified().hash(state);
     }
@@ -79,6 +83,7 @@ mod kw {
     syn::custom_keyword!(name);
     syn::custom_keyword!(native);
     syn::custom_keyword!(via);
+    syn::custom_keyword!(scoped);
 }
 
 impl NativeReturn {
@@ -108,11 +113,20 @@ impl Parse for NativeReturn {
         input.parse::<kw::via>()?;
         input.parse::<Token![=]>()?;
         let codec = parse_codec(input)?;
+        if input.peek(Token![,]) && input.peek2(kw::scoped) {
+            input.parse::<Token![,]>()?;
+            return Err(input.error("`scoped` is only supported on #[cxx_arg]"));
+        }
         Ok(NativeReturn { native, codec })
     }
 }
 
 impl NativeArg {
+    /// Protocol selection is explicit and independent of the codec name.
+    pub(crate) fn is_scoped_codec(&self) -> bool {
+        self.scoped
+    }
+
     pub(crate) fn parse_attribute(meta: &Meta) -> Result<Self> {
         match meta {
             Meta::List(meta) => meta.parse_args::<Self>(),
@@ -130,22 +144,21 @@ impl Parse for NativeArg {
     fn parse(input: ParseStream) -> Result<Self> {
         input.parse::<kw::name>()?;
         input.parse::<Token![=]>()?;
-        let lit: LitStr = input.parse()?;
-        if lit.value() == "self" {
-            return Err(Error::new_spanned(
-                &lit,
-                "#[cxx_arg] cannot convert the receiver",
-            ));
-        }
-        let name = match syn::parse_str::<Ident>(&lit.value()) {
-            Ok(ident) => {
-                let text = ident.to_string();
-                match text.strip_prefix("r#") {
-                    Some(raw) => Ident::new_raw(raw, lit.span()),
-                    None => Ident::new(&text, lit.span()),
-                }
+        let name = if input.peek(LitStr) {
+            let lit: LitStr = input.parse()?;
+            if lit.value() == "self" {
+                return Err(Error::new_spanned(
+                    &lit,
+                    "#[cxx_arg] cannot convert the receiver",
+                ));
             }
-            Err(_) => return Err(Error::new_spanned(&lit, "expected an argument name")),
+            lit.parse::<Ident>()
+                .map_err(|_| Error::new_spanned(&lit, "expected an argument name"))?
+        } else {
+            if input.peek(Token![self]) {
+                return Err(input.error("#[cxx_arg] cannot convert the receiver"));
+            }
+            input.parse::<Ident>()?
         };
         input.parse::<Token![,]>()?;
         let native = if input.peek(kw::native) {
@@ -160,10 +173,27 @@ impl Parse for NativeArg {
         input.parse::<kw::via>()?;
         input.parse::<Token![=]>()?;
         let codec = parse_codec(input)?;
+        let scoped = if input.peek(Token![,]) {
+            input.parse::<Token![,]>()?;
+            input.parse::<kw::scoped>()?;
+            if input.peek(Token![=]) {
+                return Err(input.error("`scoped` is a flag and takes no value"));
+            }
+            if input.peek(Token![,]) {
+                input.parse::<Token![,]>()?;
+                if input.peek(kw::scoped) {
+                    return Err(input.error("duplicate `scoped` flag"));
+                }
+            }
+            true
+        } else {
+            false
+        };
         Ok(NativeArg {
             name,
             native,
             codec,
+            scoped,
         })
     }
 }
