@@ -140,9 +140,10 @@ include scalars, `CxxString` and nested native constructors such as
 `#[cxx_instance(Handle<CxxVector<CxxOptional<i32>>>)]`. The bridge resolves
 these names to the qualified C++ type and its ordered arguments before
 checking for duplicate instances. Rust `String` and types with erased
-lifetime parameters are rejected. An instance cannot be
-passed by value, have member functions called on it, or be held in a
-`SharedPtr` or `WeakPtr`. A shared struct or enum cannot also
+lifetime parameters are rejected. Instances can be targets of `SharedPtr`
+and `WeakPtr` as well as vector and optional elements. Use a free function
+taking a reference for member access. Opaque instances cannot cross the
+bridge by value. A shared struct or enum cannot also
 name a template instance. The fully expanded type is limited to 16 template
 levels and 4096 nodes, counting repeated uses of a named argument separately.
 
@@ -166,6 +167,84 @@ optional borrows the existing object. These operations require neither move
 construction nor ownership of `Node`. Access to a nested vector alone does
 not authorize `reserve`, `push`, `pop` or a pinned mutable element projection.
 `std::vector<bool>` cannot provide an addressable `bool` element.
+
+Both orders of nesting, repeated constructors and deeper mixtures use the
+same declaration syntax. `CxxOptional<SharedPtr<Node>>` preserves three
+states. An empty optional yields `None`, an engaged null pointer yields
+`Some(ptr)` with `ptr.is_null()`, and a populated pointer can be borrowed.
+The projection leaves the reference count unchanged.
+
+Pointers stored inside another native object are borrowed in place. Write
+`CxxVector<UniquePtr<Node>>` in the bridge. `get(i)` returns an optional
+reference to an opaque `cxx::memory::PtrRef`. For unique and shared pointers,
+`is_null`, `as_ptr` and `as_ref` inspect the stored pointer. Keep the native
+owner, the pointer and its pointee stable for the duration of the borrow,
+including when C++ uses an aliasing `shared_ptr`. A nested weak pointer only
+exposes `expired()`. A live observation does not extend the target's lifetime.
+The bridge generates no deleter, clone or raw ownership constructor for a
+pointer used only through these views. Request a separate owning handle from
+C++ to retain an object after the borrow ends.
+
+Rust infers a zero-sized operation marker for pointer targets that are
+compositions. Existing upstream pointer types use the default marker. For a
+custom `Node`, a protocol 1 Rust annotation `UniquePtr<CxxOptional<Node>>`
+outside the bridge becomes `UniquePtr<CxxOptional<Node>, Node>`. Within the
+bridge, keep the one-argument syntax. Prefer type inference for returned
+pointers, especially for expressions made entirely of standard types. Each
+such specialization has one defining bridge. In another bridge, write
+`#[cxx_reuse(owner::ffi)] impl CxxVector<CxxOptional<i32>> {}` to reuse the
+owner's operations. For a named leaf, use the existing checked external type
+alias and request the operations in its defining module.
+
+### Composing a downstream class template
+
+Give each closed specialization that crosses the bridge a name. Ordinary
+free functions can project a child from its parent. For example, the
+`consumer/src/window.rs` bridge uses the following declarations.
+
+```rust,ignore
+#[cxx_template]
+type Window<T>;
+#[cxx_instance(Window<CxxVector<CxxOptional<Cell>>>)]
+type Page;
+#[cxx_instance(Window<Page>)]
+type Book;
+fn shelf() -> UniquePtr<CxxVector<CxxOptional<Book>>>;
+#[cxx_name = "selected"]
+fn page(book: &Book) -> &Page;
+#[cxx_name = "selected"]
+fn column(page: &Page) -> &CxxVector<CxxOptional<Cell>>;
+```
+
+The C++ function template `selected(const Window<T>&)` returns `const T&`.
+Its Rust declarations tie the lifetime of each result to its input. The
+binding author must ensure that `selected` returns a stable subobject.
+`Page` and `Book` are local Rust names. The generated signatures and
+operation symbols use the fully expanded `Window` specializations.
+
+### Requesting vector growth
+
+In the defining bridge, request growth separately from borrowed access.
+
+```rust,ignore
+#[cxx_reserve]
+impl CxxVector<CxxOptional<Ticket>> {}
+```
+
+`unsafe { vector.as_mut().try_reserve(additional) }` on a pinned mutable
+vector returns `Result<(), cxx::vector::ReserveError>`. Both capacity overflow
+and a C++ exception leave the vector unchanged. The generated operation
+requires C++ exceptions and `is_nothrow_move_constructible` for the element.
+This conservative requirement excludes throwing moves even if copying would
+work. A bridge without the attribute instantiates neither the operation nor
+its checks. The original `VectorElement` API is unchanged for upstream types.
+
+The caller must exclude reentrancy and other aliases, and ensure no pin or
+address-dependent invariant will be broken by relocation. Exclusive access
+to a vector does not permit pinning each element. The `consumer/src/mutation.rs`
+example uses a private `RefCell` owner to reject reentrant mutation. Explicit
+C++ functions update and replace an element in place, construct a replacement
+before committing it, and use RAII to clean up partial construction.
 
 For non-template types passed by value, `rust::IsRelocatable` keeps the
 upstream default of trivial move construction and destruction. Defining
@@ -424,7 +503,7 @@ retain its argument. Existing consuming `lift` codecs remain supported.
 
 ## Optional values
 
-`std::optional` is not built into the bridge. It is expressed with the codec
+By-value conversion of `std::optional` uses the codec
 protocol of `#[cxx_arg]` and `#[cxx_return]`, using the form that omits
 `native` so that the codec's `Native` is the function's native type. The
 header that declares the codec includes `<optional>`; bridges that do not use

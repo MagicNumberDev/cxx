@@ -1,0 +1,23 @@
+error[E0502]: cannot borrow `owner` as mutable because it is also borrowed as immutable
+  --> tests/ui/nested_borrow.rs:13:21
+   |
+12 |     let node = owner.get(0).unwrap().as_ref().unwrap();
+   |                ----- immutable borrow occurs here
+13 |     ffi::invalidate(owner.pin_mut());
+   |                     ^^^^^^^^^^^^^^^ mutable borrow occurs here
+14 |     drop(owner);
+15 |     std::hint::black_box(node);
+   |                          ---- immutable borrow later used here
+
+error[E0505]: cannot move out of `owner` because it is borrowed
+  --> tests/ui/nested_borrow.rs:14:10
+   |
+11 |     let mut owner = ffi::make();
+   |         --------- binding `owner` declared here
+12 |     let node = owner.get(0).unwrap().as_ref().unwrap();
+   |                ----- borrow of `owner` occurs here
+13 |     ffi::invalidate(owner.pin_mut());
+14 |     drop(owner);
+   |          ^^^^^ move out of `owner` occurs here
+15 |     std::hint::black_box(node);
+   |                          ---- borrow later used here

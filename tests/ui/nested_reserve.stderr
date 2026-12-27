@@ -1,0 +1,48 @@
+error[E0599]: the method `reserve` exists for struct `Pin<&mut CxxVector<CxxOptional<Node>>>`, but its trait bounds were not satisfied
+  --> tests/ui/nested_reserve.rs:11:21
+   |
+11 |     owner.pin_mut().reserve(1);
+   |                     ^^^^^^^
+   |
+  ::: src/cxx_optional.rs
+   |
+   | pub struct CxxOptional<T> {
+   | ------------------------- doesn't satisfy `CxxOptional<Node>: VectorElement`
+   |
+   = note: the following trait bounds were not satisfied:
+           `CxxOptional<Node>: VectorElement`
+
+error[E0599]: the method `index_mut` exists for struct `Pin<&mut CxxVector<CxxOptional<Node>>>`, but its trait bounds were not satisfied
+  --> tests/ui/nested_reserve.rs:12:21
+   |
+12 |     owner.pin_mut().index_mut(0);
+   |                     ^^^^^^^^^
+   |
+  ::: src/cxx_optional.rs
+   |
+   | pub struct CxxOptional<T> {
+   | ------------------------- doesn't satisfy `CxxOptional<Node>: VectorElement`
+   |
+   = note: the following trait bounds were not satisfied:
+           `CxxOptional<Node>: VectorElement`
+
+error[E0277]: the trait bound `CxxOptional<Node>: cxx::private::VectorReserve<_>` is not satisfied
+  --> tests/ui/nested_reserve.rs:13:30
+   |
+13 |     unsafe { owner.pin_mut().try_reserve(1) }.unwrap();
+   |                              ^^^^^^^^^^^ the trait `cxx::private::VectorReserve<_>` is not implemented for `CxxOptional<Node>`
+   |
+   = note: there's an inherent method on `CxxVector<CxxOptional<Node>>` of the same name, which can be auto-dereferenced from `Pin<&mut CxxVector<T>>`
+note: required by a bound in `CxxVector::<T>::try_reserve`
+  --> src/cxx_vector.rs
+   |
+   |     pub unsafe fn try_reserve<Tag>(
+   |                   ----------- required by a bound in this associated function
+...
+   |         T: VectorReserve<Tag>,
+   |            ^^^^^^^^^^^^^^^^^^ required by this bound in `CxxVector::<T>::try_reserve`
+help: to access the inherent method on `CxxVector<CxxOptional<Node>>`, use the fully-qualified path
+   |
+13 -     unsafe { owner.pin_mut().try_reserve(1) }.unwrap();
+13 +     unsafe { CxxVector::try_reserve(owner.pin_mut(), 1) }.unwrap();
+   |

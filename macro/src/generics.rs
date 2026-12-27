@@ -79,13 +79,17 @@ impl<'a> ToTokens for ResolvedGenericType<'a> {
             }
             ty if ty.native_constructor().is_some() => {
                 let constructor = ty.native_constructor().unwrap();
-                let name = &constructor.name;
                 let inner = ResolvedGenericType {
                     ty: &constructor.inner,
                     explicit_impl: self.explicit_impl,
                     types: self.types,
                 };
-                tokens.extend(quote! { ::cxx::#name<#inner> });
+                let leaf = ResolvedGenericType {
+                    ty: constructor.inner.leaf(),
+                    explicit_impl: self.explicit_impl,
+                    types: self.types,
+                };
+                constructor.write_rust_type(tokens, &inner, &leaf);
             }
             Type::RustBox(ty1) => {
                 let inner = ResolvedGenericType {
@@ -155,6 +159,11 @@ pub(crate) fn concise_cxx_name(ty: &Type, types: &Types) -> String {
                 let res = types.resolve(&named_type.rust);
                 display_namespaced(res.name).to_string()
             }
+        }
+        _ if ty.native_constructor().is_some() => {
+            crate::syntax::native_type::NativeType::resolve(ty, &types.type_names())
+                .unwrap()
+                .to_fully_qualified()
         }
         Type::RustBox(ty1) => {
             let inner = concise_cxx_name(&ty1.inner, types);

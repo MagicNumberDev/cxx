@@ -21,7 +21,6 @@ pub mod ffi {
         include!("demo/types.hpp");
 
         // The header provides `using NodeHandle = Handle<Node>;` for this.
-        type Node;
         type NodeHandle;
 
         fn handle_id(handle: &NodeHandle) -> usize;

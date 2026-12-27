@@ -1,11 +1,23 @@
-error: shared_ptr of a template instance is not supported yet
-  --> tests/ui/template_unsupported_forms.rs:12:30
+error: mutable reference to C++ type requires a pin -- use Pin<&mut CxxVector<...>>
+  --> tests/ui/template_unsupported_forms.rs:14:24
    |
-12 |         fn as_shared(handle: SharedPtr<NodeHandle>);
-   |                              ^^^^^^^^^^^^^^^^^^^^^
+14 |         fn unpinned(v: &mut CxxVector<NodeHandle>);
+   |                        ^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-error: weak_ptr of a template instance is not supported yet
-  --> tests/ui/template_unsupported_forms.rs:13:28
+error: needs a cxx::ExternType impl in order to be used as an argument of `take`
+  --> tests/ui/template_unsupported_forms.rs:10:9
    |
-13 |         fn as_weak(handle: WeakPtr<NodeHandle>);
-   |                            ^^^^^^^^^^^^^^^^^^^
+10 |         type NodeHandle;
+   |         ^^^^^^^^^^^^^^^
+
+error: passing opaque C++ type by value is not supported
+  --> tests/ui/template_unsupported_forms.rs:12:17
+   |
+12 |         fn take(handle: NodeHandle);
+   |                 ^^^^^^^^^^^^^^^^^^
+
+error: passing C++ vector by value is not supported
+  --> tests/ui/template_unsupported_forms.rs:13:21
+   |
+13 |         fn take_vec(v: CxxVector<NodeHandle>);
+   |                     ^^^^^^^^^^^^^^^^^^^^^^^^

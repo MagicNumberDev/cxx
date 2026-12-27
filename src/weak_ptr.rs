@@ -13,23 +13,23 @@ use core::ptr;
 ///
 /// [downgrading]: crate::SharedPtr::downgrade
 #[repr(C)]
-pub struct WeakPtr<T>
+pub struct WeakPtr<T, Tag = ()>
 where
-    T: WeakPtrTarget,
+    T: WeakPtrTarget<Tag>,
 {
     repr: [MaybeUninit<*mut c_void>; 2],
-    ty: PhantomData<T>,
+    ty: PhantomData<(T, fn() -> Tag)>,
 }
 
-impl<T> WeakPtr<T>
+impl<T, Tag> WeakPtr<T, Tag>
 where
-    T: WeakPtrTarget,
+    T: WeakPtrTarget<Tag>,
 {
     /// Makes a new WeakPtr wrapping a null pointer.
     ///
     /// Matches the behavior of default-constructing a std::weak\_ptr.
     pub fn null() -> Self {
-        let mut weak_ptr = MaybeUninit::<WeakPtr<T>>::uninit();
+        let mut weak_ptr = MaybeUninit::<WeakPtr<T, Tag>>::uninit();
         let new = weak_ptr.as_mut_ptr().cast();
         unsafe {
             T::__null(new);
@@ -41,12 +41,12 @@ where
     /// otherwise to a null reference.
     ///
     /// Matches the behavior of [std::weak_ptr\<T\>::lock](https://en.cppreference.com/w/cpp/memory/weak_ptr/lock).
-    pub fn upgrade(&self) -> SharedPtr<T>
+    pub fn upgrade<Other>(&self) -> SharedPtr<T, Other>
     where
-        T: SharedPtrTarget,
+        T: SharedPtrTarget<Other>,
     {
         let this = ptr::from_ref::<Self>(self).cast::<c_void>();
-        let mut shared_ptr = MaybeUninit::<SharedPtr<T>>::uninit();
+        let mut shared_ptr = MaybeUninit::<SharedPtr<T, Other>>::uninit();
         let new = shared_ptr.as_mut_ptr().cast();
         unsafe {
             T::__upgrade(this, new);
@@ -55,15 +55,15 @@ where
     }
 }
 
-unsafe impl<T> Send for WeakPtr<T> where T: Send + Sync + WeakPtrTarget {}
-unsafe impl<T> Sync for WeakPtr<T> where T: Send + Sync + WeakPtrTarget {}
+unsafe impl<T, Tag> Send for WeakPtr<T, Tag> where T: Send + Sync + WeakPtrTarget<Tag> {}
+unsafe impl<T, Tag> Sync for WeakPtr<T, Tag> where T: Send + Sync + WeakPtrTarget<Tag> {}
 
-impl<T> Clone for WeakPtr<T>
+impl<T, Tag> Clone for WeakPtr<T, Tag>
 where
-    T: WeakPtrTarget,
+    T: WeakPtrTarget<Tag>,
 {
     fn clone(&self) -> Self {
-        let mut weak_ptr = MaybeUninit::<WeakPtr<T>>::uninit();
+        let mut weak_ptr = MaybeUninit::<WeakPtr<T, Tag>>::uninit();
         let new = weak_ptr.as_mut_ptr().cast();
         let this = ptr::from_ref::<Self>(self).cast::<c_void>();
         unsafe {
@@ -73,9 +73,9 @@ where
     }
 }
 
-impl<T> Drop for WeakPtr<T>
+impl<T, Tag> Drop for WeakPtr<T, Tag>
 where
-    T: WeakPtrTarget,
+    T: WeakPtrTarget<Tag>,
 {
     fn drop(&mut self) {
         let this = ptr::from_mut::<Self>(self).cast::<c_void>();
@@ -83,9 +83,9 @@ where
     }
 }
 
-impl<T> Debug for WeakPtr<T>
+impl<T, Tag> Debug for WeakPtr<T, Tag>
 where
-    T: Debug + WeakPtrTarget + SharedPtrTarget,
+    T: Debug + WeakPtrTarget<Tag> + SharedPtrTarget<Tag>,
 {
     fn fmt(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
         Debug::fmt(&self.upgrade(), formatter)
@@ -97,7 +97,7 @@ where
 ///
 /// This trait has no publicly callable or implementable methods. Implementing
 /// it outside of the CXX codebase is not supported.
-pub unsafe trait WeakPtrTarget {
+pub unsafe trait WeakPtrTarget<Tag = ()> {
     #[doc(hidden)]
     fn __typename(f: &mut fmt::Formatter) -> fmt::Result;
     #[doc(hidden)]

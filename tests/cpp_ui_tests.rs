@@ -1083,3 +1083,65 @@ fn test_read_vector_without_destruction() {
     );
     test.compile_with_std("c++17").assert_success();
 }
+
+#[test]
+fn pointer_projection_does_not_instantiate_a_deleter() {
+    let test = cxx_optional_test(
+        quote! {
+            #[cxx::bridge]
+            mod ffi {
+                unsafe extern "C++" {
+                    include!("include.h");
+                    type Node;
+                    fn inspect(
+                        owners: &CxxVector<UniquePtr<Node>>,
+                        shared: &CxxOptional<SharedPtr<Node>>,
+                        weak: &CxxVector<WeakPtr<Node>>,
+                    );
+                }
+            }
+        },
+        indoc! {"
+            #include <memory>
+            #include <optional>
+            #include <vector>
+            struct Node { ~Node() = delete; };
+            void inspect(const std::vector<std::unique_ptr<Node>> &,
+                         const std::optional<std::shared_ptr<Node>> &,
+                         const std::vector<std::weak_ptr<Node>> &);
+        "},
+    );
+    test.compile_with_std("c++17").assert_success();
+}
+
+#[test]
+fn reserve_requires_nonthrowing_relocation_and_exceptions() {
+    let reserve = |node: &str| {
+        cxx_optional_test(
+            quote! {
+                #[cxx::bridge]
+                mod ffi {
+                    unsafe extern "C++" {
+                        include!("include.h");
+                        type Node;
+                    }
+                    #[cxx_reserve]
+                    impl CxxVector<CxxOptional<Node>> {}
+                }
+            },
+            node,
+        )
+    };
+    let safe = reserve("struct Node { Node(Node &&) noexcept; };");
+    safe.compile_with_std("c++17").assert_success();
+    safe.compile_without_exceptions()
+        .expect_error_containing("#[cxx_reserve] requires C++ exceptions");
+    for node in [
+        "struct Node { Node(const Node &) = delete; Node(Node &&) = delete; };",
+        "struct Node { Node(const Node &) = delete; Node(Node &&) noexcept(false); };",
+    ] {
+        reserve(node)
+            .compile_with_std("c++17")
+            .expect_error_containing("#[cxx_reserve] requires nonthrowing element relocation");
+    }
+}

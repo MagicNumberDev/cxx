@@ -41,6 +41,7 @@ pub(crate) struct Parser<'a> {
     pub template: Option<&'a mut bool>,
     pub instance: Option<&'a mut Option<TemplateInstance>>,
     pub reuse: Option<&'a mut Option<Path>>,
+    pub reserve: Option<&'a mut bool>,
     pub native_return: Option<&'a mut Option<NativeReturn>>,
     pub native_args: Option<&'a mut Vec<NativeArg>>,
     pub ignore_unrecognized: bool,
@@ -188,6 +189,14 @@ pub(crate) fn parse(cx: &mut Errors, attrs: Vec<Attribute>, mut parser: Parser) 
                     cx.push(err);
                     break;
                 }
+            }
+        } else if attr_path.is_ident("cxx_reserve") {
+            if let Some(reserve) = &mut parser.reserve {
+                if **reserve || !matches!(attr.meta, Meta::Path(_)) {
+                    cx.error(attr, "expected a single #[cxx_reserve] without arguments");
+                }
+                **reserve = true;
+                continue;
             }
         } else if attr_path.is_ident("cxx_reuse") {
             if let Some(reuse) = &mut parser.reuse {

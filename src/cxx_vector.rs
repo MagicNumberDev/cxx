@@ -47,6 +47,29 @@ pub unsafe trait VectorRead<Tag>: Sized {
     unsafe fn __read_at(v: *mut CxxVector<Self>, pos: usize) -> *mut Self;
 }
 
+/// An explicit native reserve operation with a nonthrowing relocation check.
+///
+/// # Safety
+/// The operation must preserve all elements on failure, catch exceptions,
+/// and use exactly the same specialization as the read operations.
+#[doc(hidden)]
+pub unsafe trait VectorReserve<Tag>: VectorRead<Tag> {
+    unsafe fn __try_reserve(v: Pin<&mut CxxVector<Self>>, total: usize) -> bool;
+}
+
+/// A capacity overflow, length error, or allocation failure during a native
+/// reserve operation. The vector is unchanged.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ReserveError;
+
+impl fmt::Display for ReserveError {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("native vector reserve failed")
+    }
+}
+
+impl core::error::Error for ReserveError {}
+
 // Preserve the original generic bound and its link symbols.
 unsafe impl<T: VectorElement> VectorRead<()> for T {
     fn __read_size(v: &CxxVector<Self>) -> usize {
@@ -61,6 +84,29 @@ unsafe impl<T: VectorElement> VectorRead<()> for T {
 }
 
 impl<T> CxxVector<T> {
+    /// Requests room for `additional` elements on a native composition.
+    /// The bridge must request `#[cxx_reserve]` on this vector's impl.
+    /// Successful growth invalidates pointers into the old allocation.
+    ///
+    /// # Safety
+    /// The caller must exclude aliases and reentrant access throughout
+    /// relocation. No outstanding pin or address-dependent invariant may
+    /// require the old element addresses to remain stable.
+    pub unsafe fn try_reserve<Tag>(
+        self: Pin<&mut Self>,
+        additional: usize,
+    ) -> Result<(), ReserveError>
+    where
+        T: VectorReserve<Tag>,
+    {
+        let total = self.len().checked_add(additional).ok_or(ReserveError)?;
+        if unsafe { T::__try_reserve(self, total) } {
+            Ok(())
+        } else {
+            Err(ReserveError)
+        }
+    }
+
     /// Returns the number of elements in the vector.
     ///
     /// Matches the behavior of C++ [std::vector\<T\>::size][size].

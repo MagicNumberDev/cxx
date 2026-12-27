@@ -9,9 +9,9 @@ mod ffi {
         #[cxx_instance(Handle<Node>)]
         type NodeHandle;
 
-        fn share(handle: SharedPtr<NodeHandle>);
-        fn watch(handle: WeakPtr<NodeHandle>);
-        fn list(handles: &CxxVector<NodeHandle>);
+        fn share(handle: SharedPtr<&NodeHandle>);
+        fn watch(handle: WeakPtr<&NodeHandle>);
+        fn list(handles: &CxxVector<&NodeHandle>);
     }
 }
 

@@ -5,11 +5,15 @@ fn main() {
         "src/templates.rs",
         "src/optional.rs",
         "src/reuse.rs",
+        "src/composition.rs",
+        "src/mutation.rs",
+        "src/window.rs",
     ]);
     build
         .include("include")
         .include("owner/include")
         .file("src/demo.cc")
+        .file("src/mutation.cc")
         .std("c++17");
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
         build.flag_if_supported("/EHsc");
@@ -19,5 +23,8 @@ fn main() {
     println!("cargo:rerun-if-changed=include/demo/types.hpp");
     println!("cargo:rerun-if-changed=include/demo/events.hpp");
     println!("cargo:rerun-if-changed=owner/include");
+    println!("cargo:rerun-if-changed=include/demo/composition.hpp");
+    println!("cargo:rerun-if-changed=include/demo/mutation.hpp");
+    println!("cargo:rerun-if-changed=include/demo/window.hpp");
     println!("cargo:rerun-if-changed=src");
 }

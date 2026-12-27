@@ -21,28 +21,18 @@ use std::io::{self, IoSlice, Read, Seek, SeekFrom, Write};
 
 /// Binding to C++ `std::unique_ptr<T, std::default_delete<T>>`.
 #[repr(C)]
-pub struct UniquePtr<T>
+pub struct UniquePtr<T, Tag = ()>
 where
-    T: UniquePtrTarget,
+    T: UniquePtrTarget<Tag>,
 {
     repr: MaybeUninit<*mut c_void>,
-    ty: PhantomData<T>,
+    ty: PhantomData<(T, fn() -> Tag)>,
 }
 
 impl<T> UniquePtr<T>
 where
     T: UniquePtrTarget,
 {
-    /// Makes a new UniquePtr wrapping a null pointer.
-    ///
-    /// Matches the behavior of default-constructing a std::unique\_ptr.
-    pub fn null() -> Self {
-        UniquePtr {
-            repr: T::__null(),
-            ty: PhantomData,
-        }
-    }
-
     /// Allocates memory on the heap and makes a UniquePtr pointing to it.
     pub fn new(value: T) -> Self
     where
@@ -50,6 +40,21 @@ where
     {
         UniquePtr {
             repr: T::__new(value),
+            ty: PhantomData,
+        }
+    }
+}
+
+impl<T, Tag> UniquePtr<T, Tag>
+where
+    T: UniquePtrTarget<Tag>,
+{
+    /// Makes a new UniquePtr wrapping a null pointer.
+    ///
+    /// Matches the behavior of default-constructing a std::unique\_ptr.
+    pub fn null() -> Self {
+        UniquePtr {
+            repr: T::__null(),
             ty: PhantomData,
         }
     }
@@ -136,25 +141,25 @@ where
     }
 }
 
-unsafe impl<T> Send for UniquePtr<T> where T: Send + UniquePtrTarget {}
-unsafe impl<T> Sync for UniquePtr<T> where T: Sync + UniquePtrTarget {}
+unsafe impl<T, Tag> Send for UniquePtr<T, Tag> where T: Send + UniquePtrTarget<Tag> {}
+unsafe impl<T, Tag> Sync for UniquePtr<T, Tag> where T: Sync + UniquePtrTarget<Tag> {}
 
 // UniquePtr is not a self-referential type and is safe to move out of a Pin,
 // regardless whether the pointer's target is Unpin.
-impl<T> Unpin for UniquePtr<T> where T: UniquePtrTarget {}
+impl<T, Tag> Unpin for UniquePtr<T, Tag> where T: UniquePtrTarget<Tag> {}
 
-impl<T> Drop for UniquePtr<T>
+impl<T, Tag> Drop for UniquePtr<T, Tag>
 where
-    T: UniquePtrTarget,
+    T: UniquePtrTarget<Tag>,
 {
     fn drop(&mut self) {
         unsafe { T::__drop(self.repr) }
     }
 }
 
-impl<T> Deref for UniquePtr<T>
+impl<T, Tag> Deref for UniquePtr<T, Tag>
 where
-    T: UniquePtrTarget,
+    T: UniquePtrTarget<Tag>,
 {
     type Target = T;
 
@@ -169,9 +174,9 @@ where
     }
 }
 
-impl<T> DerefMut for UniquePtr<T>
+impl<T, Tag> DerefMut for UniquePtr<T, Tag>
 where
-    T: UniquePtrTarget + Unpin,
+    T: UniquePtrTarget<Tag> + Unpin,
 {
     fn deref_mut(&mut self) -> &mut Self::Target {
         match self.as_mut() {
@@ -184,9 +189,9 @@ where
     }
 }
 
-impl<T> Debug for UniquePtr<T>
+impl<T, Tag> Debug for UniquePtr<T, Tag>
 where
-    T: Debug + UniquePtrTarget,
+    T: Debug + UniquePtrTarget<Tag>,
 {
     fn fmt(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
         match self.as_ref() {
@@ -196,9 +201,9 @@ where
     }
 }
 
-impl<T> Display for UniquePtr<T>
+impl<T, Tag> Display for UniquePtr<T, Tag>
 where
-    T: Display + UniquePtrTarget,
+    T: Display + UniquePtrTarget<Tag>,
 {
     fn fmt(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
         match self.as_ref() {
@@ -208,38 +213,38 @@ where
     }
 }
 
-impl<T> PartialEq for UniquePtr<T>
+impl<T, Tag> PartialEq for UniquePtr<T, Tag>
 where
-    T: PartialEq + UniquePtrTarget,
+    T: PartialEq + UniquePtrTarget<Tag>,
 {
     fn eq(&self, other: &Self) -> bool {
         self.as_ref() == other.as_ref()
     }
 }
 
-impl<T> Eq for UniquePtr<T> where T: Eq + UniquePtrTarget {}
+impl<T, Tag> Eq for UniquePtr<T, Tag> where T: Eq + UniquePtrTarget<Tag> {}
 
-impl<T> PartialOrd for UniquePtr<T>
+impl<T, Tag> PartialOrd for UniquePtr<T, Tag>
 where
-    T: PartialOrd + UniquePtrTarget,
+    T: PartialOrd + UniquePtrTarget<Tag>,
 {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         PartialOrd::partial_cmp(&self.as_ref(), &other.as_ref())
     }
 }
 
-impl<T> Ord for UniquePtr<T>
+impl<T, Tag> Ord for UniquePtr<T, Tag>
 where
-    T: Ord + UniquePtrTarget,
+    T: Ord + UniquePtrTarget<Tag>,
 {
     fn cmp(&self, other: &Self) -> Ordering {
         Ord::cmp(&self.as_ref(), &other.as_ref())
     }
 }
 
-impl<T> Hash for UniquePtr<T>
+impl<T, Tag> Hash for UniquePtr<T, Tag>
 where
-    T: Hash + UniquePtrTarget,
+    T: Hash + UniquePtrTarget<Tag>,
 {
     fn hash<H>(&self, hasher: &mut H)
     where
@@ -251,12 +256,12 @@ where
 
 /// Forwarding `Read` trait implementation in a manner similar to `Box<T>`.
 ///
-/// Note that the implementation will panic for null `UniquePtr<T>`.
+/// Note that the implementation will panic for null `UniquePtr<T, Tag>`.
 #[cfg(feature = "std")]
-impl<T> Read for UniquePtr<T>
+impl<T, Tag> Read for UniquePtr<T, Tag>
 where
     for<'a> Pin<&'a mut T>: Read,
-    T: UniquePtrTarget,
+    T: UniquePtrTarget<Tag>,
 {
     #[inline]
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
@@ -284,12 +289,12 @@ where
 
 /// Forwarding `Seek` trait implementation in a manner similar to `Box<T>`.
 ///
-/// Note that the implementation will panic for null `UniquePtr<T>`.
+/// Note that the implementation will panic for null `UniquePtr<T, Tag>`.
 #[cfg(feature = "std")]
-impl<T> Seek for UniquePtr<T>
+impl<T, Tag> Seek for UniquePtr<T, Tag>
 where
     for<'a> Pin<&'a mut T>: Seek,
-    T: UniquePtrTarget,
+    T: UniquePtrTarget<Tag>,
 {
     #[inline]
     fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
@@ -317,12 +322,12 @@ where
 
 /// Forwarding `Write` trait implementation in a manner similar to `Box<T>`.
 ///
-/// Note that the implementation will panic for null `UniquePtr<T>`.
+/// Note that the implementation will panic for null `UniquePtr<T, Tag>`.
 #[cfg(feature = "std")]
-impl<T> Write for UniquePtr<T>
+impl<T, Tag> Write for UniquePtr<T, Tag>
 where
     for<'a> Pin<&'a mut T>: Write,
-    T: UniquePtrTarget,
+    T: UniquePtrTarget<Tag>,
 {
     #[inline]
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
@@ -378,7 +383,7 @@ where
 ///
 /// Writing the same generic function without a `UniquePtrTarget` trait bound
 /// would not compile.
-pub unsafe trait UniquePtrTarget {
+pub unsafe trait UniquePtrTarget<Tag = ()> {
     #[doc(hidden)]
     fn __typename(f: &mut fmt::Formatter) -> fmt::Result;
     #[doc(hidden)]

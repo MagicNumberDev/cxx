@@ -54,9 +54,9 @@ fn do_typecheck(cx: &mut Check) {
             Type::Ident(ident) => check_type_ident(cx, ident),
             Type::RustBox(ptr) => check_type_box(cx, ptr),
             Type::RustVec(ty) => check_type_rust_vec(cx, ty),
-            Type::UniquePtr(ptr) => check_type_unique_ptr(cx, ptr),
-            Type::SharedPtr(ptr) => check_type_shared_ptr(cx, ptr),
-            Type::WeakPtr(ptr) => check_type_weak_ptr(cx, ptr),
+            Type::UniquePtr(ptr) => check_pointer_target(cx, ptr, "unique_ptr"),
+            Type::SharedPtr(ptr) => check_pointer_target(cx, ptr, "shared_ptr"),
+            Type::WeakPtr(ptr) => check_pointer_target(cx, ptr, "weak_ptr"),
             Type::CxxVector(ptr) => check_type_cxx_vector(cx, ptr),
             Type::Ref(ty) => check_type_ref(cx, ty),
             Type::Ptr(ty) => check_type_ptr(cx, ty),
@@ -118,18 +118,6 @@ fn check_not_template(cx: &mut Check, ident: &Ident) -> bool {
     }
 }
 
-// Whether a smart pointer or container type may hold the given named type.
-fn check_instance_container(cx: &mut Check, ptr: &Ty1, what: &str) -> bool {
-    if let Type::Ident(ident) = &ptr.inner
-        && cx.types.instance_index.contains_key(&ident.rust)
-    {
-        let msg = format!("{} of a template instance is not supported yet", what);
-        cx.error(ptr, msg);
-        return false;
-    }
-    true
-}
-
 fn check_type_box(cx: &mut Check, ptr: &Ty1) {
     if let Type::Ident(ident) = &ptr.inner {
         if cx.types.cxx.contains(&ident.rust)
@@ -180,74 +168,27 @@ fn check_type_rust_vec(cx: &mut Check, ty: &Ty1) {
     cx.error(ty, "unsupported element type of Vec");
 }
 
-fn check_type_unique_ptr(cx: &mut Check, ptr: &Ty1) {
+fn check_pointer_target(cx: &mut Check, ptr: &Ty1, kind: &str) {
+    if ptr.inner.native_constructor().is_some() {
+        return;
+    }
     if let Type::Ident(ident) = &ptr.inner {
         if cx.types.rust.contains(&ident.rust) {
-            cx.error(ptr, "unique_ptr of a Rust type is not supported yet");
+            cx.error(ptr, format!("{kind} of a Rust type is not supported yet"));
             return;
         }
-
         match Atom::from(&ident.rust) {
             None | Some(CxxString) => return,
+            Some(Char | RustString) => {}
+            Some(_)
+                if kind != "unique_ptr" || ptr.pointer == crate::syntax::PointerMode::Borrowed =>
+            {
+                return;
+            }
             _ => {}
         }
-    } else if matches!(&ptr.inner, Type::CxxVector(_) | Type::CxxOptional(_)) {
-        return;
     }
-
-    cx.error(ptr, "unsupported unique_ptr target type");
-}
-
-fn check_type_shared_ptr(cx: &mut Check, ptr: &Ty1) {
-    if !check_instance_container(cx, ptr, "shared_ptr") {
-        return;
-    }
-    if let Type::Ident(ident) = &ptr.inner {
-        if cx.types.rust.contains(&ident.rust) {
-            cx.error(ptr, "shared_ptr of a Rust type is not supported yet");
-            return;
-        }
-
-        match Atom::from(&ident.rust) {
-            None
-            | Some(
-                Bool | U8 | U16 | U32 | U64 | Usize | I8 | I16 | I32 | I64 | Isize | F32 | F64
-                | CxxString,
-            ) => return,
-            Some(Char | RustString) => {}
-        }
-    } else if let Type::CxxVector(_) = &ptr.inner {
-        cx.error(ptr, "std::shared_ptr<std::vector> is not supported yet");
-        return;
-    }
-
-    cx.error(ptr, "unsupported shared_ptr target type");
-}
-
-fn check_type_weak_ptr(cx: &mut Check, ptr: &Ty1) {
-    if !check_instance_container(cx, ptr, "weak_ptr") {
-        return;
-    }
-    if let Type::Ident(ident) = &ptr.inner {
-        if cx.types.rust.contains(&ident.rust) {
-            cx.error(ptr, "weak_ptr of a Rust type is not supported yet");
-            return;
-        }
-
-        match Atom::from(&ident.rust) {
-            None
-            | Some(
-                Bool | U8 | U16 | U32 | U64 | Usize | I8 | I16 | I32 | I64 | Isize | F32 | F64
-                | CxxString,
-            ) => return,
-            Some(Char | RustString) => {}
-        }
-    } else if let Type::CxxVector(_) = &ptr.inner {
-        cx.error(ptr, "std::weak_ptr<std::vector> is not supported yet");
-        return;
-    }
-
-    cx.error(ptr, "unsupported weak_ptr target type");
+    cx.error(ptr, format!("unsupported {kind} target type"));
 }
 
 fn check_type_cxx_vector(cx: &mut Check, ptr: &Ty1) {
@@ -846,6 +787,19 @@ fn check_api_impl(cx: &mut Check, imp: &Impl) {
     let ty = &imp.ty;
 
     check_lifetimes(cx, &imp.impl_generics);
+    if imp.reserve
+        && (imp.reuse.is_some()
+            || !matches!(
+                ty.impl_key(&cx.types.type_names()),
+                Some(crate::syntax::instantiate::ImplKey::VectorRead(_))
+            ))
+    {
+        cx.error(
+            imp,
+            "#[cxx_reserve] requires a locally defined vector of native compositions",
+        );
+        return;
+    }
 
     if let Some(negative) = imp.negative_token {
         let span = quote!(#negative #ty);
@@ -854,13 +808,14 @@ fn check_api_impl(cx: &mut Check, imp: &Impl) {
     }
 
     match ty {
-        Type::UniquePtr(ty) if matches!(&ty.inner, Type::CxxOptional(_)) => {
-            if let Type::CxxOptional(opt) = &ty.inner
-                && let Type::Ident(inner) = &opt.inner
-                && Atom::from(&inner.rust).is_some()
-            {
-                cx.error(imp, "unsupported Self type of explicit impl");
-            }
+        Type::UniquePtr(ty)
+            if ty.pointer == crate::syntax::PointerMode::Default
+                && ty.inner.native_constructor().is_some() =>
+        {
+            cx.error(
+                imp,
+                "this pointer target already has a built-in implementation",
+            );
         }
         Type::RustBox(ty)
         | Type::RustVec(ty)

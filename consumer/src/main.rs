@@ -1,11 +1,14 @@
 //! Runs the same scenario through the handwritten bridge and through the
 //! extension, and checks that they behave alike.
 
+mod composition;
 mod events;
 mod manual;
+mod mutation;
 mod optional;
 mod reuse;
 mod templates;
+mod window;
 
 // The bound is what lets a `UniquePtr<Handle>` to an opaque type be dereferenced,
 // pinned and released.
@@ -25,6 +28,9 @@ fn exercise<Handle: cxx::memory::UniquePtrTarget>(
 
 fn main() {
     reuse::exercise();
+    composition::exercise();
+    mutation::exercise();
+    window::exercise();
     exercise(
         manual::ffi::handle_id,
         manual::ffi::handle_reset,

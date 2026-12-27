@@ -96,12 +96,16 @@ impl<'a> Types<'a> {
                     // Only a direct upstream use requests the entire historical
                     // operation set. A dependency requests shared access.
                     let nested = self.nested;
-                    if !nested && ty.native_constructor().is_some() {
+                    if ty.uses_legacy_vector_owner() {
+                        // The upstream unique_ptr representation needs the
+                        // vector target implementation even below a container.
+                        self.nested = false;
+                    } else if !nested && ty.native_constructor().is_some() {
                         self.direct
                             .entry(ty)
                             .and_modify(|c| c.merge_or(self.cfg.clone()))
                             .or_insert_with(|| self.cfg.clone());
-                        self.nested = !ty.uses_legacy_vector_owner();
+                        self.nested = true;
                     }
                     visit::visit_type(self, ty);
                     self.nested = nested;
@@ -278,7 +282,7 @@ impl<'a> Types<'a> {
                     }
                     let mut ty = &imp.ty;
                     while let Some(node) = ty.native_constructor() {
-                        if node.inner.native_constructor().is_some()
+                        if node.needs_marker()
                             && let Some(prev) = imports.insert(ty, source)
                             && prev.to_token_stream().to_string()
                                 != source.to_token_stream().to_string()
@@ -288,13 +292,18 @@ impl<'a> Types<'a> {
                         ty = &node.inner;
                     }
                 }
-                let extension = key.inner().native_constructor().is_some()
-                    || matches!(
-                        key,
-                        ImplKey::VectorRead(_)
-                            | ImplKey::CxxOptional(_)
-                            | ImplKey::OwnedOptional(_)
+                // A separate key keeps the write capability on its own cfg,
+                // independent of all implicit readers of the same type.
+                if imp.reserve
+                    && let ImplKey::VectorRead(vector) = &key
+                {
+                    impls.insert(
+                        ImplKey::VectorReserve(vector.clone()),
+                        ConditionalImpl::from(imp),
                     );
+                }
+                let extension = key.inner().native_constructor().is_some()
+                    || matches!(key, ImplKey::VectorRead(_) | ImplKey::CxxOptional(_));
                 if let Some(prev) = impls.insert(key, ConditionalImpl::from(imp))
                     && extension
                     && prev.cfg == ComputedCfg::Leaf(&imp.cfg)

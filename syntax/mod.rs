@@ -191,6 +191,7 @@ pub(crate) struct TypeAlias {
 
 pub(crate) struct Impl {
     pub reuse: Option<syn::Path>,
+    pub reserve: bool,
     pub cfg: CfgExpr,
     #[expect(dead_code)]
     pub attrs: OtherAttrs,
@@ -299,7 +300,16 @@ pub(crate) enum Type {
     Array(Box<Array>),
 }
 
+// Rust representation and operation demand. This never enters NativeType.
+#[derive(Clone, Copy, Eq, PartialEq, Hash)]
+pub(crate) enum PointerMode {
+    Default,
+    Tagged,
+    Borrowed,
+}
+
 pub(crate) struct Ty1 {
+    pub pointer: PointerMode,
     pub name: Ident,
     pub langle: Token![<],
     pub inner: Type,

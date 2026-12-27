@@ -59,29 +59,46 @@ impl ToTokens for Var {
 
 impl ToTokens for Ty1 {
     fn to_tokens(&self, tokens: &mut TokenStream) {
-        let Ty1 {
-            name,
-            langle,
-            inner,
-            rangle,
-        } = self;
-        let span = name.span();
-        match name.to_string().as_str() {
-            "UniquePtr" | "SharedPtr" | "WeakPtr" | "CxxVector" | "CxxOptional" => {
-                tokens.extend(quote_spanned!(span=> ::cxx::));
+        self.write_rust_type(tokens, &self.inner, self.inner.leaf());
+    }
+}
+
+impl Ty1 {
+    // Signatures and trait implementations must use the same representation.
+    // Only the caller knows whether to substitute declared lifetime parameters.
+    pub(crate) fn write_rust_type(
+        &self,
+        tokens: &mut TokenStream,
+        inner: &impl ToTokens,
+        leaf: &impl ToTokens,
+    ) {
+        use crate::syntax::PointerMode;
+        let span = self.name.span();
+        if self.pointer == PointerMode::Borrowed {
+            tokens.extend(quote_spanned!(span=> ::cxx::memory::PtrRef));
+        } else {
+            match self.name.to_string().as_str() {
+                "Box" => tokens.extend(quote_spanned!(span=> ::cxx::alloc::boxed::)),
+                "Vec" => tokens.extend(quote_spanned!(span=> ::cxx::alloc::vec::)),
+                _ => tokens.extend(quote_spanned!(span=> ::cxx::)),
             }
-            "Box" => {
-                tokens.extend(quote_spanned!(span=> ::cxx::alloc::boxed::));
-            }
-            "Vec" => {
-                tokens.extend(quote_spanned!(span=> ::cxx::alloc::vec::));
-            }
-            _ => {}
+            self.name.to_tokens(tokens);
         }
-        name.to_tokens(tokens);
-        langle.to_tokens(tokens);
+        self.langle.to_tokens(tokens);
         inner.to_tokens(tokens);
-        rangle.to_tokens(tokens);
+        if self.pointer == PointerMode::Borrowed {
+            let kind = self.pointer_kind();
+            tokens.extend(quote_spanned!(span=> , ::cxx::memory::#kind));
+        }
+        if self.pointer != PointerMode::Default {
+            Token![,](span).to_tokens(tokens);
+            if self.inner.leaf().is_atom() {
+                self.standard_marker().to_tokens(tokens);
+            } else {
+                leaf.to_tokens(tokens);
+            }
+        }
+        self.rangle.to_tokens(tokens);
     }
 }
 
@@ -221,6 +238,7 @@ impl ToTokens for Impl {
     fn to_tokens(&self, tokens: &mut TokenStream) {
         let Impl {
             reuse: _,
+            reserve: _,
             cfg: _,
             attrs: _,
             impl_token,

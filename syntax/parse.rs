@@ -54,6 +54,7 @@ pub(crate) fn parse_items(
             Item::Other(item) => cx.error(item, "unsupported item"),
         }
     }
+    crate::syntax::instantiate::assign_pointer_markers(&mut apis);
     apis
 }
 
@@ -1174,6 +1175,7 @@ fn parse_extern_type_bounded(
 fn parse_impl(cx: &mut Errors, imp: ItemImpl) -> Result<Api> {
     let impl_token = imp.impl_token;
     let mut reuse = None;
+    let mut reserve = false;
 
     let mut cfg = CfgExpr::Unconditional;
     let attrs = attrs::parse(
@@ -1181,6 +1183,7 @@ fn parse_impl(cx: &mut Errors, imp: ItemImpl) -> Result<Api> {
         imp.attrs,
         attrs::Parser {
             reuse: Some(&mut reuse),
+            reserve: Some(&mut reserve),
             cfg: Some(&mut cfg),
             ..Default::default()
         },
@@ -1259,6 +1262,7 @@ fn parse_impl(cx: &mut Errors, imp: ItemImpl) -> Result<Api> {
 
     Ok(Api::Impl(Impl {
         reuse,
+        reserve,
         cfg,
         attrs,
         impl_token,
@@ -1397,74 +1401,26 @@ fn parse_type_path(ty: &TypePath) -> Result<Type> {
         match &segment.arguments {
             PathArguments::None => return Ok(Type::Ident(NamedType::new(ident))),
             PathArguments::AngleBracketed(generic) => {
-                if ident == "UniquePtr" && generic.args.len() == 1 {
+                let constructor: Option<fn(Box<Ty1>) -> Type> = match ident.to_string().as_str() {
+                    "UniquePtr" => Some(Type::UniquePtr),
+                    "SharedPtr" => Some(Type::SharedPtr),
+                    "WeakPtr" => Some(Type::WeakPtr),
+                    "CxxVector" => Some(Type::CxxVector),
+                    "CxxOptional" => Some(Type::CxxOptional),
+                    "Box" => Some(Type::RustBox),
+                    "Vec" => Some(Type::RustVec),
+                    _ => None,
+                };
+                if let Some(constructor) = constructor
+                    && generic.args.len() == 1
+                {
                     if let GenericArgument::Type(arg) = &generic.args[0] {
-                        let inner = parse_type(arg)?;
-                        return Ok(Type::UniquePtr(Box::new(Ty1 {
+                        return Ok(constructor(Box::new(Ty1 {
                             name: ident,
                             langle: generic.lt_token,
-                            inner,
+                            inner: parse_type(arg)?,
                             rangle: generic.gt_token,
-                        })));
-                    }
-                } else if ident == "SharedPtr" && generic.args.len() == 1 {
-                    if let GenericArgument::Type(arg) = &generic.args[0] {
-                        let inner = parse_type(arg)?;
-                        return Ok(Type::SharedPtr(Box::new(Ty1 {
-                            name: ident,
-                            langle: generic.lt_token,
-                            inner,
-                            rangle: generic.gt_token,
-                        })));
-                    }
-                } else if ident == "WeakPtr" && generic.args.len() == 1 {
-                    if let GenericArgument::Type(arg) = &generic.args[0] {
-                        let inner = parse_type(arg)?;
-                        return Ok(Type::WeakPtr(Box::new(Ty1 {
-                            name: ident,
-                            langle: generic.lt_token,
-                            inner,
-                            rangle: generic.gt_token,
-                        })));
-                    }
-                } else if ident == "CxxVector" && generic.args.len() == 1 {
-                    if let GenericArgument::Type(arg) = &generic.args[0] {
-                        let inner = parse_type(arg)?;
-                        return Ok(Type::CxxVector(Box::new(Ty1 {
-                            name: ident,
-                            langle: generic.lt_token,
-                            inner,
-                            rangle: generic.gt_token,
-                        })));
-                    }
-                } else if ident == "CxxOptional" && generic.args.len() == 1 {
-                    if let GenericArgument::Type(arg) = &generic.args[0] {
-                        let inner = parse_type(arg)?;
-                        return Ok(Type::CxxOptional(Box::new(Ty1 {
-                            name: ident,
-                            langle: generic.lt_token,
-                            inner,
-                            rangle: generic.gt_token,
-                        })));
-                    }
-                } else if ident == "Box" && generic.args.len() == 1 {
-                    if let GenericArgument::Type(arg) = &generic.args[0] {
-                        let inner = parse_type(arg)?;
-                        return Ok(Type::RustBox(Box::new(Ty1 {
-                            name: ident,
-                            langle: generic.lt_token,
-                            inner,
-                            rangle: generic.gt_token,
-                        })));
-                    }
-                } else if ident == "Vec" && generic.args.len() == 1 {
-                    if let GenericArgument::Type(arg) = &generic.args[0] {
-                        let inner = parse_type(arg)?;
-                        return Ok(Type::RustVec(Box::new(Ty1 {
-                            name: ident,
-                            langle: generic.lt_token,
-                            inner,
-                            rangle: generic.gt_token,
+                            pointer: crate::syntax::PointerMode::Default,
                         })));
                     }
                 } else if ident == "Pin" && generic.args.len() == 1 {

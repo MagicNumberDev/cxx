@@ -1,0 +1,19 @@
+error[E0308]: mismatched types
+  --> tests/ui/nested_pointer_borrow.rs:17:5
+   |
+16 | fn exclusive(shelf: &ffi::Shelf) -> &mut ffi::Node {
+   |                                     -------------- expected `&mut Node` because of return type
+17 |     ffi::items(shelf).get(0).unwrap().as_ref().unwrap()
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ types differ in mutability
+   |
+   = note: expected mutable reference `&mut Node`
+                      found reference `&Node`
+
+error[E0515]: cannot return value referencing local variable `shelf`
+  --> tests/ui/nested_pointer_borrow.rs:13:5
+   |
+13 |     ffi::items(&shelf).get(0).unwrap().as_ref().unwrap()
+   |     ^^^^^^^^^^^------^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |     |          |
+   |     |          `shelf` is borrowed here
+   |     returns a value referencing data owned by the current function

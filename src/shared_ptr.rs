@@ -43,30 +43,18 @@ use core::ptr;
 ///
 /// </div>
 #[repr(C)]
-pub struct SharedPtr<T>
+pub struct SharedPtr<T, Tag = ()>
 where
-    T: SharedPtrTarget,
+    T: SharedPtrTarget<Tag>,
 {
     repr: [MaybeUninit<*mut c_void>; 2],
-    ty: PhantomData<T>,
+    ty: PhantomData<(T, fn() -> Tag)>,
 }
 
 impl<T> SharedPtr<T>
 where
     T: SharedPtrTarget,
 {
-    /// Makes a new SharedPtr that is both **empty** and **null**.
-    ///
-    /// Matches the behavior of default-constructing a std::shared\_ptr.
-    pub fn null() -> Self {
-        let mut shared_ptr = MaybeUninit::<SharedPtr<T>>::uninit();
-        let new = shared_ptr.as_mut_ptr().cast();
-        unsafe {
-            T::__null(new);
-            shared_ptr.assume_init()
-        }
-    }
-
     /// Allocates memory on the heap and makes a SharedPtr owner for it.
     ///
     /// The shared pointer will be **nonempty** and **nonnull**.
@@ -78,6 +66,23 @@ where
         let new = shared_ptr.as_mut_ptr().cast();
         unsafe {
             T::__new(value, new);
+            shared_ptr.assume_init()
+        }
+    }
+}
+
+impl<T, Tag> SharedPtr<T, Tag>
+where
+    T: SharedPtrTarget<Tag>,
+{
+    /// Makes a new SharedPtr that is both **empty** and **null**.
+    ///
+    /// Matches the behavior of default-constructing a std::shared\_ptr.
+    pub fn null() -> Self {
+        let mut shared_ptr = MaybeUninit::<SharedPtr<T, Tag>>::uninit();
+        let new = shared_ptr.as_mut_ptr().cast();
+        unsafe {
+            T::__null(new);
             shared_ptr.assume_init()
         }
     }
@@ -107,7 +112,7 @@ where
     /// heap-allocated in C++ by `new`.
     #[track_caller]
     pub unsafe fn from_raw(raw: *mut T) -> Self {
-        let mut shared_ptr = MaybeUninit::<SharedPtr<T>>::uninit();
+        let mut shared_ptr = MaybeUninit::<SharedPtr<T, Tag>>::uninit();
         let new = shared_ptr.as_mut_ptr().cast();
         unsafe {
             T::__raw(new, raw);
@@ -211,12 +216,12 @@ where
     /// too.
     ///
     /// Matches the behavior of [std::weak_ptr\<T\>::weak_ptr(const std::shared_ptr\<T\> \&)](https://en.cppreference.com/w/cpp/memory/weak_ptr/weak_ptr).
-    pub fn downgrade(&self) -> WeakPtr<T>
+    pub fn downgrade<Other>(&self) -> WeakPtr<T, Other>
     where
-        T: WeakPtrTarget,
+        T: WeakPtrTarget<Other>,
     {
         let this = ptr::from_ref::<Self>(self).cast::<c_void>();
-        let mut weak_ptr = MaybeUninit::<WeakPtr<T>>::uninit();
+        let mut weak_ptr = MaybeUninit::<WeakPtr<T, Other>>::uninit();
         let new = weak_ptr.as_mut_ptr().cast();
         unsafe {
             T::__downgrade(this, new);
@@ -225,15 +230,15 @@ where
     }
 }
 
-unsafe impl<T> Send for SharedPtr<T> where T: Send + Sync + SharedPtrTarget {}
-unsafe impl<T> Sync for SharedPtr<T> where T: Send + Sync + SharedPtrTarget {}
+unsafe impl<T, Tag> Send for SharedPtr<T, Tag> where T: Send + Sync + SharedPtrTarget<Tag> {}
+unsafe impl<T, Tag> Sync for SharedPtr<T, Tag> where T: Send + Sync + SharedPtrTarget<Tag> {}
 
-impl<T> Clone for SharedPtr<T>
+impl<T, Tag> Clone for SharedPtr<T, Tag>
 where
-    T: SharedPtrTarget,
+    T: SharedPtrTarget<Tag>,
 {
     fn clone(&self) -> Self {
-        let mut shared_ptr = MaybeUninit::<SharedPtr<T>>::uninit();
+        let mut shared_ptr = MaybeUninit::<SharedPtr<T, Tag>>::uninit();
         let new = shared_ptr.as_mut_ptr().cast();
         let this = ptr::from_ref::<Self>(self).cast::<c_void>();
         unsafe {
@@ -245,11 +250,11 @@ where
 
 // SharedPtr is not a self-referential type and is safe to move out of a Pin,
 // regardless whether the pointer's target is Unpin.
-impl<T> Unpin for SharedPtr<T> where T: SharedPtrTarget {}
+impl<T, Tag> Unpin for SharedPtr<T, Tag> where T: SharedPtrTarget<Tag> {}
 
-impl<T> Drop for SharedPtr<T>
+impl<T, Tag> Drop for SharedPtr<T, Tag>
 where
-    T: SharedPtrTarget,
+    T: SharedPtrTarget<Tag>,
 {
     fn drop(&mut self) {
         let this = ptr::from_mut::<Self>(self).cast::<c_void>();
@@ -257,9 +262,9 @@ where
     }
 }
 
-impl<T> Deref for SharedPtr<T>
+impl<T, Tag> Deref for SharedPtr<T, Tag>
 where
-    T: SharedPtrTarget,
+    T: SharedPtrTarget<Tag>,
 {
     type Target = T;
 
@@ -274,9 +279,9 @@ where
     }
 }
 
-impl<T> Debug for SharedPtr<T>
+impl<T, Tag> Debug for SharedPtr<T, Tag>
 where
-    T: Debug + SharedPtrTarget,
+    T: Debug + SharedPtrTarget<Tag>,
 {
     fn fmt(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
         match self.as_ref() {
@@ -286,9 +291,9 @@ where
     }
 }
 
-impl<T> Display for SharedPtr<T>
+impl<T, Tag> Display for SharedPtr<T, Tag>
 where
-    T: Display + SharedPtrTarget,
+    T: Display + SharedPtrTarget<Tag>,
 {
     fn fmt(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
         match self.as_ref() {
@@ -298,38 +303,38 @@ where
     }
 }
 
-impl<T> PartialEq for SharedPtr<T>
+impl<T, Tag> PartialEq for SharedPtr<T, Tag>
 where
-    T: PartialEq + SharedPtrTarget,
+    T: PartialEq + SharedPtrTarget<Tag>,
 {
     fn eq(&self, other: &Self) -> bool {
         self.as_ref() == other.as_ref()
     }
 }
 
-impl<T> Eq for SharedPtr<T> where T: Eq + SharedPtrTarget {}
+impl<T, Tag> Eq for SharedPtr<T, Tag> where T: Eq + SharedPtrTarget<Tag> {}
 
-impl<T> PartialOrd for SharedPtr<T>
+impl<T, Tag> PartialOrd for SharedPtr<T, Tag>
 where
-    T: PartialOrd + SharedPtrTarget,
+    T: PartialOrd + SharedPtrTarget<Tag>,
 {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         PartialOrd::partial_cmp(&self.as_ref(), &other.as_ref())
     }
 }
 
-impl<T> Ord for SharedPtr<T>
+impl<T, Tag> Ord for SharedPtr<T, Tag>
 where
-    T: Ord + SharedPtrTarget,
+    T: Ord + SharedPtrTarget<Tag>,
 {
     fn cmp(&self, other: &Self) -> Ordering {
         Ord::cmp(&self.as_ref(), &other.as_ref())
     }
 }
 
-impl<T> Hash for SharedPtr<T>
+impl<T, Tag> Hash for SharedPtr<T, Tag>
 where
-    T: Hash + SharedPtrTarget,
+    T: Hash + SharedPtrTarget<Tag>,
 {
     fn hash<H>(&self, hasher: &mut H)
     where
@@ -373,7 +378,7 @@ where
 ///
 /// Writing the same generic function without a `SharedPtrTarget` trait bound
 /// would not compile.
-pub unsafe trait SharedPtrTarget {
+pub unsafe trait SharedPtrTarget<Tag = ()> {
     #[doc(hidden)]
     fn __typename(f: &mut fmt::Formatter) -> fmt::Result;
     #[doc(hidden)]

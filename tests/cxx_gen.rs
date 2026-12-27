@@ -250,16 +250,24 @@ fn test_template_expansion_limits() {
     let mut chain = Vec::new();
     let mut inner = "Node".to_owned();
     let mut inline = inner.clone();
+    let mut composition = inner.clone();
     for i in 1..=17 {
         chain.push(format!("#[cxx_instance(H<{inner}>)] type T{i};"));
         inner = format!("T{i}");
         inline = format!("H<{inline}>");
+        let constructor = ["CxxVector", "CxxOptional", "UniquePtr", "SharedPtr"][i % 4];
+        composition = format!("{constructor}<{composition}>");
         if i >= 16 {
             let expected = if i == 16 { None } else { too_deep };
             check(&chain.join("\n"), expected);
             let reverse: Vec<_> = chain.iter().rev().cloned().collect();
             check(&reverse.join("\n"), expected);
             check(&format!("#[cxx_instance({inline})] type Root;"), expected);
+            check(&format!("fn inspect(v: &{composition});"), expected);
+            check(
+                &format!("#[cxx_instance(H<{composition}>)] type TooDeep;"),
+                too_deep,
+            );
         }
     }
 
@@ -737,13 +745,29 @@ fn recursive_projection_does_not_request_ownership() {
         fn a(v: &CxxVector<CxxOptional<Node>>);
         fn b(v: &CxxOptional<CxxVector<CxxOptional<Node>>>);
         fn c(v: &CxxOptional<CxxVector<Node>>);
+        fn d(v: &CxxOptional<UniquePtr<Node>>);
+        fn e(v: &CxxVector<SharedPtr<Node>>);
+        fn f(v: &CxxVector<WeakPtr<Node>>);
+        fn g(v: &CxxVector<UniquePtr<Node>>);
     }}"#;
     let generated = generate_header_and_cc(input.parse().unwrap(), &Opt::default()).unwrap();
     let cc = str::from_utf8(&generated.implementation).unwrap();
-    assert_eq!(cc.matches("$at(").count(), 2);
-    assert_eq!(cc.matches("$size(").count(), 2);
-    assert_eq!(cc.matches("$has_value(").count(), 3);
-    for absent in ["$new(", "$reserve(", "$push_back(", "$drop(", "$release("] {
+    assert_eq!(cc.matches("$at(").count(), 5);
+    assert_eq!(cc.matches("$size(").count(), 5);
+    assert_eq!(cc.matches("$has_value(").count(), 4);
+    assert_eq!(cc.matches("$read(").count(), 3);
+    assert_eq!(cc.matches("return ptr.get();").count(), 2);
+    assert_eq!(cc.matches("return ptr.expired();").count(), 1);
+    for absent in [
+        "$new(",
+        "$reserve(",
+        "$push_back(",
+        "$drop(",
+        "$release(",
+        "$clone(",
+        "$raw(",
+        "$null(",
+    ] {
         assert!(!cc.contains(absent), "unexpected {absent}");
     }
 }
@@ -755,8 +779,10 @@ fn one_provider_for_each_recursive_operation() {
     let importer = generate(include_str!("../consumer/src/reuse.rs")).unwrap();
     let definitions = str::from_utf8(&owner.implementation).unwrap();
     let uses = str::from_utf8(&importer.implementation).unwrap();
-    assert_eq!(definitions.matches("$read_vector$").count(), 6);
+    assert_eq!(definitions.matches("$read_vector$").count(), 9);
+    assert_eq!(definitions.matches("$read(").count(), 1);
     assert!(!uses.contains("$read_vector$"));
+    assert!(!uses.contains("$read("));
     assert!(!uses.contains("$has_value("));
     assert!(uses.contains("::composition::Entry< ::composition::Item>"));
     for (body, message) in [
@@ -786,6 +812,8 @@ fn conditional_legacy_vector_and_nested_reads() {
     let source = r#"#[cxx::bridge] mod ffi { unsafe extern "C++" {
         type Node;
         #[cfg(cxx_templates)] fn direct(v: &CxxVector<Node>);
+        #[cfg(cxx_templates)] fn owned() -> UniquePtr<Node>;
+        fn pointers(v: &CxxVector<UniquePtr<Node>>);
         fn nested(v: &CxxOptional<CxxVector<Node>>);
     }}"#;
     for enabled in [false, true] {
@@ -794,7 +822,79 @@ fn conditional_legacy_vector_and_nested_reads() {
         let generated = generate_header_and_cc(source.parse().unwrap(), &opt).unwrap();
         let cc = str::from_utf8(&generated.implementation).unwrap();
         assert_eq!(cc.contains("$reserve("), enabled);
-        assert_eq!(cc.contains("$read_vector$"), !enabled);
-        assert_eq!(cc.matches("$size(").count(), 1);
+        assert_eq!(cc.contains("$read_vector$Node$size("), !enabled);
+        assert_eq!(cc.contains("cxxbridge1$unique_ptr$Node$drop("), enabled);
+        assert_eq!(cc.matches("$read(").count(), 1);
+        assert_eq!(cc.matches("$size(").count(), 2);
     }
+}
+
+#[test]
+fn recursive_pointer_operations_use_the_same_native_identity() {
+    let source = include_str!("../consumer/src/composition.rs");
+    let generated = generate_header_and_cc(source.parse().unwrap(), &Opt::default()).unwrap();
+    let cc = str::from_utf8(&generated.implementation).unwrap();
+    assert!(cc.contains("::std::vector<::std::optional<::std::shared_ptr<::nesting::Anchor>>>"));
+    assert!(cc.contains("::std::unique_ptr<::std::optional<::std::vector<::std::int32_t>>>"));
+    assert!(cc.contains("::std::vector<::nesting::Wrapper< ::std::optional< ::std::int32_t>>>"));
+    assert!(!cc.contains("$reserve("));
+    for op in ["shared_ptr", "weak_ptr"] {
+        let prefix = format!("cxxbridge1${op}$cxxbridge1$ext$2$std$vector$cxxbridge1$t$");
+        assert!(
+            cc.lines()
+                .any(|s| s.contains(&prefix) && s.contains("$drop("))
+        );
+    }
+}
+
+#[test]
+fn explicit_reserve_is_independent_of_readers() {
+    let input = r#"#[cxx::bridge] mod ffi {
+        unsafe extern "C++" { type T; fn inspect(v: &CxxVector<CxxOptional<T>>); }
+        #[cfg(cxx_templates)] #[cxx_reserve] impl CxxVector<CxxOptional<T>> {}
+    }"#;
+    for enabled in [false, true] {
+        let mut opt = Opt::default();
+        opt.cfg_evaluator = Box::new(TemplateCfg(enabled));
+        let generated = generate_header_and_cc(input.parse().unwrap(), &opt).unwrap();
+        let cc = str::from_utf8(&generated.implementation).unwrap();
+        assert_eq!(cc.contains("$try_reserve("), enabled);
+        assert_eq!(cc.matches("$at(").count(), 1);
+        assert!(!cc.contains("$new("));
+        assert!(!cc.contains("$drop("));
+    }
+}
+
+#[test]
+fn downstream_template_is_both_container_and_element() {
+    let source = include_str!("../consumer/src/window.rs");
+    let generate = |source: &str| generate_header_and_cc(source.parse().unwrap(), &Opt::default());
+    let generated = generate(source).unwrap();
+    let cc = str::from_utf8(&generated.implementation).unwrap();
+    let shelf = concat!(
+        "::std::vector<::std::optional<::extension_test::Window< ",
+        "::extension_test::Window< ::std::vector< ::std::optional< ::extension_test::Cell>>>>>>",
+    );
+    assert!(cc.contains(&format!("::std::unique_ptr<{shelf}>")));
+    assert_eq!(cc.matches("= ::extension_test::selected;").count(), 2);
+    assert_eq!(cc.matches("$at(").count(), 2);
+    assert_eq!(cc.matches("$has_value(").count(), 2);
+    assert_eq!(cc.matches("$drop(").count(), 1);
+    for absent in ["$reserve(", "$try_reserve(", "$push_back(", "Page", "Book"] {
+        assert!(!cc.contains(absent), "unexpected {absent}");
+    }
+
+    let duplicate = source.replace(
+        "type Book;",
+        "type Book;
+         #[cxx_instance(Window<Window<CxxVector<CxxOptional<Cell>>>>)]
+         type AnotherBook;",
+    );
+    let Err(error) = generate(&duplicate) else {
+        panic!("accepted a second name for Window<Page>");
+    };
+    assert!(
+        error.to_string().contains("already named `Book`"),
+        "{error}"
+    );
 }

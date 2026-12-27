@@ -112,7 +112,13 @@ fn expand(ffi: Module, doc: Doc, attrs: OtherAttrs, apis: &[Api], types: &Types)
 
     for (impl_key, conditional_impl) in &types.impls {
         let key = impl_key.key();
-        if key.inner.native_constructor().is_some() && key.inner.leaf().is_atom() {
+        if !matches!(impl_key, ImplKey::VectorReserve(_))
+            && key
+                .outer
+                .native_constructor()
+                .is_some_and(crate::syntax::Ty1::needs_marker)
+            && key.inner.leaf().is_atom()
+        {
             let marker = key.outer.native_constructor().unwrap().standard_marker();
             let cfg = conditional_impl.cfg.into_attr();
             if let Some(source) = types.imports.get(key.outer) {
@@ -139,24 +145,17 @@ fn expand(ffi: Module, doc: Doc, attrs: OtherAttrs, apis: &[Api], types: &Types)
             ImplKey::WeakPtr(ident) => {
                 expanded.extend(expand_weak_ptr(ident, types, conditional_impl));
             }
+            ImplKey::PointerRead(key) => {
+                expanded.extend(expand_pointer_read(key, conditional_impl, types));
+            }
+            ImplKey::VectorReserve(key) => {
+                expanded.extend(expand_vector_reserve(key, conditional_impl, types));
+            }
             ImplKey::VectorRead(key) => {
                 expanded.extend(expand_vector_read(key, conditional_impl, types));
             }
             ImplKey::CxxVector(ident) => {
                 expanded.extend(expand_cxx_vector(ident, conditional_impl, types));
-            }
-            ImplKey::OwnedOptional(key) => {
-                let ownership =
-                    container_unique_ptr(key, conditional_impl, types, "optional", "CxxOptional");
-                let (generics, inner) = generics::split_for_impl(key, conditional_impl, types);
-                let cfg = conditional_impl.cfg.into_attr();
-                expanded.extend(quote_spanned! {key.end_span=>
-                    #cfg
-                    #[automatically_derived]
-                    unsafe impl #generics ::cxx::optional::OptionalOwner for #inner {
-                        #ownership
-                    }
-                });
             }
             ImplKey::CxxOptional(ident) => {
                 expanded.extend(expand_cxx_optional(ident, conditional_impl, types));
@@ -1883,11 +1882,25 @@ fn expand_rust_vec(
     })
 }
 
+fn pointer_marker(
+    key: &NamedImplKey,
+    conditional: &ConditionalImpl,
+    types: &Types,
+) -> Option<TokenStream> {
+    if key.outer.native_constructor()?.pointer == crate::syntax::PointerMode::Tagged {
+        let marker = operation_marker(key, conditional, types);
+        Some(quote!(<#marker>))
+    } else {
+        None
+    }
+}
+
 fn expand_unique_ptr(
     key: &NamedImplKey,
     types: &Types,
     conditional_impl: &ConditionalImpl,
 ) -> TokenStream {
+    let marker = pointer_marker(key, conditional_impl, types);
     let prefix = format!("cxxbridge1$unique_ptr${}$", key.symbol);
     let link_null = format!("{}null", prefix);
     let link_uninit = format!("{}uninit", prefix);
@@ -1931,7 +1944,7 @@ fn expand_unique_ptr(
     quote_spanned! {end_span=>
         #cfg
         #[automatically_derived]
-        #unsafe_token impl #impl_generics ::cxx::memory::UniquePtrTarget for #inner_with_generics {
+        #unsafe_token impl #impl_generics ::cxx::memory::UniquePtrTarget #marker for #inner_with_generics {
             fn __typename(f: &mut ::cxx::core::fmt::Formatter<'_>) -> ::cxx::core::fmt::Result {
                 f.write_str(#name)
             }
@@ -1990,6 +2003,7 @@ fn expand_shared_ptr(
     types: &Types,
     conditional_impl: &ConditionalImpl,
 ) -> TokenStream {
+    let marker = pointer_marker(key, conditional_impl, types);
     let prefix = format!("cxxbridge1$shared_ptr${}$", key.symbol);
     let link_null = format!("{}null", prefix);
     let link_uninit = format!("{}uninit", prefix);
@@ -2036,7 +2050,7 @@ fn expand_shared_ptr(
     quote_spanned! {end_span=>
         #cfg
         #[automatically_derived]
-        #unsafe_token impl #impl_generics ::cxx::memory::SharedPtrTarget for #inner_with_generics {
+        #unsafe_token impl #impl_generics ::cxx::memory::SharedPtrTarget #marker for #inner_with_generics {
             fn __typename(f: &mut ::cxx::core::fmt::Formatter<'_>) -> ::cxx::core::fmt::Result {
                 f.write_str(#name)
             }
@@ -2094,6 +2108,7 @@ fn expand_weak_ptr(
     types: &Types,
     conditional_impl: &ConditionalImpl,
 ) -> TokenStream {
+    let marker = pointer_marker(key, conditional_impl, types);
     let prefix = format!("cxxbridge1$weak_ptr${}$", key.symbol);
     let link_null = format!("{}null", prefix);
     let link_clone = format!("{}clone", prefix);
@@ -2117,7 +2132,7 @@ fn expand_weak_ptr(
     quote_spanned! {end_span=>
         #cfg
         #[automatically_derived]
-        #unsafe_token impl #impl_generics ::cxx::memory::WeakPtrTarget for #inner_with_generics {
+        #unsafe_token impl #impl_generics ::cxx::memory::WeakPtrTarget #marker for #inner_with_generics {
             fn __typename(f: &mut ::cxx::core::fmt::Formatter<'_>) -> ::cxx::core::fmt::Result {
                 f.write_str(#name)
             }
@@ -2183,7 +2198,7 @@ fn expand_cxx_vector(
     let link_reserve = format!("{}reserve", prefix);
     let link_push_back = format!("{}push_back", prefix);
     let link_pop_back = format!("{}pop_back", prefix);
-    let ownership = container_unique_ptr(key, conditional_impl, types, "vector", "CxxVector");
+    let ownership = vector_unique_ptr(key, conditional_impl, types);
     let name = generics::concise_rust_name(key.inner);
     let (impl_generics, inner_with_generics) =
         generics::split_for_impl(key, conditional_impl, types);
@@ -2302,21 +2317,14 @@ fn expand_cxx_vector(
     }
 }
 
-fn container_unique_ptr(
+fn vector_unique_ptr(
     key: &NamedImplKey,
     conditional_impl: &ConditionalImpl,
     types: &Types,
-    container: &str,
-    rust_type: &str,
 ) -> TokenStream {
-    let rust_type = format_ident!("{}", rust_type);
     let (impl_generics, inner_with_generics) =
         generics::split_for_impl(key, conditional_impl, types);
-    let unique_ptr_prefix = if container == "optional" {
-        format!("cxxbridge1$unique_ptr${}$", mangle::optional(&key.symbol))
-    } else {
-        format!("cxxbridge1$unique_ptr$std${container}${}$", key.symbol)
-    };
+    let unique_ptr_prefix = format!("cxxbridge1$unique_ptr$std$vector${}$", key.symbol);
     let link_unique_ptr_null = format!("{}null", unique_ptr_prefix);
     let link_unique_ptr_raw = format!("{}raw", unique_ptr_prefix);
     let link_unique_ptr_get = format!("{}get", unique_ptr_prefix);
@@ -2335,10 +2343,10 @@ fn container_unique_ptr(
             }
             repr
         }
-        unsafe fn __unique_ptr_raw(raw: *mut ::cxx::#rust_type<Self>) -> ::cxx::core::mem::MaybeUninit<*mut ::cxx::core::ffi::c_void> {
+        unsafe fn __unique_ptr_raw(raw: *mut ::cxx::CxxVector<Self>) -> ::cxx::core::mem::MaybeUninit<*mut ::cxx::core::ffi::c_void> {
             unsafe extern "C" {
                 #[link_name = #link_unique_ptr_raw]
-                fn __unique_ptr_raw #impl_generics(this: *mut ::cxx::core::mem::MaybeUninit<*mut ::cxx::core::ffi::c_void>, raw: *mut ::cxx::#rust_type<#inner_with_generics>);
+                fn __unique_ptr_raw #impl_generics(this: *mut ::cxx::core::mem::MaybeUninit<*mut ::cxx::core::ffi::c_void>, raw: *mut ::cxx::CxxVector<#inner_with_generics>);
             }
             let mut repr = ::cxx::core::mem::MaybeUninit::uninit();
             unsafe {
@@ -2346,17 +2354,17 @@ fn container_unique_ptr(
             }
             repr
         }
-        unsafe fn __unique_ptr_get(repr: ::cxx::core::mem::MaybeUninit<*mut ::cxx::core::ffi::c_void>) -> *const ::cxx::#rust_type<Self> {
+        unsafe fn __unique_ptr_get(repr: ::cxx::core::mem::MaybeUninit<*mut ::cxx::core::ffi::c_void>) -> *const ::cxx::CxxVector<Self> {
             unsafe extern "C" {
                 #[link_name = #link_unique_ptr_get]
-                fn __unique_ptr_get #impl_generics(this: *const ::cxx::core::mem::MaybeUninit<*mut ::cxx::core::ffi::c_void>) -> *const ::cxx::#rust_type<#inner_with_generics>;
+                fn __unique_ptr_get #impl_generics(this: *const ::cxx::core::mem::MaybeUninit<*mut ::cxx::core::ffi::c_void>) -> *const ::cxx::CxxVector<#inner_with_generics>;
             }
             unsafe { __unique_ptr_get(&raw const repr) }
         }
-        unsafe fn __unique_ptr_release(mut repr: ::cxx::core::mem::MaybeUninit<*mut ::cxx::core::ffi::c_void>) -> *mut ::cxx::#rust_type<Self> {
+        unsafe fn __unique_ptr_release(mut repr: ::cxx::core::mem::MaybeUninit<*mut ::cxx::core::ffi::c_void>) -> *mut ::cxx::CxxVector<Self> {
             unsafe extern "C" {
                 #[link_name = #link_unique_ptr_release]
-                fn __unique_ptr_release #impl_generics(this: *mut ::cxx::core::mem::MaybeUninit<*mut ::cxx::core::ffi::c_void>) -> *mut ::cxx::#rust_type<#inner_with_generics>;
+                fn __unique_ptr_release #impl_generics(this: *mut ::cxx::core::mem::MaybeUninit<*mut ::cxx::core::ffi::c_void>) -> *mut ::cxx::CxxVector<#inner_with_generics>;
             }
             unsafe { __unique_ptr_release(&raw mut repr) }
         }
@@ -2387,6 +2395,69 @@ fn operation_marker(
             .into_token_stream()
     } else {
         generics::resolved_leaf(key, conditional, types).into_token_stream()
+    }
+}
+
+fn expand_pointer_read(
+    key: &NamedImplKey,
+    conditional: &ConditionalImpl,
+    types: &Types,
+) -> TokenStream {
+    let cfg = conditional.cfg.into_attr();
+    let tag = operation_marker(key, conditional, types);
+    let kind = key.outer.native_constructor().unwrap().pointer_kind();
+    let (generics, inner) = generics::split_for_impl(key, conditional, types);
+    let read = format!("{}$read", key.symbol);
+    let (result, abi, cast) = if matches!(key.outer, Type::WeakPtr(_)) {
+        (
+            quote!(::cxx::core::primitive::bool),
+            quote!(::cxx::core::primitive::bool),
+            None,
+        )
+    } else {
+        (
+            quote!(*const Self),
+            quote!(*const ::cxx::core::ffi::c_void),
+            Some(quote!(.cast())),
+        )
+    };
+    quote_spanned! {key.end_span=>
+        #cfg
+        #[automatically_derived]
+        unsafe impl #generics ::cxx::memory::PointerRead<::cxx::memory::#kind, #tag> for #inner {
+            type Output = #result;
+            unsafe fn __read(ptr: *const ::cxx::core::ffi::c_void) -> Self::Output {
+                unsafe extern "C" {
+                    #[link_name = #read]
+                    fn read(ptr: *const ::cxx::core::ffi::c_void) -> #abi;
+                }
+                unsafe { read(ptr) #cast }
+            }
+        }
+    }
+}
+
+fn expand_vector_reserve(
+    key: &NamedImplKey,
+    conditional: &ConditionalImpl,
+    types: &Types,
+) -> TokenStream {
+    let cfg = conditional.cfg.into_attr();
+    let tag = operation_marker(key, conditional, types);
+    let (generics, inner) = generics::split_for_impl(key, conditional, types);
+    let reserve = format!("{}$try_reserve", mangle::vector_read(&key.symbol));
+    quote_spanned! {key.end_span=>
+        #cfg
+        #[automatically_derived]
+        unsafe impl #generics ::cxx::private::VectorReserve<#tag> for #inner {
+            unsafe fn __try_reserve(v: ::cxx::core::pin::Pin<&mut ::cxx::CxxVector<Self>>, total: ::cxx::core::primitive::usize) -> ::cxx::core::primitive::bool {
+                unsafe extern "C" {
+                    #[link_name = #reserve]
+                    fn reserve(v: *mut ::cxx::core::ffi::c_void, total: ::cxx::core::primitive::usize) -> ::cxx::core::primitive::bool;
+                }
+                unsafe { reserve(::cxx::core::ptr::from_mut(::cxx::core::pin::Pin::get_unchecked_mut(v)).cast(), total) }
+            }
+        }
     }
 }
 

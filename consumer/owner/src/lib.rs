@@ -10,6 +10,8 @@ pub mod ffi {
         type Row;
         fn store() -> UniquePtr<Store>;
         fn entries(s: &Store) -> &CxxVector<CxxOptional<Row>>;
+        fn item_of(row: &Row) -> &Item;
         fn numbers(s: &Store) -> &CxxVector<CxxOptional<i32>>;
+        fn pointers(s: &Store) -> &CxxVector<SharedPtr<i32>>;
     }
 }

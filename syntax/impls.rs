@@ -122,29 +122,33 @@ impl Eq for Ty1 {}
 impl PartialEq for Ty1 {
     fn eq(&self, other: &Self) -> bool {
         let Ty1 {
+            pointer,
             name,
             langle: _,
             inner,
             rangle: _,
         } = self;
         let Ty1 {
+            pointer: pointer2,
             name: name2,
             langle: _,
             inner: inner2,
             rangle: _,
         } = other;
-        name == name2 && inner == inner2
+        name == name2 && inner == inner2 && pointer == pointer2
     }
 }
 
 impl Hash for Ty1 {
     fn hash<H: Hasher>(&self, state: &mut H) {
         let Ty1 {
+            pointer,
             name,
             langle: _,
             inner,
             rangle: _,
         } = self;
+        pointer.hash(state);
         name.hash(state);
         inner.hash(state);
     }

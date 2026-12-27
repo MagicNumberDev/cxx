@@ -1,11 +1,17 @@
-error: shared_ptr of a template instance is not supported yet
+error: unsupported shared_ptr target type
   --> tests/ui/template_container.rs:12:26
    |
-12 |         fn share(handle: SharedPtr<NodeHandle>);
-   |                          ^^^^^^^^^^^^^^^^^^^^^
+12 |         fn share(handle: SharedPtr<&NodeHandle>);
+   |                          ^^^^^^^^^^^^^^^^^^^^^^
 
-error: weak_ptr of a template instance is not supported yet
+error: unsupported weak_ptr target type
   --> tests/ui/template_container.rs:13:26
    |
-13 |         fn watch(handle: WeakPtr<NodeHandle>);
-   |                          ^^^^^^^^^^^^^^^^^^^
+13 |         fn watch(handle: WeakPtr<&NodeHandle>);
+   |                          ^^^^^^^^^^^^^^^^^^^^
+
+error: unsupported vector element type
+  --> tests/ui/template_container.rs:14:27
+   |
+14 |         fn list(handles: &CxxVector<&NodeHandle>);
+   |                           ^^^^^^^^^^^^^^^^^^^^^^

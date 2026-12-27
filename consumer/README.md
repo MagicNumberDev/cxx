@@ -8,6 +8,10 @@ way a downstream crate would. It is not a member of the workspace.
 | `src/manual.rs` | The handwritten bridge: a `using` in the header for the template instance, `unique_ptr` in place of by-value handles, and a `Box<Transform>` callback. This is the behavioral reference. |
 | `src/templates.rs` | Named instances of templates (`#[cxx_template]`, `#[cxx_instance(Handle<Node>)]`), a native return and argument converted by a codec (`#[cxx_return]`, `#[cxx_arg]`), an owning callback argument (`#[cxx_arg]` without `native`), and a C++-created function wrapper called explicitly from Rust. The header needs no `using` for the instance; the generated code spells it as the template does. |
 | `src/optional.rs` | Borrowed strings and immovable elements, owned optionals, restricted mutation and a fixed-size vector of optionals. |
+| `src/composition.rs` | Both nesting orders, repeated constructors, pointer projections, weak expiration, null states and shared ownership. |
+| `owner/`, `src/reuse.rs` | Two crates use different Rust names for one native specialization and share operations for standard types. |
+| `src/mutation.rs`, `src/mutation.cc` | Explicit growth of a move-only vector, failed construction, replacement, reentry and resource counts. |
+| `src/window.rs`, `include/demo/window.hpp` | A downstream container used as both a parent and a child, with an immovable leaf. |
 | `src/events.rs`, `include/demo/events.hpp` | Borrow two binary views during a reentrant callback. Only a copied snapshot survives delivery. |
 | `include/demo/types.hpp`, `src/demo.cc` | Native types, factories and implementations. |
 | `optional-ref/` | Standalone C++26 reference specialization probe, separate from the C++17 build. |
@@ -99,3 +103,22 @@ dependencies. The importing bridge emits no duplicate native definitions.
 Place `cfg` on the bridge when switching providers. Independent builds cannot
 automatically discover a second provider in an unrelated translation unit.
 Use one provider throughout the linked program.
+
+The same rule applies to `CxxVector<SharedPtr<i32>>`. The provider supplies
+both vector access and the read-only pointer projection. The importer can
+compare the vector address and borrow the pointee without cloning the handle.
+
+## Adding a downstream container
+
+`Window<T>` stores two elements and selects one. Declare the template, name
+the closed instances `Page` and `Book`, and bind `selected` for each distinct
+signature. Both bindings call the same C++ function template. The sample
+borrows a `Cell` through two windows, two vectors and two optionals. It checks
+the address against a direct C++ lookup. The only requested owner is the
+outer `unique_ptr`.
+
+All changes needed for this container are in the consumer header, bridge,
+build inputs and test entry point. Its concrete instances use the existing
+template identity and borrow rules. New native operations still need their
+own safety contracts. For example, `#[cxx_reserve]` requires nonthrowing
+relocation and a caller that can exclude aliases, reentry and pinned elements.

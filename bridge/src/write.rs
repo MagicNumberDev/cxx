@@ -283,7 +283,7 @@ fn pick_includes_and_builtins(out: &mut OutFile, apis: &[Api]) {
             "rust::isize" => out.builtin.rust_isize = true,
             "std::uint8_t" | "std::uint16_t" | "std::uint32_t" | "std::uint64_t"
             | "std::int8_t" | "std::int16_t" | "std::int32_t" | "std::int64_t" => {
-                out.include.cstdint = true
+                out.include.cstdint = true;
             }
             _ => {}
         }
@@ -1892,9 +1892,10 @@ fn write_generic_instantiations(out: &mut OutFile) {
             ImplKey::UniquePtr(ident) => write_unique_ptr(out, ident),
             ImplKey::SharedPtr(ident) => write_shared_ptr(out, ident),
             ImplKey::WeakPtr(ident) => write_weak_ptr(out, ident),
+            ImplKey::PointerRead(key) => write_pointer_read(out, key),
             ImplKey::CxxVector(ident) => write_cxx_vector(out, ident),
             ImplKey::VectorRead(key) => write_vector_read(out, key),
-            ImplKey::OwnedOptional(key) => write_unique_ptr_common(out, key.outer),
+            ImplKey::VectorReserve(key) => write_vector_reserve(out, key),
             ImplKey::CxxOptional(ident) => write_cxx_optional(out, ident),
         }
     }
@@ -2122,6 +2123,26 @@ fn write_rust_vec_impl(out: &mut OutFile, key: &NamedImplKey) {
         "  return cxxbridge1$rust_vec${}$truncate(this, len);",
         instance,
     );
+    writeln!(out, "}}");
+}
+
+fn write_pointer_read(out: &mut OutFile, key: &NamedImplKey) {
+    let pointer = stringify_type(key.outer, out.types);
+    let symbol = &key.symbol;
+    let (result, operation) = if matches!(key.outer, Type::WeakPtr(_)) {
+        ("bool", "expired")
+    } else {
+        ("void const *", "get")
+    };
+    out.include.memory = true;
+    out.pragma.dollar_in_identifier = true;
+    out.pragma.missing_declarations = true;
+    begin_function_definition(out);
+    writeln!(
+        out,
+        "{result} {symbol}$read({pointer} const &ptr) noexcept {{"
+    );
+    writeln!(out, "  return ptr.{operation}();");
     writeln!(out, "}}");
 }
 
@@ -2484,6 +2505,41 @@ fn write_cxx_vector(out: &mut OutFile, key: &NamedImplKey) {
 
     out.include.memory = true;
     write_unique_ptr_common(out, key.outer);
+}
+
+fn write_vector_reserve(out: &mut OutFile, key: &NamedImplKey) {
+    let vector = stringify_type(key.outer, out.types);
+    let element = stringify_type(key.inner, out.types);
+    let prefix = mangle::vector_read(&key.symbol);
+    out.include.cstddef = true;
+    out.include.type_traits = true;
+    out.pragma.dollar_in_identifier = true;
+    out.pragma.missing_declarations = true;
+    writeln!(
+        out,
+        "#if !defined(__cpp_exceptions) && !defined(_CPPUNWIND)"
+    );
+    writeln!(out, "#error \"#[cxx_reserve] requires C++ exceptions\"");
+    writeln!(out, "#else");
+    // Avoid the unspecified effects permitted by vector::reserve when a
+    // throwing move is the only way to relocate an element.
+    writeln!(
+        out,
+        "static_assert(::std::is_nothrow_move_constructible<{element}>::value, \"#[cxx_reserve] requires nonthrowing element relocation\");"
+    );
+    begin_function_definition(out);
+    writeln!(
+        out,
+        "bool {prefix}$try_reserve({vector} &v, ::std::size_t total) noexcept {{"
+    );
+    writeln!(out, "  try {{");
+    writeln!(out, "    v.reserve(total);");
+    writeln!(out, "    return true;");
+    writeln!(out, "  }} catch (...) {{");
+    writeln!(out, "    return false;");
+    writeln!(out, "  }}");
+    writeln!(out, "}}");
+    writeln!(out, "#endif");
 }
 
 fn write_vector_read(out: &mut OutFile, key: &NamedImplKey) {

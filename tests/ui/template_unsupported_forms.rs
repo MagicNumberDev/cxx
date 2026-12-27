@@ -9,8 +9,9 @@ mod ffi {
         #[cxx_instance(Handle<Node>)]
         type NodeHandle;
 
-        fn as_shared(handle: SharedPtr<NodeHandle>);
-        fn as_weak(handle: WeakPtr<NodeHandle>);
+        fn take(handle: NodeHandle);
+        fn take_vec(v: CxxVector<NodeHandle>);
+        fn unpinned(v: &mut CxxVector<NodeHandle>);
     }
 }
 
