@@ -2,8 +2,26 @@
 //! needs no `using` for this: `NodeHandle` is a local name for the instance
 //! written in `#[cxx_instance(...)]`.
 
+pub struct Closure(Box<dyn Fn(i32) -> i32 + Send + Sync>);
+
+impl Closure {
+    pub fn new(f: impl Fn(i32) -> i32 + Send + Sync + 'static) -> Self {
+        Closure(Box::new(f))
+    }
+}
+
+fn call_closure(closure: &Closure, n: i32) -> i32 {
+    (closure.0)(n)
+}
+
 #[cxx::bridge(namespace = "demo")]
 pub mod ffi {
+    extern "Rust" {
+        type Closure;
+
+        fn call_closure(closure: &Closure, n: i32) -> i32;
+    }
+
     unsafe extern "C++" {
         include!("demo/types.hpp");
 
@@ -36,5 +54,17 @@ pub mod ffi {
         #[cxx_arg(name = "handle", native = NodeHandle, via = "demo::NodeArgCodec")]
         fn save_native_handle(handle: SharedPtr<Node>) -> Result<()>;
         fn saved_native_id() -> usize;
+
+        // The C++ function takes std::function<int32_t(int32_t)>; the codec
+        // lifts Box<Closure> into it.
+        #[cxx_arg(name = "closure", via = "demo::ClosureFn")]
+        fn install_closure(closure: Box<Closure>) -> Result<()>;
+        fn invoke_closure(n: i32) -> i32;
+        fn clear_closure();
+
+        // A C++-created owning function, called explicitly from Rust.
+        type CxxFunction;
+        fn make_cxx_function(offset: i32) -> UniquePtr<CxxFunction>;
+        fn call_cxx_function(function: &CxxFunction, n: i32) -> i32;
     }
 }

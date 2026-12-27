@@ -39,6 +39,18 @@ fn main() {
     templates::ffi::save_native_handle(node).unwrap();
     assert_eq!(7, templates::ffi::saved_native_id());
 
+    // The same owning callback through the extension path: Box<Closure> is
+    // lifted by ClosureFn into std::function<int32_t(int32_t)>.
+    let offset = 7;
+    let closure = templates::Closure::new(move |n| n + offset);
+    templates::ffi::install_closure(Box::new(closure)).unwrap();
+    assert_eq!(12, templates::ffi::invoke_closure(5));
+    templates::ffi::clear_closure();
+
+    // A C++-created owning function called explicitly from Rust.
+    let add5 = templates::ffi::make_cxx_function(5);
+    assert_eq!(12, templates::ffi::call_cxx_function(&add5, 7));
+
     // The handwritten owning callback, the reference for a future extension.
     // `manual::Transform` is the Rust struct; the bridge refers to it.
     let offset = 7;

@@ -1,5 +1,6 @@
 #pragma once
 #include "rust/cxx.h"
+#include <functional>
 #include <memory>
 #include <string>
 
@@ -441,6 +442,72 @@ void c_arg_allow_null(ArgBox<ArgNode> value);
 void c_arg_deny_null(ArgBox<ArgNode> value);
 ArgBox<ArgNode> c_arg_roundtrip(ArgBox<ArgNode> value);
 ArgBox<ArgNode> c_arg_lower_throws(ArgBox<ArgNode> value);
+
+// Owning callbacks. `Transform` is the Rust opaque context holding the
+// closure; `TransformFn` wraps a `rust::Box<Transform>` into a
+// `std::function` whose copies share that one context.
+struct Transform;
+
+struct TransformFn {
+  using Native = std::function<std::int32_t(std::int32_t)>;
+  using Repr = rust::Box<Transform>;
+  static Native lift(Repr value);
+};
+
+void c_callback_install(std::function<std::int32_t(std::int32_t)> transform);
+void c_callback_replace(std::function<std::int32_t(std::int32_t)> transform);
+void c_callback_install_throws(std::function<std::int32_t(std::int32_t)> transform);
+void c_callback_copy_saved();
+std::int32_t c_callback_invoke(std::int32_t n);
+std::int32_t c_callback_invoke_copy(std::int32_t n);
+void c_callback_clear();
+void c_callback_clear_copy();
+bool c_callback_has_value();
+bool c_callback_has_copy();
+
+// C++-created owning functions called from Rust. The wrapper owns a
+// std::function; Rust holds it through UniquePtr and calls it explicitly.
+class CxxFunction {
+public:
+  explicit CxxFunction(std::function<std::int32_t(std::int32_t)> fn)
+      : fn_(std::move(fn)) {}
+
+  const std::function<std::int32_t(std::int32_t)> &get() const { return fn_; }
+
+private:
+  std::function<std::int32_t(std::int32_t)> fn_;
+};
+
+class CxxHandleFunction {
+public:
+  explicit CxxHandleFunction(
+      std::function<void(const Handle<C> &, std::int32_t)> fn)
+      : fn_(std::move(fn)) {}
+
+  const std::function<void(const Handle<C> &, std::int32_t)> &get() const {
+    return fn_;
+  }
+
+private:
+  std::function<void(const Handle<C> &, std::int32_t)> fn_;
+};
+
+std::unique_ptr<CxxFunction> c_cxx_fn_make(std::int32_t offset);
+std::unique_ptr<CxxFunction> c_cxx_fn_make_empty();
+std::unique_ptr<CxxFunction> c_cxx_fn_make_throws();
+std::int32_t c_cxx_fn_call(const CxxFunction &function, std::int32_t n);
+std::unique_ptr<CxxFunction> c_cxx_fn_try_clone(const CxxFunction &function);
+std::unique_ptr<CxxFunction> c_cxx_fn_clone_optional(const CxxFunction &function);
+bool c_cxx_fn_has_value(const CxxFunction &function);
+
+std::unique_ptr<CxxHandleFunction> c_handle_fn_make();
+std::unique_ptr<CxxHandleFunction> c_handle_fn_make_empty();
+std::unique_ptr<CxxHandleFunction> c_handle_fn_make_throws();
+void c_handle_fn_call(const CxxHandleFunction &function,
+                      const Handle<C> &handle, std::int32_t n);
+bool c_handle_fn_has_value(const CxxHandleFunction &function);
+std::size_t c_handle_fn_last_handle();
+std::int32_t c_handle_fn_last_n();
 
 const std::vector<uint8_t> &c_lifetime_elision_fn(const C &c);
 rust::String cOverloadedFunction(int32_t x);

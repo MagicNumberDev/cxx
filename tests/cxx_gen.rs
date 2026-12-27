@@ -340,3 +340,49 @@ fn test_native_arg() {
     assert!(implementation.contains("save$(::std::move(native$node));"));
     assert!(implementation.contains("#if !defined(__cpp_exceptions) && !defined(_CPPUNWIND)"));
 }
+
+const BRIDGE6: &str = r#"
+    #[cxx::bridge(namespace = "demo")]
+    mod ffi {
+        extern "Rust" {
+            type Transform;
+            fn call(transform: &Transform, n: i32) -> i32;
+        }
+
+        unsafe extern "C++" {
+            include!("demo/types.hpp");
+
+            #[cxx_arg(name = "transform", via = "demo::TransformFn")]
+            fn install(transform: Box<Transform>) -> Result<()>;
+        }
+    }
+"#;
+
+// A callback argument without `native`: the codec's Native is the native
+// parameter type, and the shim takes over the Box, lifts it, and calls the
+// native function.
+#[test]
+fn test_callback_arg() {
+    let opt = Opt::default();
+    let source = BRIDGE6.parse().unwrap();
+    let generated = generate_header_and_cc(source, &opt).unwrap();
+    let implementation = str::from_utf8(&generated.implementation).unwrap();
+
+    assert!(implementation.contains(
+        "static_assert(::std::is_same<::demo::TransformFn::Repr, ::rust::Box<::demo::Transform>>::value, \"Codec::Repr must be the bridge argument type\");",
+    ));
+    assert!(implementation.contains(
+        "static_assert(::std::is_convertible<decltype(+::demo::TransformFn::lift), ::demo::TransformFn::Native (*)(::rust::Box<::demo::Transform>)>::value, \"Codec::lift must be Native(Repr)\");",
+    ));
+    assert!(
+        implementation
+            .contains("void (*install$)(::demo::TransformFn::Native) = ::demo::install;",)
+    );
+    assert!(implementation.contains(
+        "::rust::Box<::demo::Transform> arg$transform = ::rust::Box<::demo::Transform>::from_raw(transform);",
+    ));
+    assert!(implementation.contains(
+        "::demo::TransformFn::Native native$transform = ::demo::TransformFn::lift(::std::move(arg$transform));",
+    ));
+    assert!(implementation.contains("install$(::std::move(native$transform));"));
+}

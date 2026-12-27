@@ -1,0 +1,17 @@
+error[E0507]: cannot move out of `text`, a captured variable in an `Fn` closure
+ --> tests/ui/callback_fn_once.rs:6:14
+  |
+4 |     let text = String::from("moved");
+  |         ----   --------------------- move occurs because `text` has type `String`, which does not implement the `Copy` trait
+  |         |
+  |         captured outer variable
+5 |     let _transform = Transform::new(move |n| {
+  |                                     -------- captured by this `Fn` closure
+6 |         drop(text);
+  |              ^^^^ `text` is moved here
+  |
+help: `Fn` and `FnMut` closures require captured values to be able to be consumed multiple times, but `FnOnce` closures may consume them only once
+ --> tests/ffi/module.rs
+  |
+  |     pub fn new(f: impl Fn(i32) -> i32 + Send + Sync + 'static) -> Self {
+  |                        ^^^^^^^^^^^^^^

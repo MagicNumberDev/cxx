@@ -700,16 +700,19 @@ fn check_native_args(cx: &mut Check, efn: &ExternFn) {
     }
     let mut seen = UnorderedSet::new();
     for native_arg in &efn.sig.native_args {
-        let span = &native_arg.native;
+        let span: TokenStream = match &native_arg.native {
+            Some(native) => native.to_token_stream(),
+            None => native_arg.name.to_token_stream(),
+        };
         if efn.lang != Lang::Cxx {
             cx.error(
-                span,
+                &span,
                 "#[cxx_arg] is only supported on functions declared in an extern \"C++\" block",
             );
         }
         if !efn.throws {
             cx.error(
-                span,
+                &span,
                 "#[cxx_arg] requires the function to return Result<...>",
             );
         }
@@ -727,20 +730,36 @@ fn check_native_args(cx: &mut Check, efn: &ExternFn) {
             );
             continue;
         };
-        match &arg.ty {
-            Type::SharedPtr(_) | Type::UniquePtr(_) | Type::RustBox(_) | Type::RustVec(_) => {}
-            ty => {
-                let desc = describe(cx.types, ty);
+        if let Some(native) = &native_arg.native {
+            match &arg.ty {
+                Type::SharedPtr(_) | Type::UniquePtr(_) | Type::RustBox(_) | Type::RustVec(_) => {}
+                ty => {
+                    let desc = describe(cx.types, ty);
+                    cx.error(
+                        ty,
+                        format!(
+                            "#[cxx_arg] requires an owning argument type such as SharedPtr or UniquePtr, not {}",
+                            desc,
+                        ),
+                    );
+                }
+            }
+            check_native_type(cx, native, "argument");
+        } else {
+            let is_rust_box = match &arg.ty {
+                Type::RustBox(ty1) => match &ty1.inner {
+                    Type::Ident(ident) => cx.types.rust.contains(&ident.rust),
+                    _ => false,
+                },
+                _ => false,
+            };
+            if !is_rust_box {
                 cx.error(
-                    ty,
-                    format!(
-                        "#[cxx_arg] requires an owning argument type such as SharedPtr or UniquePtr, not {}",
-                        desc,
-                    ),
+                    &arg.ty,
+                    "#[cxx_arg] without `native` requires an argument of type Box<T> where T is an extern \"Rust\" type",
                 );
             }
         }
-        check_native_type(cx, span, "argument");
     }
 }
 

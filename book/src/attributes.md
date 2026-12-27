@@ -270,3 +270,52 @@ released. A `SharedPtr` argument is moved into `lift` with its original control
 block; it is never rebuilt from the raw pointer. Different converters with the
 same `Repr` are not merged: each declaration calls the codec named in its own
 `#[cxx_arg]`, so they may apply different null policies.
+
+### Callback arguments
+
+Omitting `native` declares a callback argument: the argument must be
+`Box<T>` for an opaque `extern "Rust"` type `T`, and the codec's `Native` is
+used directly as the C++ parameter type. The shim takes over the box and calls
+`Codec::lift(Box<T>)` to produce the native value, such as a `std::function`
+that owns the Rust closure:
+
+```rust,noplayground
+#[cxx::bridge(namespace = "demo")]
+mod ffi {
+    extern "Rust" {
+        type Transform;
+
+        fn call(transform: &Transform, n: i32) -> i32;
+    }
+
+    unsafe extern "C++" {
+        include!("demo/callback.hpp");
+
+        #[cxx_arg(name = "transform", via = "demo::TransformFn")]
+        fn install(transform: Box<Transform>) -> Result<()>;
+        fn invoke_saved(n: i32) -> i32;
+        fn clear();
+    }
+}
+```
+
+The codec's `lift` is defined in a C++ source file that includes the generated
+header, where `Transform` is complete and `call` is declared:
+
+```cpp
+TransformFn::Native TransformFn::lift(TransformFn::Repr value) {
+    auto shared = std::make_shared<rust::Box<Transform>>(std::move(value));
+    return [shared](std::int32_t n) -> std::int32_t {
+        return call(**shared, n);
+    };
+}
+```
+
+Every copy of the resulting `std::function` shares the same `rust::Box` and
+its Rust closure; the closure is dropped exactly once, when the last copy is
+destroyed. The bridge does not allocate a global table or callback IDs. The
+shim checks `Codec::Repr` and that `lift` is callable as
+`Codec::Native(Repr)` at compile time, and otherwise applies the same argument
+takeover and exception rules as a native argument. A panic in the callback or
+in a captured destructor terminates the process rather than unwinding across
+the FFI boundary.

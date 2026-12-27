@@ -664,3 +664,223 @@ fn test_native_arg() {
     assert_eq!(0, native_arg::c_arg_live());
     assert_eq!(0, native_arg::c_arg_node_live());
 }
+
+#[test]
+fn test_callback() {
+    use cxx_test_suite::module::Transform;
+    use cxx_test_suite::module::callback;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct DropCounter(Arc<AtomicUsize>);
+
+    impl Drop for DropCounter {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    let drops = Arc::new(AtomicUsize::new(0));
+
+    // Saved and called after the installing scope is gone.
+    {
+        let counter = DropCounter(drops.clone());
+        let offset = 7;
+        let transform = Box::new(Transform::new(move |n| {
+            let _keep = &counter;
+            n + offset
+        }));
+        callback::c_callback_install(transform).unwrap();
+    }
+    assert!(callback::c_callback_has_value());
+    assert_eq!(12, callback::c_callback_invoke(5).unwrap());
+    assert_eq!(0, drops.load(Ordering::SeqCst));
+
+    // Copying the std::function and destroying the original slot keeps the
+    // closure alive in the copy.
+    callback::c_callback_copy_saved();
+    callback::c_callback_clear();
+    assert!(!callback::c_callback_has_value());
+    assert!(callback::c_callback_has_copy());
+    assert_eq!(0, drops.load(Ordering::SeqCst));
+    assert_eq!(12, callback::c_callback_invoke_copy(5).unwrap());
+    callback::c_callback_clear_copy();
+    assert_eq!(1, drops.load(Ordering::SeqCst));
+
+    // Replacing the callback drops the previous closure.
+    let old_drops = Arc::new(AtomicUsize::new(0));
+    let old = DropCounter(old_drops.clone());
+    callback::c_callback_install(Box::new(Transform::new(move |n| {
+        let _keep = &old;
+        n + 1
+    })))
+    .unwrap();
+    let new_drops = Arc::new(AtomicUsize::new(0));
+    let new = DropCounter(new_drops.clone());
+    callback::c_callback_replace(Box::new(Transform::new(move |n| {
+        let _keep = &new;
+        n + 2
+    })))
+    .unwrap();
+    assert_eq!(1, old_drops.load(Ordering::SeqCst));
+    assert_eq!(0, new_drops.load(Ordering::SeqCst));
+    assert_eq!(7, callback::c_callback_invoke(5).unwrap());
+    callback::c_callback_clear();
+    assert_eq!(1, new_drops.load(Ordering::SeqCst));
+
+    // A callback that unregisters itself while running: the slot is cleared
+    // reentrantly, the in-flight call keeps its own strong reference, and the
+    // closure is dropped when that call returns.
+    let self_drops = Arc::new(AtomicUsize::new(0));
+    let counter = DropCounter(self_drops.clone());
+    callback::c_callback_install(Box::new(Transform::new(move |n| {
+        let _keep = &counter;
+        callback::c_callback_clear();
+        n + 1
+    })))
+    .unwrap();
+    assert_eq!(6, callback::c_callback_invoke(5).unwrap());
+    assert_eq!(1, self_drops.load(Ordering::SeqCst));
+    assert!(!callback::c_callback_has_value());
+    let err = callback::c_callback_invoke(5).unwrap_err();
+    assert_eq!("no callback", err.what());
+
+    // Concurrent calls on different copies of the callback.
+    let concurrent_drops = Arc::new(AtomicUsize::new(0));
+    let counter = DropCounter(concurrent_drops.clone());
+    callback::c_callback_install(Box::new(Transform::new(move |n| {
+        let _keep = &counter;
+        n + 100
+    })))
+    .unwrap();
+    callback::c_callback_copy_saved();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            for n in 0..100 {
+                assert_eq!(n + 100, callback::c_callback_invoke(n).unwrap());
+            }
+        });
+        scope.spawn(|| {
+            for n in 0..100 {
+                assert_eq!(n + 101, callback::c_callback_invoke_copy(n + 1).unwrap());
+            }
+        });
+    });
+    assert_eq!(0, concurrent_drops.load(Ordering::SeqCst));
+    callback::c_callback_clear();
+    assert_eq!(0, concurrent_drops.load(Ordering::SeqCst));
+    // The last copy is released on another thread.
+    std::thread::spawn(callback::c_callback_clear_copy)
+        .join()
+        .unwrap();
+    assert_eq!(1, concurrent_drops.load(Ordering::SeqCst));
+
+    // The C++ install throws after taking ownership of the callback.
+    let throw_drops = Arc::new(AtomicUsize::new(0));
+    let counter = DropCounter(throw_drops.clone());
+    let err = callback::c_callback_install_throws(Box::new(Transform::new(move |n| {
+        let _keep = &counter;
+        n
+    })))
+    .unwrap_err();
+    assert_eq!("install failed", err.what());
+    assert_eq!(1, throw_drops.load(Ordering::SeqCst));
+    assert!(!callback::c_callback_has_value());
+}
+
+/// A panic in a callback call or in a captured destructor must not unwind
+/// across the FFI boundary; it terminates the process, observable in a child.
+#[test]
+fn test_callback_panic_terminates() {
+    use cxx_test_suite::module::Transform;
+    use cxx_test_suite::module::callback;
+
+    struct PanicOnDrop;
+
+    impl Drop for PanicOnDrop {
+        fn drop(&mut self) {
+            panic!("captured drop panicked");
+        }
+    }
+
+    match std::env::var("CXX_TEST_CALLBACK_PANIC").as_deref() {
+        Ok("invoke") => {
+            callback::c_callback_install(Box::new(Transform::new(|_| -> i32 {
+                panic!("callback panicked");
+            })))
+            .unwrap();
+            let _ = callback::c_callback_invoke(1);
+            panic!("panic crossed the callback boundary");
+        }
+        Ok("drop") => {
+            let captured = PanicOnDrop;
+            callback::c_callback_install(Box::new(Transform::new(move |n| {
+                let _keep = &captured;
+                n
+            })))
+            .unwrap();
+            callback::c_callback_clear();
+            panic!("panic crossed the destructor boundary");
+        }
+        _ => {}
+    }
+
+    let exe = std::env::current_exe().unwrap();
+    for mode in ["invoke", "drop"] {
+        let status = std::process::Command::new(&exe)
+            .arg("--exact")
+            .arg("test_callback_panic_terminates")
+            .arg("--nocapture")
+            .env("CXX_TEST_CALLBACK_PANIC", mode)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(!status.success(), "panic in {mode} did not terminate");
+    }
+}
+
+#[test]
+fn test_cxx_function() {
+    use cxx_test_suite::module::templates;
+
+    let add7 = templates::c_cxx_fn_make(7);
+    assert!(templates::c_cxx_fn_has_value(&add7));
+    assert_eq!(12, templates::c_cxx_fn_call(&add7, 5).unwrap());
+
+    // Copying shares the function; the original can be dropped.
+    let copy = templates::c_cxx_fn_try_clone(&add7).unwrap();
+    drop(add7);
+    assert_eq!(12, templates::c_cxx_fn_call(&copy, 5).unwrap());
+
+    // Empty function: optional clone becomes null, non-null contracts error.
+    let empty = templates::c_cxx_fn_make_empty();
+    assert!(!templates::c_cxx_fn_has_value(&empty));
+    assert!(templates::c_cxx_fn_clone_optional(&empty).is_null());
+    let err = templates::c_cxx_fn_try_clone(&empty).err().unwrap();
+    assert_eq!("empty function", err.what());
+    let err = templates::c_cxx_fn_call(&empty, 5).unwrap_err();
+    assert_eq!("empty function", err.what());
+
+    // A throwing function is reported through Result.
+    let throws = templates::c_cxx_fn_make_throws();
+    let err = templates::c_cxx_fn_call(&throws, 5).unwrap_err();
+    assert_eq!("function threw", err.what());
+
+    // Combined sample: void(const Handle<C>&, int32_t), called with a borrowed
+    // handle for this call only.
+    let handle = templates::c_template_make_handle(9);
+    let function = templates::c_handle_fn_make();
+    assert!(templates::c_handle_fn_has_value(&function));
+    templates::c_handle_fn_call(&function, &handle, 42).unwrap();
+    assert_eq!(9, templates::c_handle_fn_last_handle());
+    assert_eq!(42, templates::c_handle_fn_last_n());
+
+    let empty = templates::c_handle_fn_make_empty();
+    assert!(!templates::c_handle_fn_has_value(&empty));
+    let err = templates::c_handle_fn_call(&empty, &handle, 1).unwrap_err();
+    assert_eq!("empty function", err.what());
+    let throws = templates::c_handle_fn_make_throws();
+    let err = templates::c_handle_fn_call(&throws, &handle, 1).unwrap_err();
+    assert_eq!("handle function threw", err.what());
+}

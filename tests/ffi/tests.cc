@@ -6,6 +6,7 @@
 #include <cstring>
 #include <iterator>
 #include <memory>
+#include <mutex>
 #include <numeric>
 #ifdef __cpp_lib_span
 #include <span>
@@ -1045,6 +1046,185 @@ ArgBox<ArgNode> c_arg_lower_throws(ArgBox<ArgNode> value) {
   (void)value;
   return ArgBox<ArgNode>(ArgNode(0));
 }
+
+TransformFn::Native TransformFn::lift(TransformFn::Repr value) {
+  auto shared = std::make_shared<rust::Box<Transform>>(std::move(value));
+  return [shared](std::int32_t n) -> std::int32_t {
+    return call(**shared, n);
+  };
+}
+
+namespace {
+using Callback = std::function<std::int32_t(std::int32_t)>;
+
+std::mutex &callback_mutex() {
+  static std::mutex &mutex = *new std::mutex();
+  return mutex;
+}
+
+Callback &callback_slot() {
+  static Callback &slot = *new Callback();
+  return slot;
+}
+
+Callback &callback_copy() {
+  static Callback &copy = *new Callback();
+  return copy;
+}
+} // namespace
+
+void c_callback_install(Callback transform) {
+  Callback old;
+  {
+    std::lock_guard<std::mutex> lock(callback_mutex());
+    old = std::move(callback_slot());
+    callback_slot() = std::move(transform);
+  }
+  // `old` is destroyed outside the lock.
+}
+
+void c_callback_replace(Callback transform) { c_callback_install(std::move(transform)); }
+
+void c_callback_install_throws(Callback transform) {
+  (void)transform;
+  throw std::runtime_error("install failed");
+}
+
+void c_callback_copy_saved() {
+  std::lock_guard<std::mutex> lock(callback_mutex());
+  callback_copy() = callback_slot();
+}
+
+std::int32_t c_callback_invoke(std::int32_t n) {
+  Callback local;
+  {
+    std::lock_guard<std::mutex> lock(callback_mutex());
+    local = callback_slot();
+  }
+  if (!local) {
+    throw std::runtime_error("no callback");
+  }
+  return local(n);
+}
+
+std::int32_t c_callback_invoke_copy(std::int32_t n) {
+  Callback local;
+  {
+    std::lock_guard<std::mutex> lock(callback_mutex());
+    local = callback_copy();
+  }
+  if (!local) {
+    throw std::runtime_error("no copy");
+  }
+  return local(n);
+}
+
+void c_callback_clear() {
+  Callback old;
+  {
+    std::lock_guard<std::mutex> lock(callback_mutex());
+    old = std::move(callback_slot());
+  }
+}
+
+void c_callback_clear_copy() {
+  Callback old;
+  {
+    std::lock_guard<std::mutex> lock(callback_mutex());
+    old = std::move(callback_copy());
+  }
+}
+
+bool c_callback_has_value() {
+  std::lock_guard<std::mutex> lock(callback_mutex());
+  return static_cast<bool>(callback_slot());
+}
+
+bool c_callback_has_copy() {
+  std::lock_guard<std::mutex> lock(callback_mutex());
+  return static_cast<bool>(callback_copy());
+}
+
+std::unique_ptr<CxxFunction> c_cxx_fn_make(std::int32_t offset) {
+  return std::unique_ptr<CxxFunction>(new CxxFunction(
+      [offset](std::int32_t n) -> std::int32_t { return n + offset; }));
+}
+
+std::unique_ptr<CxxFunction> c_cxx_fn_make_empty() {
+  return std::unique_ptr<CxxFunction>(
+      new CxxFunction(std::function<std::int32_t(std::int32_t)>()));
+}
+
+std::unique_ptr<CxxFunction> c_cxx_fn_make_throws() {
+  return std::unique_ptr<CxxFunction>(new CxxFunction(
+      [](std::int32_t) -> std::int32_t { throw std::runtime_error("function threw"); }));
+}
+
+std::int32_t c_cxx_fn_call(const CxxFunction &function, std::int32_t n) {
+  if (!function.get()) {
+    throw std::runtime_error("empty function");
+  }
+  return function.get()(n);
+}
+
+std::unique_ptr<CxxFunction> c_cxx_fn_try_clone(const CxxFunction &function) {
+  if (!function.get()) {
+    throw std::runtime_error("empty function");
+  }
+  return std::unique_ptr<CxxFunction>(new CxxFunction(function.get()));
+}
+
+std::unique_ptr<CxxFunction> c_cxx_fn_clone_optional(const CxxFunction &function) {
+  if (!function.get()) {
+    return nullptr;
+  }
+  return std::unique_ptr<CxxFunction>(new CxxFunction(function.get()));
+}
+
+bool c_cxx_fn_has_value(const CxxFunction &function) {
+  return static_cast<bool>(function.get());
+}
+
+namespace {
+std::size_t handle_fn_last_handle = 0;
+std::int32_t handle_fn_last_n = 0;
+} // namespace
+
+std::unique_ptr<CxxHandleFunction> c_handle_fn_make() {
+  return std::unique_ptr<CxxHandleFunction>(new CxxHandleFunction(
+      [](const Handle<C> &handle, std::int32_t n) {
+        handle_fn_last_handle = handle.get().get();
+        handle_fn_last_n = n;
+      }));
+}
+
+std::unique_ptr<CxxHandleFunction> c_handle_fn_make_empty() {
+  return std::unique_ptr<CxxHandleFunction>(new CxxHandleFunction(
+      std::function<void(const Handle<C> &, std::int32_t)>()));
+}
+
+std::unique_ptr<CxxHandleFunction> c_handle_fn_make_throws() {
+  return std::unique_ptr<CxxHandleFunction>(new CxxHandleFunction(
+      [](const Handle<C> &, std::int32_t) {
+        throw std::runtime_error("handle function threw");
+      }));
+}
+
+void c_handle_fn_call(const CxxHandleFunction &function,
+                      const Handle<C> &handle, std::int32_t n) {
+  if (!function.get()) {
+    throw std::runtime_error("empty function");
+  }
+  function.get()(handle, n);
+}
+
+bool c_handle_fn_has_value(const CxxHandleFunction &function) {
+  return static_cast<bool>(function.get());
+}
+
+std::size_t c_handle_fn_last_handle() { return handle_fn_last_handle; }
+
+std::int32_t c_handle_fn_last_n() { return handle_fn_last_n; }
 
 void R::c_member_function_on_rust_type() const noexcept {}
 

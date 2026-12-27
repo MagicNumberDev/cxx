@@ -1,0 +1,17 @@
+error[E0373]: closure may outlive the current function, but it borrows `text`, which is owned by the current function
+ --> tests/ui/callback_borrow_local.rs:5:37
+  |
+5 |     let _transform = Transform::new(|n| n + text.len() as i32);
+  |                                     ^^^     ---- `text` is borrowed here
+  |                                     |
+  |                                     may outlive borrowed value `text`
+  |
+note: function requires argument type to outlive `'static`
+ --> tests/ui/callback_borrow_local.rs:5:22
+  |
+5 |     let _transform = Transform::new(|n| n + text.len() as i32);
+  |                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+help: to force the closure to take ownership of `text` (and any other referenced variables), use the `move` keyword
+  |
+5 |     let _transform = Transform::new(move |n| n + text.len() as i32);
+  |                                     ++++

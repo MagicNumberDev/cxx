@@ -952,23 +952,36 @@ fn write_cxx_function_shim<'a>(out: &mut OutFile<'a>, efn: &'a ExternFn) {
         };
         out.include.type_traits = true;
         let codec = native_arg.codec.to_fully_qualified();
-        let native = stringify_named_type(&native_arg.native, out.types);
         let repr = stringify_type(&arg.ty, out.types);
-        writeln!(
-            out,
-            "  static_assert(::std::is_same<{}::Native, {}>::value, \"Codec::Native must be the native argument type\");",
-            codec, native,
-        );
-        writeln!(
-            out,
-            "  static_assert(::std::is_same<{}::Repr, {}>::value, \"Codec::Repr must be the bridge argument type\");",
-            codec, repr,
-        );
-        writeln!(
-            out,
-            "  static_assert(::std::is_convertible<decltype(+{}::lift), {} (*)({})>::value, \"Codec::lift must be Native(Repr)\");",
-            codec, native, repr,
-        );
+        if let Some(native_type) = &native_arg.native {
+            let native = stringify_named_type(native_type, out.types);
+            writeln!(
+                out,
+                "  static_assert(::std::is_same<{}::Native, {}>::value, \"Codec::Native must be the native argument type\");",
+                codec, native,
+            );
+            writeln!(
+                out,
+                "  static_assert(::std::is_same<{}::Repr, {}>::value, \"Codec::Repr must be the bridge argument type\");",
+                codec, repr,
+            );
+            writeln!(
+                out,
+                "  static_assert(::std::is_convertible<decltype(+{}::lift), {} (*)({})>::value, \"Codec::lift must be Native(Repr)\");",
+                codec, native, repr,
+            );
+        } else {
+            writeln!(
+                out,
+                "  static_assert(::std::is_same<{}::Repr, {}>::value, \"Codec::Repr must be the bridge argument type\");",
+                codec, repr,
+            );
+            writeln!(
+                out,
+                "  static_assert(::std::is_convertible<decltype(+{}::lift), {}::Native (*)({})>::value, \"Codec::lift must be Native(Repr)\");",
+                codec, codec, repr,
+            );
+        }
     }
     write!(out, "  ");
     if let Some(native_return) = &efn.sig.native_return {
@@ -991,7 +1004,11 @@ fn write_cxx_function_shim<'a>(out: &mut OutFile<'a>, efn: &'a ExternFn) {
             write!(out, ", ");
         }
         if let Some(native_arg) = native_arg_for(efn, arg) {
-            write_named_type(out, &native_arg.native);
+            if let Some(native_type) = &native_arg.native {
+                write_named_type(out, native_type);
+            } else {
+                write!(out, "{}::Native", native_arg.codec.to_fully_qualified());
+            }
         } else {
             write_type(out, &arg.ty);
         }
@@ -1033,7 +1050,11 @@ fn write_cxx_function_shim<'a>(out: &mut OutFile<'a>, efn: &'a ExternFn) {
                     continue;
                 };
                 write!(out, "        ");
-                write_named_type(out, &native_arg.native);
+                if let Some(native_type) = &native_arg.native {
+                    write_named_type(out, native_type);
+                } else {
+                    write!(out, "{}::Native", native_arg.codec.to_fully_qualified());
+                }
                 writeln!(
                     out,
                     " native${} = {}::lift(::std::move(arg${}));",

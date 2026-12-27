@@ -1,0 +1,5 @@
+error[E0599]: no method named `clone` found for struct `cxx::unique_ptr::UniquePtr<CxxFunction>` in the current scope
+ --> tests/ui/cxx_function_not_clone.rs:5:26
+  |
+5 |     let _copy = function.clone();
+  |                          ^^^^^ method not found in `cxx::unique_ptr::UniquePtr<CxxFunction>`

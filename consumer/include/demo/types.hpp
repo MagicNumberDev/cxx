@@ -74,6 +74,36 @@ struct NodeArgCodec {
 void save_native_handle(Handle<Node> handle);
 std::size_t saved_native_id();
 
+// An owning callback through the extension path: `Closure` is the Rust
+// opaque context; `ClosureFn` lifts its box into a std::function whose copies
+// share the context.
+struct Closure;
+
+struct ClosureFn {
+  using Native = std::function<std::int32_t(std::int32_t)>;
+  using Repr = rust::Box<Closure>;
+  static Native lift(Repr value);
+};
+
+void install_closure(std::function<std::int32_t(std::int32_t)> closure);
+std::int32_t invoke_closure(std::int32_t n);
+void clear_closure();
+
+// A C++-created owning function called explicitly from Rust.
+class CxxFunction {
+public:
+  explicit CxxFunction(std::function<std::int32_t(std::int32_t)> fn)
+      : fn_(std::move(fn)) {}
+
+  const std::function<std::int32_t(std::int32_t)> &get() const { return fn_; }
+
+private:
+  std::function<std::int32_t(std::int32_t)> fn_;
+};
+
+std::unique_ptr<CxxFunction> make_cxx_function(std::int32_t offset);
+std::int32_t call_cxx_function(const CxxFunction &function, std::int32_t n);
+
 // The function object installed by `install`.
 std::function<std::int32_t(std::int32_t)> &transform_slot();
 

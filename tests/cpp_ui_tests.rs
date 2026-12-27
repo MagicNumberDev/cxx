@@ -481,3 +481,89 @@ fn test_native_arg_requires_exceptions() {
     test.compile_without_exceptions()
         .expect_error_containing("#[cxx_arg] requires C++ exceptions to be enabled");
 }
+
+fn callback_arg_test(codec: &str) -> cpp_compile::Test {
+    let test = cpp_compile::Test::new(quote! {
+        #[cxx::bridge(namespace = "tests")]
+        mod ffi {
+            extern "Rust" {
+                type Transform;
+                fn call(transform: &Transform, n: i32) -> i32;
+            }
+
+            unsafe extern "C++" {
+                include!("include.h");
+
+                #[cxx_arg(name = "transform", via = "tests::Codec")]
+                fn install(transform: Box<Transform>) -> Result<()>;
+            }
+        }
+    });
+    test.write_file(
+        "include.h",
+        &format!(
+            indoc! {"
+                #pragma once
+                #include <functional>
+                namespace rust {{
+                inline namespace cxxbridge1 {{
+                template <typename T>
+                class Box;
+                }}
+                }}
+                namespace tests {{
+                struct Transform;
+                {codec}
+                void install(std::function<std::int32_t(std::int32_t)> transform);
+                }} // namespace tests
+            "},
+            codec = codec,
+        ),
+    );
+    test
+}
+
+#[test]
+fn test_callback_arg_codec_repr_mismatch() {
+    let test = callback_arg_test(indoc! {"
+        struct Codec {
+          using Native = std::function<std::int32_t(std::int32_t)>;
+          using Repr = int;
+          static Native lift(rust::Box<Transform> value);
+        };
+    "});
+    let err_msg = test.compile().expect_single_error();
+    assert!(
+        err_msg.contains("Codec::Repr must be the bridge argument type"),
+        "{err_msg}",
+    );
+}
+
+#[test]
+fn test_callback_arg_codec_lift_mismatch() {
+    let test = callback_arg_test(indoc! {"
+        struct Codec {
+          using Native = std::function<std::int32_t(std::int32_t)>;
+          using Repr = rust::Box<Transform>;
+          static Native lift(const Repr &value);
+        };
+    "});
+    let err_msg = test.compile().expect_single_error();
+    assert!(
+        err_msg.contains("Codec::lift must be Native(Repr)"),
+        "{err_msg}",
+    );
+}
+
+#[test]
+fn test_callback_arg_requires_exceptions() {
+    let test = callback_arg_test(indoc! {"
+        struct Codec {
+          using Native = std::function<std::int32_t(std::int32_t)>;
+          using Repr = rust::Box<Transform>;
+          static Native lift(Repr value);
+        };
+    "});
+    test.compile_without_exceptions()
+        .expect_error_containing("#[cxx_arg] requires C++ exceptions to be enabled");
+}

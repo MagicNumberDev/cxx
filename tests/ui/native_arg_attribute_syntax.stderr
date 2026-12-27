@@ -1,4 +1,4 @@
-error: expected `name = "arg", native = Type, via = "path::Codec"`, like #[cxx_arg(name = "node", native = NodeHandle, via = "demo::NodeCodec")]
+error: expected `name = "arg", native = Type, via = "path::Codec"`, or `name = "arg", via = "path::Codec"` for a callback argument, like #[cxx_arg(name = "node", native = NodeHandle, via = "demo::NodeCodec")]
   --> tests/ui/native_arg_attribute_syntax.rs:12:11
    |
 12 |         #[cxx_arg]

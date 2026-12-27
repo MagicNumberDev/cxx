@@ -1,0 +1,24 @@
+error[E0277]: `*const cxx::void` cannot be sent between threads safely
+ --> tests/ui/cxx_function_not_send.rs:6:19
+  |
+6 |     assert_send::<cxx::UniquePtr<CxxFunction>>();
+  |                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^ `*const cxx::void` cannot be sent between threads safely
+  |
+  = help: within `CxxFunction`, the trait `Send` is not implemented for `*const cxx::void`
+  = note: required because it appears within the type `[*const cxx::void; 0]`
+note: required because it appears within the type `cxx::private::Opaque`
+ --> src/opaque.rs
+  |
+  | pub struct Opaque {
+  |            ^^^^^^
+note: required because it appears within the type `CxxFunction`
+ --> tests/ffi/module.rs
+  |
+  |         type CxxFunction;
+  |              ^^^^^^^^^^^
+  = note: required for `UniquePtr<CxxFunction>` to implement `Send`
+note: required by a bound in `assert_send`
+ --> tests/ui/cxx_function_not_send.rs:3:19
+  |
+3 | fn assert_send<T: Send>() {}
+  |                   ^^^^ required by this bound in `assert_send`

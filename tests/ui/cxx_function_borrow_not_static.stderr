@@ -1,0 +1,12 @@
+error[E0597]: `handle` does not live long enough
+ --> tests/ui/cxx_function_borrow_not_static.rs:7:43
+  |
+6 |     let handle = templates::c_template_make_handle(1);
+  |         ------ binding `handle` declared here
+7 |     let borrowed: &'static HandleOfNode = &handle;
+  |                   ---------------------   ^^^^^^^ borrowed value does not live long enough
+  |                   |
+  |                   type annotation requires that `handle` is borrowed for `'static`
+8 |     keep(borrowed);
+9 | }
+  | - `handle` dropped here while still borrowed

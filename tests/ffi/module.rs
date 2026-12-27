@@ -2,6 +2,18 @@
 
 pub struct OpaqueRust(pub i32);
 
+pub struct Transform(Box<dyn Fn(i32) -> i32 + Send + Sync>);
+
+impl Transform {
+    pub fn new(f: impl Fn(i32) -> i32 + Send + Sync + 'static) -> Self {
+        Transform(Box::new(f))
+    }
+}
+
+fn call(transform: &Transform, n: i32) -> i32 {
+    (transform.0)(n)
+}
+
 #[cxx::bridge(namespace = "tests")]
 pub mod ffi {
     struct Job {
@@ -126,6 +138,30 @@ pub mod templates {
         fn c_template_take_handle(handle: UniquePtr<HandleOfNode>) -> usize;
         fn c_template_nested_value(pair: &PairOfHandles) -> usize;
         fn c_template_make_nested(value: usize) -> UniquePtr<PairOfHandles>;
+
+        // C++-created owning functions called from Rust.
+        type CxxFunction;
+        type CxxHandleFunction;
+
+        fn c_cxx_fn_make(offset: i32) -> UniquePtr<CxxFunction>;
+        fn c_cxx_fn_make_empty() -> UniquePtr<CxxFunction>;
+        fn c_cxx_fn_make_throws() -> UniquePtr<CxxFunction>;
+        fn c_cxx_fn_call(function: &CxxFunction, n: i32) -> Result<i32>;
+        fn c_cxx_fn_try_clone(function: &CxxFunction) -> Result<UniquePtr<CxxFunction>>;
+        fn c_cxx_fn_clone_optional(function: &CxxFunction) -> UniquePtr<CxxFunction>;
+        fn c_cxx_fn_has_value(function: &CxxFunction) -> bool;
+
+        fn c_handle_fn_make() -> UniquePtr<CxxHandleFunction>;
+        fn c_handle_fn_make_empty() -> UniquePtr<CxxHandleFunction>;
+        fn c_handle_fn_make_throws() -> UniquePtr<CxxHandleFunction>;
+        fn c_handle_fn_call(
+            function: &CxxHandleFunction,
+            handle: &HandleOfNode,
+            n: i32,
+        ) -> Result<()>;
+        fn c_handle_fn_has_value(function: &CxxHandleFunction) -> bool;
+        fn c_handle_fn_last_handle() -> usize;
+        fn c_handle_fn_last_n() -> i32;
     }
 
     extern "Rust" {
@@ -254,4 +290,37 @@ pub mod native_arg {
     }
 
     impl WeakPtr<ArgNode> {}
+}
+
+// Owning callbacks: a C++ function takes `std::function<int32_t(int32_t)>`,
+// the bridge declares `Box<Transform>`, and `TransformFn::lift` wraps the box
+// in a shared_ptr captured by the lambda.
+#[cxx::bridge(namespace = "tests")]
+pub mod callback {
+    extern "Rust" {
+        type Transform;
+
+        fn call(transform: &Transform, n: i32) -> i32;
+    }
+
+    unsafe extern "C++" {
+        include!("tests/ffi/tests.h");
+
+        #[cxx_arg(name = "transform", via = "tests::TransformFn")]
+        fn c_callback_install(transform: Box<Transform>) -> Result<()>;
+
+        #[cxx_arg(name = "transform", via = "tests::TransformFn")]
+        fn c_callback_replace(transform: Box<Transform>) -> Result<()>;
+
+        #[cxx_arg(name = "transform", via = "tests::TransformFn")]
+        fn c_callback_install_throws(transform: Box<Transform>) -> Result<()>;
+
+        fn c_callback_copy_saved();
+        fn c_callback_invoke(n: i32) -> Result<i32>;
+        fn c_callback_invoke_copy(n: i32) -> Result<i32>;
+        fn c_callback_clear();
+        fn c_callback_clear_copy();
+        fn c_callback_has_value() -> bool;
+        fn c_callback_has_copy() -> bool;
+    }
 }

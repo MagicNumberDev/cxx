@@ -49,7 +49,8 @@ pub(crate) struct NativeArg {
     /// The Rust name of the argument being converted, from `name = "..."`.
     pub name: Ident,
     /// The type that the C++ function takes, by its name in the bridge.
-    pub native: NamedType,
+    /// Absent for a callback argument, whose native type is `Codec::Native`.
+    pub native: Option<NamedType>,
     /// The codec that turns the bridge argument into that type, by its C++
     /// name. It provides `Native`, `Repr` and `static Native lift(Repr)`.
     pub codec: Pair,
@@ -114,7 +115,8 @@ impl NativeArg {
             Meta::List(meta) => meta.parse_args::<Self>(),
             _ => Err(Error::new_spanned(
                 meta,
-                "expected `name = \"arg\", native = Type, via = \"path::Codec\"`, like \
+                "expected `name = \"arg\", native = Type, via = \"path::Codec\"`, or \
+                 `name = \"arg\", via = \"path::Codec\"` for a callback argument, like \
                  #[cxx_arg(name = \"node\", native = NodeHandle, via = \"demo::NodeCodec\")]",
             )),
         }
@@ -143,16 +145,21 @@ impl Parse for NativeArg {
             Err(_) => return Err(Error::new_spanned(&lit, "expected an argument name")),
         };
         input.parse::<Token![,]>()?;
-        input.parse::<kw::native>()?;
-        input.parse::<Token![=]>()?;
-        let native: Ident = input.parse()?;
-        input.parse::<Token![,]>()?;
+        let native = if input.peek(kw::native) {
+            input.parse::<kw::native>()?;
+            input.parse::<Token![=]>()?;
+            let native: Ident = input.parse()?;
+            input.parse::<Token![,]>()?;
+            Some(NamedType::new(native))
+        } else {
+            None
+        };
         input.parse::<kw::via>()?;
         input.parse::<Token![=]>()?;
         let codec = parse_codec(input)?;
         Ok(NativeArg {
             name,
-            native: NamedType::new(native),
+            native,
             codec,
         })
     }
