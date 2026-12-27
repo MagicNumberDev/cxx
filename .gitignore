@@ -11,3 +11,4 @@
 /expand.rs
 /target/
 /Cargo.lock
+/consumer/target/

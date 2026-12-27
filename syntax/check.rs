@@ -1,9 +1,11 @@
+use crate::syntax::application::{Argument, Constructor};
 use crate::syntax::atom::Atom::{self, *};
 use crate::syntax::atom::CharKind;
 use crate::syntax::message::Message;
 use crate::syntax::native_type::NativeType;
 use crate::syntax::report::Errors;
 use crate::syntax::set::UnorderedSet;
+use crate::syntax::template::{TemplateArg, TemplateInstance};
 use crate::syntax::visit::{self, Visit};
 use crate::syntax::{
     Api, Array, Enum, ExternFn, ExternType, FnKind, Impl, Lang, Lifetimes, NamedType, NativeReturn,
@@ -73,9 +75,7 @@ fn do_typecheck(cx: &mut Check) {
             cx.error(ty, "Rust containers require a shared borrow");
             continue;
         }
-        if inner.is_some_and(
-            |t| matches!(t, Type::Apply(a) if a.kind == crate::syntax::application::Kind::Option),
-        ) {
+        if inner.is_some_and(|t| matches!(t, Type::Apply(a) if a.kind.value())) {
             cx.error(ty, "Rust value carriers require a by-value bridge boundary");
             continue;
         }
@@ -88,63 +88,60 @@ fn do_typecheck(cx: &mut Check) {
         }
         if let Some(t) = ty.native_constructor() {
             check_native_identity(cx, t);
+            // Flat upstream handles retain their lifetime parameters in the
+            // Rust impl. Recursive native operations have a closed identity.
+            if (t.inner.is_native_container() || matches!(ty, Type::CxxOptional(_)))
+                && !closed_target(cx.types, &t.inner)
+            {
+                cx.error(
+                    t,
+                    "native template arguments cannot erase a borrowed lifetime",
+                );
+            }
         }
         match ty {
             Type::Apply(a) => {
                 if cx.types.resolutions.contains_key(&a.name) {
                     cx.error(ty, format!("{} conflicts with a declared type", a.name));
                 }
-                if a.kind.rust_container() {
-                    for arg in &a.args {
-                        let supported = match arg {
-                            Type::Ident(i) => {
-                                !matches!(Atom::from(&i.rust), Some(CxxString(_) | StringView(_)))
-                                    && (!cx.types.cxx.contains(&i.rust)
-                                        || cx.types.structs.contains_key(&i.rust)
-                                        || cx.types.enums.contains_key(&i.rust))
-                                    && closed_target(cx.types, arg)
-                            }
-                            _ => arg.rust_container(),
-                        };
-                        if !supported {
-                            cx.error(arg, "expected a Rust object without a borrowed lifetime");
-                        }
-                    }
-                    if let Some(Err(message)) = NativeType::ordered(a, &cx.types.type_names()) {
-                        cx.error(ty, message);
-                    }
-                    continue;
-                }
-                if a.kind.native() {
-                    check_ordered_native(cx, ty, a);
-                    continue;
+                match NativeType::ordered(a, &cx.types.type_names()) {
+                    Some(Ok(node)) if cx.types.instances.contains(&node) => cx.error(
+                        ty,
+                        "named and built-in spelling of the same native type; use one spelling",
+                    ),
+                    Some(Err(message)) => cx.error(ty, message),
+                    _ => {}
                 }
                 for arg in &a.args {
-                    let supported = match arg {
-                        Type::Ident(i) => {
-                            (Atom::from(&i.rust).is_some() || cx.types.enums.contains_key(&i.rust))
-                                && !is_unsized(cx.types, arg)
-                                && arg.string_view().is_none()
-                                && i.generics.lifetimes.is_empty()
+                    match a.kind.argument() {
+                        Argument::NativeObject => {
+                            if !is_native_object(cx.types, arg) || !closed_target(cx.types, arg) {
+                                cx.error(arg, "expected an addressable C++ object without a borrowed lifetime");
+                            }
                         }
-                        Type::Apply(inner) => {
-                            inner.kind == crate::syntax::application::Kind::Option
+                        Argument::RustObject => {
+                            if !is_rust_object(cx.types, arg) || !closed_target(cx.types, arg) {
+                                cx.error(arg, "expected a Rust object without a borrowed lifetime");
+                            }
                         }
-                        Type::RustBox(_)
-                        | Type::RustVec(_)
-                        | Type::UniquePtr(_)
-                        | Type::SharedPtr(_)
-                        | Type::WeakPtr(_) => true,
-                        _ => false,
-                    };
-                    if !supported {
-                        cx.error(
-                            arg,
-                            format!(
-                                "unsupported {} payload; expected an owned bridge value",
-                                a.name
-                            ),
-                        );
+                        Argument::OwnedValue { allow_unit } => {
+                            if !is_owned_value(cx.types, arg, allow_unit) {
+                                cx.error(
+                                    arg,
+                                    format!(
+                                        "unsupported {} payload; expected an owned bridge value",
+                                        a.name
+                                    ),
+                                );
+                            } else if !matches!(arg, Type::Apply(_))
+                                && !closed_target(cx.types, arg)
+                            {
+                                cx.error(
+                                    arg,
+                                    "owned bridge values cannot erase a borrowed lifetime",
+                                );
+                            }
+                        }
                     }
                 }
             }
@@ -200,9 +197,19 @@ fn do_typecheck(cx: &mut Check) {
             Api::Include(_) => {}
             Api::Struct(strct) => check_api_struct(cx, strct),
             Api::Enum(enm) => check_api_enum(cx, enm),
-            Api::CxxType(ety) | Api::RustType(ety) => check_api_type(cx, ety),
+            Api::CxxType(ety) | Api::RustType(ety) => {
+                check_api_type(cx, ety);
+                if let Some(instance) = &ety.instance {
+                    check_instance_lifetimes(cx, instance, &ety.name.rust, &ety.generics);
+                }
+            }
             Api::CxxFunction(efn) | Api::RustFunction(efn) => check_api_fn(cx, efn),
-            Api::TypeAlias(alias) => check_api_type_alias(cx, alias),
+            Api::TypeAlias(alias) => {
+                check_api_type_alias(cx, alias);
+                if let Some(instance) = &alias.instance {
+                    check_instance_lifetimes(cx, instance, &alias.name.rust, &alias.generics);
+                }
+            }
             Api::Impl(imp) => check_api_impl(cx, imp),
         }
     }
@@ -384,46 +391,125 @@ fn check_native_identity(cx: &mut Check, t: &Ty1) {
     }
 }
 
+// An alias can carry a lifetime on the right-hand side even if the name
+// itself has no parameters. Inspect nested generic arguments as well.
+fn alias_has_lifetime(types: &Types, name: &Ident) -> bool {
+    fn contains_lifetime(ty: &syn::Type) -> bool {
+        match ty {
+            syn::Type::Reference(_) => true,
+            syn::Type::Path(path) => path.path.segments.iter().any(|segment| {
+                let syn::PathArguments::AngleBracketed(args) = &segment.arguments else {
+                    return false;
+                };
+                args.args.iter().any(|arg| match arg {
+                    syn::GenericArgument::Lifetime(_) => true,
+                    syn::GenericArgument::Type(ty) => contains_lifetime(ty),
+                    _ => false,
+                })
+            }),
+            syn::Type::Tuple(tuple) => tuple.elems.iter().any(contains_lifetime),
+            syn::Type::Array(array) => contains_lifetime(&array.elem),
+            _ => false,
+        }
+    }
+    types
+        .aliases
+        .get(name)
+        .is_some_and(|alias| contains_lifetime(&alias.ty))
+}
+
+fn check_instance_lifetimes(
+    cx: &mut Check,
+    instance: &TemplateInstance,
+    name: &Ident,
+    generics: &Lifetimes,
+) {
+    fn check_args(cx: &mut Check, instance: &TemplateInstance) {
+        for arg in &instance.args {
+            match arg {
+                TemplateArg::Instance(child) => check_args(cx, child),
+                TemplateArg::Named(id) if alias_has_lifetime(cx.types, id) => {
+                    cx.error(
+                        id,
+                        "template arguments cannot erase a borrowed lifetime through an alias",
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+    if !generics.lifetimes.is_empty() || alias_has_lifetime(cx.types, name) {
+        cx.error(
+            name,
+            "a named template instance cannot erase a borrowed lifetime",
+        );
+    }
+    check_args(cx, instance);
+}
+
 // A specialization has no lifetime in its linkage identity. Reject lifetimes
 // even if hidden under one or more intervening constructors or aliases.
 fn closed_target(types: &Types, ty: &Type) -> bool {
     match ty {
         Type::Ident(i) => {
             i.generics.lifetimes.is_empty()
+                && !alias_has_lifetime(types, &i.rust)
                 && types
                     .try_resolve(i)
                     .is_none_or(|r| r.generics.lifetimes.is_empty())
         }
         Type::Apply(a) => a.args.iter().all(|arg| closed_target(types, arg)),
+        Type::RustBox(t) | Type::RustVec(t) => closed_target(types, &t.inner),
+        // These shapes are already rejected by the containing type's
+        // legality check. Do not report them again as lifetime erasure.
+        Type::NativeRef(_)
+        | Type::Ref(_)
+        | Type::Ptr(_)
+        | Type::Str(_)
+        | Type::Span(_)
+        | Type::SliceRef(_)
+        | Type::Array(_)
+        | Type::Fn(_)
+        | Type::Void(_) => true,
         _ => ty
             .native_constructor()
             .is_some_and(|t| closed_target(types, &t.inner)),
     }
 }
 
-fn check_ordered_native(cx: &mut Check, ty: &Type, a: &crate::syntax::application::Application) {
-    for arg in &a.args {
-        let valid = match arg {
-            Type::Ident(i) => {
-                !cx.types.rust.contains(&i.rust)
-                    && !matches!(Atom::from(&i.rust), Some(RustString | StringView(_)))
-            }
-            _ => arg.is_native_container(),
-        };
-        if !valid || !closed_target(cx.types, arg) {
-            cx.error(
-                arg,
-                "expected an addressable C++ object without a borrowed lifetime",
-            );
+fn is_native_object(types: &Types, ty: &Type) -> bool {
+    match ty {
+        Type::Ident(i) => {
+            !types.rust.contains(&i.rust)
+                && !matches!(Atom::from(&i.rust), Some(RustString | StringView(_)))
         }
+        _ => ty.is_native_container(),
     }
-    match NativeType::ordered(a, &cx.types.type_names()) {
-        Some(Ok(node)) if cx.types.instances.contains(&node) => cx.error(
-            ty,
-            "named and built-in spelling of the same native type; use one spelling",
-        ),
-        Some(Err(message)) => cx.error(ty, message),
-        _ => {}
+}
+
+fn is_rust_object(types: &Types, ty: &Type) -> bool {
+    match ty {
+        Type::Ident(i) => {
+            !matches!(Atom::from(&i.rust), Some(CxxString(_) | StringView(_)))
+                && (!types.cxx.contains(&i.rust)
+                    || types.structs.contains_key(&i.rust)
+                    || types.enums.contains_key(&i.rust))
+        }
+        _ => ty.rust_container(),
+    }
+}
+
+// A by-value payload needs an owned ABI representation. Handles transfer
+// ownership independently of whether their target has a shared layout.
+fn is_owned_value(types: &Types, ty: &Type, allow_unit: bool) -> bool {
+    match ty {
+        Type::Void(_) => allow_unit,
+        Type::Ident(i) => {
+            (ty.is_atom() || types.enums.contains_key(&i.rust))
+                && !is_unsized(types, ty)
+                && ty.string_view().is_none()
+        }
+        _ => ty.constructor().is_some_and(Constructor::owns_value),
     }
 }
 
@@ -1155,6 +1241,8 @@ fn check_api_type_alias(cx: &mut Check, alias: &TypeAlias) {
 
 fn check_api_impl(cx: &mut Check, imp: &Impl) {
     let ty = &imp.ty;
+    let uses_builtin_owner =
+        ty.uses_builtin_owner_abi(|id| cx.types.instance_index.contains_key(id));
 
     check_lifetimes(cx, &imp.impl_generics);
     if imp.reserve
@@ -1178,10 +1266,7 @@ fn check_api_impl(cx: &mut Check, imp: &Impl) {
     }
 
     match ty {
-        Type::UniquePtr(ty)
-            if ty.pointer == crate::syntax::PointerMode::Default
-                && ty.inner.is_native_container() =>
-        {
+        Type::UniquePtr(_) if uses_builtin_owner => {
             cx.error(
                 imp,
                 "this pointer target already has a built-in implementation",

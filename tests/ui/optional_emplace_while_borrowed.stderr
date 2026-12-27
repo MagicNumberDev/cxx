@@ -1,0 +1,9 @@
+error[E0502]: cannot borrow `owner` as mutable because it is also borrowed as immutable
+  --> tests/ui/optional_emplace_while_borrowed.rs:13:23
+   |
+12 |     let node = owner.as_ref().unwrap().as_ref();
+   |                ----- immutable borrow occurs here
+13 |     ffi::emplace_node(owner.pin_mut(), false).unwrap();
+   |                       ^^^^^^^^^^^^^^^ mutable borrow occurs here
+14 |     assert!(node.is_some());
+   |             ---- immutable borrow later used here

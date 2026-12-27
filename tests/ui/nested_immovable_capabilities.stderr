@@ -1,0 +1,42 @@
+error[E0599]: the method `push` exists for struct `Pin<&mut CxxVector<CxxOptional<Node>>>`, but its trait bounds were not satisfied
+  --> tests/ui/nested_immovable_capabilities.rs:32:12
+   |
+32 |     vector.push(value);
+   |            ^^^^ method cannot be called on `Pin<&mut CxxVector<CxxOptional<Node>>>` due to unsatisfied trait bounds
+   |
+  ::: src/cxx_optional.rs
+   |
+   | pub struct CxxOptional<T> {
+   | ------------------------- doesn't satisfy `CxxOptional<Node>: VectorElement`
+   |
+   = note: the following trait bounds were not satisfied:
+           `CxxOptional<Node>: VectorElement`
+
+error[E0599]: the method `pop` exists for struct `Pin<&mut CxxVector<CxxOptional<Node>>>`, but its trait bounds were not satisfied
+  --> tests/ui/nested_immovable_capabilities.rs:38:12
+   |
+38 |     vector.pop()
+   |            ^^^ method cannot be called on `Pin<&mut CxxVector<CxxOptional<Node>>>` due to unsatisfied trait bounds
+   |
+  ::: src/cxx_optional.rs
+   |
+   | pub struct CxxOptional<T> {
+   | ------------------------- doesn't satisfy `CxxOptional<Node>: VectorElement`
+   |
+   = note: the following trait bounds were not satisfied:
+           `CxxOptional<Node>: VectorElement`
+
+error[E0507]: cannot move out of a shared reference
+  --> tests/ui/nested_immovable_capabilities.rs:42:5
+   |
+42 |     *slot.as_ref().unwrap()
+   |     ^^^^^^^^^^^^^^^^^^^^^^^ move occurs because value has type `Node`, which does not implement the `Copy` trait
+   |
+note: if `Node` implemented `Clone`, you could clone the value
+  --> tests/ui/nested_immovable_capabilities.rs:4:9
+   |
+ 4 |         type Node;
+   |         ^^^^^^^^^ consider implementing `Clone` for this type
+...
+42 |     *slot.as_ref().unwrap()
+   |     ----------------------- you could clone this value

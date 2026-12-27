@@ -9,10 +9,12 @@ struct Probe;
 using Nested = rust::Option<rust::Option<std::int32_t>>;
 using Text = rust::Option<rust::String>;
 using Owned = rust::Option<rust::Box<Probe>>;
+using NestedOwned = rust::Option<Owned>;
 using Owner = rust::Option<std::unique_ptr<std::u16string>>;
 Nested rust_nested(Nested) noexcept;
 Text rust_text(Text);
 Owned rust_owned(Owned) noexcept;
+NestedOwned rust_nested_owned(NestedOwned) noexcept;
 inline Nested nested(Nested v) noexcept { return rust_nested(std::move(v)); }
 inline rust::Option<std::int32_t> some(std::int32_t v) noexcept {
   return rust::Option<std::int32_t>(v);
@@ -24,6 +26,13 @@ inline Owned owned(Owned v, bool fail) {
   Owned returned = rust_owned(std::move(v));
   if (fail) {
     throw std::invalid_argument("aborted");
+  }
+  return returned;
+}
+inline NestedOwned nested_owned(NestedOwned v, bool fail) {
+  NestedOwned returned = rust_nested_owned(std::move(v));
+  if (fail) {
+    throw std::invalid_argument("nested aborted");
   }
   return returned;
 }

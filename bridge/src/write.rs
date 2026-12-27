@@ -1870,7 +1870,11 @@ fn write_type_to_generic_writer(out: &mut impl InfallibleWrite, ty: &Type, types
                 if i > 0 {
                     write!(out, ", ");
                 }
-                write_type_to_generic_writer(out, arg, types);
+                if matches!(arg, Type::Void(_)) {
+                    write!(out, "::rust::Unit");
+                } else {
+                    write_type_to_generic_writer(out, arg, types);
+                }
             }
             if let Some(extent) = a.extent {
                 write!(out, ", {extent}");
@@ -2726,7 +2730,10 @@ fn write_rust_container(out: &mut OutFile, key: &NamedImplKey, lookup: bool, dec
     let ty = ty.strip_prefix("::rust::").unwrap();
     let prefix = &key.symbol;
     out.pragma.dollar_in_identifier = true;
-    if matches!(key.outer, Type::Apply(a) if a.kind == Kind::RustTuple) {
+    let Type::Apply(a) = key.outer else {
+        unreachable!()
+    };
+    if a.kind == Kind::RustTuple || a.kind.sequence() {
         if declaration {
             writeln!(
                 out,
@@ -2742,7 +2749,9 @@ fn write_rust_container(out: &mut OutFile, key: &NamedImplKey, lookup: bool, dec
             writeln!(out, "  return {prefix}$field(v, i);");
             writeln!(out, "}}");
         }
-        return;
+        if a.kind == Kind::RustTuple {
+            return;
+        }
     }
     let callback = "void (*callback)(void *, void const *, void const *)";
     if declaration {
@@ -2801,6 +2810,7 @@ fn write_native_read(out: &mut OutFile, key: &NamedImplKey) {
         "::std::size_t {prefix}$measure({ty} const *v) noexcept {{"
     );
     match a.kind {
+        Kind::CxxExpected => writeln!(out, "  return v->has_value();"),
         Kind::CxxVariant => writeln!(out, "  return v->index();"),
         Kind::CxxPair | Kind::CxxTuple => writeln!(out, "  (void)v; return {};", a.args.len()),
         _ => writeln!(out, "  return v->size();"),
@@ -2828,7 +2838,19 @@ fn write_native_read(out: &mut OutFile, key: &NamedImplKey) {
             writeln!(out, "    default: return nullptr;");
             writeln!(out, "  }}");
         }
-        Kind::CxxArray => {
+        Kind::CxxExpected => {
+            writeln!(out, "  (void)index;");
+            writeln!(
+                out,
+                "  if (field == 0 && v->has_value()) return ::std::addressof(**v);"
+            );
+            writeln!(
+                out,
+                "  if (field == 1 && !v->has_value()) return ::std::addressof(v->error());"
+            );
+            writeln!(out, "  return nullptr;");
+        }
+        Kind::CxxArray | Kind::CxxDeque => {
             writeln!(out, "  (void)field;");
             writeln!(
                 out,
@@ -2839,7 +2861,7 @@ fn write_native_read(out: &mut OutFile, key: &NamedImplKey) {
             writeln!(out, "  if (index >= v->size()) return nullptr;");
             writeln!(out, "  auto it = v->begin();");
             writeln!(out, "  for (; index != 0; --index) ++it;");
-            if a.kind.set() {
+            if a.kind.set() || a.kind.sequence() {
                 writeln!(out, "  (void)field; return ::std::addressof(*it);");
             } else {
                 writeln!(out, "  if (field == 0) return ::std::addressof(it->first);");
@@ -2848,7 +2870,7 @@ fn write_native_read(out: &mut OutFile, key: &NamedImplKey) {
         }
     }
     writeln!(out, "}}");
-    if !a.kind.lookup() {
+    if !a.kind.lookup() && !a.kind.sequence() {
         return;
     }
     begin_function_definition(out);
@@ -2857,7 +2879,7 @@ fn write_native_read(out: &mut OutFile, key: &NamedImplKey) {
         "void {prefix}$visit({ty} const *v, void *ctx, void (*callback)(void *, void const *, void const *)) noexcept {{"
     );
     writeln!(out, "  for (auto const &entry : *v) {{");
-    if a.kind.set() {
+    if a.kind.set() || a.kind.sequence() {
         writeln!(
             out,
             "    callback(ctx, ::std::addressof(entry), ::std::addressof(entry));"

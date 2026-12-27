@@ -1322,3 +1322,294 @@ fn variants_require_cxx17_only_when_used() {
         .expect_error_containing("CxxVariant requires C++17 or later");
     test.compile_with_std("c++17").assert_success();
 }
+
+#[test]
+fn expected_requires_library_support_only_when_used() {
+    cxx_optional_test(
+        quote! {
+            #[cxx::bridge] mod ffi {
+                impl CxxExpected<i32, i32> {}
+            }
+        },
+        "",
+    )
+    .compile_with_std("c++17")
+    .expect_error_containing("CxxExpected requires C++23 and __cpp_lib_expected >= 202202L");
+    cxx_optional_test(
+        quote! {
+            #[cxx::bridge] mod ffi {
+                extern "Rust" {
+                    fn round_trip(arg: Result<(), Arc<i32>>) -> Result<(), Arc<i32>>;
+                }
+                impl CxxDeque<CxxList<i32>> {}
+            }
+        },
+        "",
+    )
+    .compile_without_exceptions()
+    .assert_success();
+}
+
+fn cxx_expected_ref_test() -> cpp_compile::Test {
+    cpp_compile::Test::new(quote! {
+        #[cxx::bridge]
+        mod ffi {
+            extern "Rust" {
+                fn inspect(value: &CxxExpected<i32, u32>) -> bool;
+            }
+        }
+    })
+}
+
+#[test]
+fn test_cxx_expected_ref_rejected_in_cxx17() {
+    cxx_expected_ref_test()
+        .compile_with_std("c++17")
+        .expect_error_containing("CxxExpected requires C++23 and __cpp_lib_expected >= 202202L");
+}
+
+#[test]
+fn test_cxx_expected_skips_header_before_cxx23() {
+    let test = cxx_expected_ref_test();
+    // If the generator includes this header, the feature check will miss the error.
+    test.write_file("expected", "#define __cpp_lib_expected 202202L\n");
+    for std in ["c++17", "c++20"] {
+        test.compile_with_std(std).expect_error_containing(
+            "CxxExpected requires C++23 and __cpp_lib_expected >= 202202L",
+        );
+    }
+}
+
+#[test]
+fn test_cxx_expected_ref_compiles_in_cxx23() {
+    // MSVC spells its C++23 mode /std:c++23preview.
+    let std = if cfg!(target_env = "msvc") {
+        "c++23preview"
+    } else {
+        "c++23"
+    };
+    cxx_expected_ref_test()
+        .compile_with_std(std)
+        .assert_success();
+}
+
+/// Compiles and runs a C++ program against the complete runtime header
+/// extracted from include/cxx.h.
+fn compile_and_run_cpp_header(name: &str, source: &str) -> String {
+    let temp = tempfile::TempDir::new().unwrap();
+    let root = temp.path();
+    let rust_dir = root.join("rust");
+    std::fs::create_dir_all(&rust_dir).unwrap();
+    std::fs::write(rust_dir.join("cxx.h"), include_str!("../include/cxx.h")).unwrap();
+    let source_path = root.join("probe.cpp");
+    std::fs::write(&source_path, source).unwrap();
+    let exe = root.join(if cfg!(windows) {
+        format!("{name}.exe")
+    } else {
+        name.to_owned()
+    });
+
+    let mut build = cc::Build::new();
+    build
+        .include(root)
+        .cpp(true)
+        .opt_level(2)
+        .host(target_tuple::TARGET)
+        .target(target_tuple::TARGET);
+    let msvc = build.get_compiler().is_like_msvc();
+    // MSVC has no C++11 mode; other compilers verify the strict C++11 path.
+    build.std(if msvc { "c++14" } else { "c++11" });
+    let mut command = build.get_compiler().to_command();
+    command.current_dir(root);
+    if msvc {
+        command.arg("/EHsc");
+        command.arg(&source_path);
+        command.arg(format!("/Fe:{}", exe.display()));
+    } else {
+        command.arg(&source_path);
+        command.arg("-o");
+        command.arg(&exe);
+    }
+    let output = command.output().unwrap();
+    assert!(
+        output.status.success(),
+        "C++ compile failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    let output = std::process::Command::new(&exe).output().unwrap();
+    assert!(
+        output.status.success(),
+        "C++ run failed: status={:?} stdout={} stderr={}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+#[test]
+fn test_shared_enum_alias_in_result_and_option_compiles() {
+    let test = cpp_compile::Test::new(quote! {
+        #[cxx::bridge(namespace = "tests")]
+        mod ffi {
+            enum Value {
+                Zero,
+                One,
+            }
+
+            unsafe extern "C++" {
+                include!("include.h");
+                #[cxx_name = "Alias"]
+                type Value;
+                fn round_trip(value: Result<Value, Value>) -> Result<Value, Value>;
+                fn maybe(value: Option<Value>) -> Option<Value>;
+            }
+        }
+    });
+    test.write_file(
+        "include.h",
+        indoc! {"
+            #pragma once
+            #include \"rust/cxx.h\"
+            #include <cstdint>
+            namespace tests {
+            enum class Value : std::uint8_t {
+              Zero = 0,
+              One = 1,
+            };
+            using Alias = const Value;
+            using Carrier = rust::Result<Alias, Alias>;
+            Carrier round_trip(Carrier value) noexcept;
+            rust::Option<Alias> maybe(rust::Option<Alias> value) noexcept;
+            } // namespace tests
+        "},
+    );
+    test.compile_with_std("c++14").assert_success();
+}
+
+const CONST_CARRIER_PROBE: &str = indoc! {r#"
+            #include "rust/cxx.h"
+            #include <cstdint>
+            #include <type_traits>
+            #include <utility>
+
+            enum class Value : std::uint8_t { Zero = 0, One = 1, Two = 2 };
+            using Alias = const Value;
+
+            struct Holder {
+              std::int32_t value;
+              Holder(std::int32_t v) noexcept : value(v) {}
+              Holder(const Holder &) noexcept = default;
+              Holder(Holder &&) noexcept = default;
+              Holder &operator=(const Holder &) noexcept = default;
+              Holder &operator=(Holder &&) noexcept = default;
+              ~Holder() noexcept {}
+            };
+            using ConstHolder = const Holder;
+
+            static_assert(std::is_standard_layout<rust::Arc<Alias>>::value,
+                          "rust::Arc must have standard layout");
+            static_assert(std::is_standard_layout<rust::Weak<Alias>>::value,
+                          "rust::Weak must have standard layout");
+            static_assert(sizeof(rust::Arc<Alias>) == 2 * sizeof(void *),
+                          "rust::Arc must contain exactly two pointers");
+            static_assert(sizeof(rust::Weak<Alias>) == 2 * sizeof(void *),
+                          "rust::Weak must contain exactly two pointers");
+            static_assert(alignof(rust::Arc<Alias>) == alignof(void *),
+                          "rust::Arc must align like a pointer");
+            static_assert(alignof(rust::Weak<Alias>) == alignof(void *),
+                          "rust::Weak must align like a pointer");
+
+            int main() {
+              using R = rust::Result<Alias, Alias>;
+              R ok = R::ok(Value::One);
+              if (!ok.is_ok() || ok.is_err() || ok.value() == nullptr ||
+                  ok.error() != nullptr || *ok.value() != Value::One) {
+                return 1;
+              }
+              R moved(std::move(ok));
+              if (!moved.is_ok() || moved.value() == nullptr ||
+                  *moved.value() != Value::One) {
+                return 2;
+              }
+              if (ok.is_ok() || ok.is_err() || ok.value() != nullptr ||
+                  ok.error() != nullptr) {
+                return 3;
+              }
+              R err = R::err(Value::Two);
+              if (!err.is_err() || err.value() != nullptr ||
+                  err.error() == nullptr || *err.error() != Value::Two) {
+                return 4;
+              }
+              R assigned = R::ok(Value::Zero);
+              assigned = std::move(err);
+              if (!assigned.is_err() || assigned.error() == nullptr ||
+                  *assigned.error() != Value::Two || err.is_err() ||
+                  err.is_ok()) {
+                return 5;
+              }
+
+              rust::Option<Alias> opt(Value::One);
+              if (!opt.is_some() || opt.as_ref() == nullptr ||
+                  *opt.as_ref() != Value::One) {
+                return 6;
+              }
+              rust::Option<Alias> opt_moved(std::move(opt));
+              if (!opt_moved.is_some() || opt.is_some() ||
+                  opt.as_ref() != nullptr) {
+                return 7;
+              }
+              if (opt_moved.as_mut() == nullptr ||
+                  *opt_moved.as_mut() != Value::One) {
+                return 8;
+              }
+              opt_moved.reset();
+              if (opt_moved.is_some() || opt_moved.as_ref() != nullptr) {
+                return 9;
+              }
+
+              using RH = rust::Result<ConstHolder, ConstHolder>;
+              RH holder = RH::ok(Holder(7));
+              if (!holder.is_ok() || holder.value() == nullptr ||
+                  holder.value()->value != 7) {
+                return 10;
+              }
+              RH holder_moved(std::move(holder));
+              if (!holder_moved.is_ok() || holder_moved.value() == nullptr ||
+                  holder_moved.value()->value != 7 || holder.is_ok() ||
+                  holder.is_err()) {
+                return 11;
+              }
+              rust::Option<ConstHolder> opt_holder(Holder(9));
+              if (!opt_holder.is_some() || opt_holder.as_ref() == nullptr ||
+                  opt_holder.as_ref()->value != 9) {
+                return 12;
+              }
+              rust::Option<ConstHolder> opt_holder_moved(std::move(opt_holder));
+              if (!opt_holder_moved.is_some() || opt_holder.is_some()) {
+                return 13;
+              }
+
+              rust::Result<std::int32_t, std::int32_t> normal =
+                  rust::Result<std::int32_t, std::int32_t>::ok(7);
+              rust::Result<std::int32_t, std::int32_t> normal_moved(
+                  std::move(normal));
+              if (!normal_moved.is_ok() || normal_moved.value() == nullptr ||
+                  *normal_moved.value() != 7) {
+                return 14;
+              }
+              rust::Option<std::int32_t> normal_opt(5);
+              if (!normal_opt.is_some() || normal_opt.as_ref() == nullptr ||
+                  *normal_opt.as_ref() != 5) {
+                return 15;
+              }
+              return 0;
+            }
+        "#};
+
+#[test]
+fn test_const_carrier_and_arc_layout_run() {
+    let output = compile_and_run_cpp_header("const_carrier", CONST_CARRIER_PROBE);
+    assert_eq!(output, "");
+}

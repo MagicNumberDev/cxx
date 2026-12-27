@@ -132,9 +132,15 @@ jobs:
       - run: cargo run --manifest-path demo/Cargo.toml
       - run: cargo test --workspace ${{steps.testsuite.outputs.exclude}}
         if: contains(matrix.flags, '-fno-exceptions') == false
-      - name: Test standalone extension consumer
+      - name: Test standalone extension consumer (C++17)
         if: matrix.rust == 'stable' || matrix.name == 'Clang' || matrix.name == 'Cargo on Windows (msvc)'
+        env:
+          # Let consumer/build.rs select C++17 even in the Clang C++20 job.
+          CXXFLAGS: ${{matrix.os == 'windows' && '/EHsc /WX' || '-Werror -Wall -Wpedantic'}}
         run: cargo run --locked --manifest-path consumer/Cargo.toml --target-dir target/consumer
+      - name: Test C++20 extension consumer
+        if: matrix.name == 'Clang'
+        run: cargo run --locked --manifest-path consumer/Cargo.toml --features unicode20 --target-dir target/consumer
       - run: cargo check --no-default-features --features alloc
         env:
           RUSTFLAGS: --cfg compile_error_if_std ${{env.RUSTFLAGS}}
@@ -147,6 +153,59 @@ jobs:
           name: Cargo.lock
           path: Cargo.lock
         continue-on-error: true
+
+  expected23:
+    name: C++23 std::expected (${{matrix.cxx}})
+    needs: pre_ci
+    if: needs.pre_ci.outputs.continue
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - cxx: g++-14
+            packages: g++-14
+            stdlib: stdc++
+          - cxx: clang++-18
+            packages: clang-18 libc++-18-dev libc++abi-18-dev
+            stdlib: c++
+            flags: -stdlib=libc++
+            rustflags: -Clinker=clang++-18 -Clink-arg=-stdlib=libc++
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install C++ compiler and standard library
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ${{matrix.packages}}
+      # Only the expected bridge needs C++23. The other bridges stay on C++17.
+      - name: Test C++23 std::expected consumer
+        env:
+          CXX: ${{matrix.cxx}}
+          CXXFLAGS: ${{matrix.flags}} -Werror -Wall -Wpedantic
+          CXXSTDLIB: ${{matrix.stdlib}}
+          RUSTFLAGS: --cfg deny_warnings -Dwarnings ${{matrix.rustflags}}
+        run: cargo run --locked --manifest-path consumer/Cargo.toml --features expected23 --example expected23 --target-dir target/consumer
+
+  expected23-msvc:
+    name: std::expected (MSVC c++latest)
+    needs: pre_ci
+    if: needs.pre_ci.outputs.continue
+    runs-on: windows-2022
+    timeout-minutes: 45
+    steps:
+      - name: Enable symlinks (windows)
+        run: git config --global core.symlinks true
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: stable-x86_64-pc-windows-msvc
+      - name: Test std::expected consumer with /std:c++latest
+        env:
+          CXXFLAGS: /EHsc /WX
+          RUSTFLAGS: --cfg deny_warnings -Dwarnings
+        run: cargo run --locked --manifest-path consumer/Cargo.toml --features expected23 --example expected23 --target-dir target/consumer
 
   optional-reference:
     name: Optional reference (${{matrix.std}})
@@ -174,6 +233,14 @@ jobs:
           clang++-23 -std=c++26 -stdlib=libc++ -shared -fPIC consumer/optional-ref/ref.cc -o liboptref.so
           rustc --edition 2024 consumer/optional-ref/main.rs -L native=. -l dylib=optref -o optref-test
           LD_LIBRARY_PATH=. ./optref-test
+      - name: Test generated reference bridge with libc++
+        if: matrix.std == 'c++26'
+        env:
+          CXX: clang++-23
+          CXXFLAGS: -stdlib=libc++
+          CXXSTDLIB: c++
+          RUSTFLAGS: -Clinker=clang++-23 -Clink-arg=-stdlib=libc++
+        run: cargo run --locked --manifest-path consumer/Cargo.toml --features optional-ref26 --example optional-ref26 --target-dir target/consumer
 
   wasi:
     name: WebAssembly

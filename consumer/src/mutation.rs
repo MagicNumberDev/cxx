@@ -6,12 +6,15 @@ type Slots = CxxVector<CxxOptional<ffi::Ticket>>;
 
 struct Session {
     slots: RefCell<UniquePtr<Slots, ffi::Ticket>>,
-    callbacks: Cell<usize>,
+    rejections: Cell<usize>,
 }
 
 fn try_edit(session: &Session) -> bool {
-    session.callbacks.set(session.callbacks.get() + 1);
-    session.slots.try_borrow_mut().is_ok()
+    if session.slots.try_borrow_mut().is_ok() {
+        return true;
+    }
+    session.rejections.set(session.rejections.get() + 1);
+    false
 }
 
 #[cxx::bridge(namespace = "mutation")]
@@ -54,7 +57,7 @@ pub fn exercise() {
     assert_eq!(ffi::drops(), drops + 2);
     let session = Session {
         slots: RefCell::new(ffi::make_slots(false).unwrap()),
-        callbacks: Cell::new(0),
+        rejections: Cell::new(0),
     };
     let mut owner = session.slots.borrow_mut();
     let moves = ffi::moves();
@@ -75,18 +78,39 @@ pub fn exercise() {
         assert_eq!(ids(&owner), [Some(1), None, Some(3)]);
     }
     ffi::update_first(owner.pin_mut(), 4).unwrap();
-    assert!(ffi::replace(owner.pin_mut(), &session, -1).is_err());
+    assert_eq!(ids(&owner), [Some(4), None, Some(3)]);
+    assert_eq!(ffi::drops(), drops + 2);
+
+    // Only the failed candidate's resource is destroyed. The old slot stays put.
+    let err = ffi::replace(owner.pin_mut(), &session, -1).unwrap_err();
+    assert_eq!(err.what(), "ticket construction failed");
+    assert_eq!(session.rejections.get(), 1);
     assert_eq!(ids(&owner), [Some(4), None, Some(3)]);
     assert_eq!(ffi::live(), 2);
+    assert_eq!(ffi::drops(), drops + 3);
+    assert_eq!(ffi::moves(), moves + 2);
+    drop(owner);
+    assert!(try_edit(&session));
+
+    let mut owner = session.slots.borrow_mut();
     ffi::replace(owner.pin_mut(), &session, 5).unwrap();
-    assert_eq!(session.callbacks.get(), 2);
+    assert_eq!(session.rejections.get(), 2);
     assert_eq!(ids(&owner), [Some(5), None, Some(3)]);
+    assert_eq!(ffi::live(), 2);
+    assert_eq!(ffi::drops(), drops + 4);
+    assert_eq!(ffi::moves(), moves + 3);
+    drop(owner);
+    assert!(try_edit(&session));
+    assert_eq!(session.rejections.get(), 2);
+
+    let mut owner = session.slots.borrow_mut();
     ffi::clear_first(owner.pin_mut()).unwrap();
+    assert_eq!(ffi::drops(), drops + 5);
     ffi::clear_first(owner.pin_mut()).unwrap();
+    assert_eq!(ffi::drops(), drops + 5);
     assert_eq!(ffi::live(), 1);
     assert_eq!(ids(&owner), [None, None, Some(3)]);
     drop(owner);
-    assert!(try_edit(&session));
     drop(session);
     assert_eq!(ffi::live(), 0);
     assert_eq!(ffi::drops(), drops + 6);

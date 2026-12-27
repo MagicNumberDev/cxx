@@ -726,3 +726,64 @@ as a separate bridge argument, e.g. `CxxVariant<i32, i32, CxxString>`.
 Outside a bridge the Rust type uses one tuple of alternatives. `index()`
 returns `None` for a valueless variant. An inactive projection returns `None`.
 Only variants require C++17 among these native record types.
+
+### Reading sequences
+
+Borrow `&CxxDeque<T>` or `&CxxList<T>` from C++, or pass `&VecDeque<T>` or
+`&LinkedList<T>` from Rust. In both directions the generated `for_each`
+visits all elements in one pass, O(n) excluding the callback's own work.
+C++ callbacks must be `noexcept`.
+
+Both deques support O(1) `get(i)`. For a valid index in `CxxList`, the C++
+shim advances `i` steps from `begin()`. For Rust `LinkedList`, the bridge
+calls `iter().nth(i)`. Both list lookups cost O(i). Use `for_each` to
+traverse either list. Calling `get(i)` in a loop over all indices costs O(n²).
+
+## Moving Rust `Arc` and `Weak` handles
+
+Pass `Arc<T>` and `Weak<T>` by value as `rust::Arc<T>` and `rust::Weak<T>`
+for `T: Send + Sync + 'static`. Moving either C++ handle transfers its count
+and clears the source. Never pass a moved-from `rust::Arc` back to Rust.
+Rust's `into_arc` panics with `moved-from rust::Arc`.
+
+```cpp
+// This counterexample returns a handle with no strong reference.
+rust::Arc<Item> bad_return(rust::Arc<Item> source) {
+  auto destination = std::move(source);
+  return source;  // Wrong. The correct statement is `return destination;`.
+}
+```
+
+Passing a moved-from `rust::Weak` back to Rust is valid. `into_weak` returns
+`Weak::new()`, so `upgrade()` returns `None` even if a strong owner is still
+alive. Return the destination to preserve the original weak reference.
+
+## Business results and C++ exceptions
+
+Use `Result<T, E>` for a Rust business result passed by value as
+`rust::Result<T, E>`. In `Result<Result<T, E>>` the outer `Result` carries
+C++ exceptions and the inner `Result` carries the business outcome.
+
+Borrow a native `std::expected<T, E>` as `&CxxExpected<T, E>`. In addition
+to the C++ requirements, the bridge needs two addressable C++ object types
+without borrowed lifetimes. `T` and `E` may be the same type. Borrowing
+requires neither copying nor moving either object.
+
+C++23 supports `std::expected<void, E>`, but success has no object to borrow.
+The bridge therefore does not support `CxxExpected<void, E>` and rejects
+`CxxExpected<(), E>`. For this case, expose a C++ shim that reports success
+and borrows the error only on failure.
+
+`has_value()` identifies the active branch. `as_ref()` returns
+`Result<&T, &E>` by borrowing only that branch, without calling the throwing
+`value()`. Keep the container and active object alive at stable addresses
+throughout the borrow. C++ aliases and callbacks must not switch branches,
+replace the object or perform conflicting writes.
+
+`CxxExpected` requires C++23 and a standard library providing
+`__cpp_lib_expected >= 202202L` in `<expected>`. Under C++17 the generated
+code reports the following diagnostic.
+
+```text
+CxxExpected requires C++23 and __cpp_lib_expected >= 202202L
+```

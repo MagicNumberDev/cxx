@@ -20,6 +20,10 @@ mod ffi {
         fn more(s: &Store) -> &CxxVector<CxxOptional<i32>>;
         #[cxx_name = "pointers"]
         fn handles(s: &Store) -> &CxxVector<SharedPtr<i32>>;
+        #[cxx_name = "pair_array_list"]
+        fn imported_pair_array_list(
+            s: &Store,
+        ) -> &CxxList<CxxPair<i32, CxxArray<u16, 3>>>;
         #[cxx_name = "item_of"]
         fn element_of(row: &Record) -> &Element;
         fn value(row: &Record) -> i32;
@@ -30,6 +34,12 @@ mod ffi {
     impl CxxVector<CxxOptional<i32>> {}
     #[cxx_reuse(composition_owner::ffi)]
     impl CxxVector<SharedPtr<i32>> {}
+    #[cxx_reuse(composition_owner::ffi)]
+    impl CxxList<CxxPair<i32, CxxArray<u16, 3>>> {}
+    #[cxx_reuse(composition_owner::ffi)]
+    impl CxxPair<i32, CxxArray<u16, 3>> {}
+    #[cxx_reuse(composition_owner::ffi)]
+    impl CxxArray<u16, 3> {}
 }
 
 pub fn exercise() {
@@ -65,4 +75,51 @@ pub fn exercise() {
     assert!(std::ptr::eq(handles, owner::pointers(&s)));
     assert!(handles.get(0).unwrap().is_null());
     assert_eq!(handles.get(1).unwrap().as_ref(), Some(&31));
+
+    let owner_pairs = owner::pair_array_list(&s);
+    let pairs = ffi::imported_pair_array_list(&s);
+    assert!(std::ptr::eq(pairs, owner_pairs));
+
+    let mut owner_rows = Vec::new();
+    owner_pairs.for_each(|pair| {
+        let array = pair.second();
+        let mut cells = Vec::new();
+        for index in 0..array.len() {
+            cells.push(*array.get(index).unwrap());
+        }
+        owner_rows.push((*pair.first(), cells));
+    });
+    let mut imported_rows = Vec::new();
+    pairs.for_each(|pair| {
+        let array = pair.second();
+        let mut cells = Vec::new();
+        for index in 0..array.len() {
+            cells.push(*array.get(index).unwrap());
+        }
+        imported_rows.push((*pair.first(), cells));
+    });
+    assert_eq!(imported_rows, owner_rows);
+    assert_eq!(
+        imported_rows,
+        vec![(29, vec![4, 19, 60000]), (-37, vec![0, 65535, 513])]
+    );
+
+    let pair = pairs.get(1).unwrap();
+    let owner_pair = owner_pairs.get(1).unwrap();
+    assert!(std::ptr::eq(pair, owner_pair));
+    assert_eq!(*pair.first(), *owner_pair.first());
+    let array = pair.second();
+    let owner_array = owner_pair.second();
+    assert!(std::ptr::eq(array, owner_array));
+    assert_eq!(array.len(), 3);
+    for index in 0..array.len() {
+        assert_eq!(array.get(index), owner_array.get(index));
+        assert!(std::ptr::eq(
+            array.get(index).unwrap(),
+            owner_array.get(index).unwrap()
+        ));
+    }
+    assert_eq!(array.get(2), Some(&513));
+    assert!(array.get(3).is_none());
+    assert!(pairs.get(2).is_none());
 }

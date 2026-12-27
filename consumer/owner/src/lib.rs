@@ -16,6 +16,9 @@ pub mod ffi {
         fn item_of(row: &Row) -> &Item;
         fn numbers(s: &Store) -> &CxxVector<CxxOptional<i32>>;
         fn pointers(s: &Store) -> &CxxVector<SharedPtr<i32>>;
+        fn pair_array_list(
+            s: &Store,
+        ) -> &CxxList<CxxPair<i32, CxxArray<u16, 3>>>;
     }
     impl CxxMap<i32, i32> {}
 }

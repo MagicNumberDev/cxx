@@ -9,6 +9,10 @@ mod ffi {
         fn bytes(v: Option<Vec<u8>>) -> Option<Vec<u8>>;
         fn text(v: Option<String>) -> Result<Option<String>>;
         fn owned(v: Option<Box<Probe>>, fail: bool) -> Result<Option<Box<Probe>>>;
+        fn nested_owned(
+            v: Option<Option<Box<Probe>>>,
+            fail: bool,
+        ) -> Result<Option<Option<Box<Probe>>>>;
         fn owner(v: Option<UniquePtr<CxxU16String>>) -> Option<UniquePtr<CxxU16String>>;
         fn native() -> &'static CxxOptional<i32>;
     }
@@ -17,6 +21,7 @@ mod ffi {
         fn rust_nested(v: Option<Option<i32>>) -> Option<Option<i32>>;
         fn rust_text(v: Option<String>) -> Result<Option<String>>;
         fn rust_owned(v: Option<Box<Probe>>) -> Option<Box<Probe>>;
+        fn rust_nested_owned(v: Option<Option<Box<Probe>>>) -> Option<Option<Box<Probe>>>;
     }
 }
 
@@ -37,6 +42,9 @@ fn rust_text(v: Option<String>) -> Result<Option<String>, &'static str> {
     Ok(v)
 }
 fn rust_owned(v: Option<Box<Probe>>) -> Option<Box<Probe>> {
+    v
+}
+fn rust_nested_owned(v: Option<Option<Box<Probe>>>) -> Option<Option<Box<Probe>>> {
     v
 }
 
@@ -67,4 +75,10 @@ pub fn exercise() {
     assert_eq!(DROPS.load(Ordering::SeqCst), 1);
     assert!(ffi::owned(Some(Box::new(Probe)), true).is_err());
     assert_eq!(DROPS.load(Ordering::SeqCst), 2);
+    assert!(ffi::nested_owned(Some(Some(Box::new(Probe))), true).is_err());
+    assert_eq!(DROPS.load(Ordering::SeqCst), 3);
+    assert!(ffi::nested_owned(Some(None), true).is_err());
+    assert_eq!(DROPS.load(Ordering::SeqCst), 3);
+    assert!(ffi::nested_owned(None, true).is_err());
+    assert_eq!(DROPS.load(Ordering::SeqCst), 3);
 }

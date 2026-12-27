@@ -11,6 +11,12 @@ publish = false
 [features]
 unicode20 = ["cxx/c++20"]
 optional-ref26 = ["cxx/c++20"]
+expected23 = []
+
+[[example]]
+name = "expected23"
+path = "expected/generated.rs"
+required-features = ["expected23"]
 
 [[example]]
 name = "optional-ref26"

@@ -16,6 +16,11 @@ way a downstream crate would. It is not a member of the workspace.
 | `src/window.rs`, `include/demo/window.hpp` | A downstream container used as both a parent and a child, with an immovable leaf. |
 | `src/events.rs`, `include/demo/events.hpp` | Borrow two binary views during a reentrant callback. Only a copied snapshot survives delivery. |
 | `include/demo/types.hpp`, `src/demo.cc` | Native types, factories and implementations. |
+| `src/arc.rs`, `include/demo/arc.hpp` | Strong and weak counts, moves, upgrades and exception cleanup. |
+| `src/sequences.rs`, `include/demo/sequences.hpp` | Borrowed deques and linked lists in both directions, including nested sequences. |
+| `src/outcome.rs` | Rust `Result<T, E>` values and a separate outer `Result` for exceptions. |
+| `src/mixed.rs` | Reentry and cleanup of a C++ deque of variants or a Rust `Box` across a throwing call. |
+| `expected/generated.rs` | Separate C++23 example for borrowing the value or error of `std::expected`. |
 | `optional-ref/` | Standalone C++26 reference specialization probe, separate from the C++17 build. |
 
 `templates.rs` also contains the O2a sample: `#[cxx_instance(optional<StableNode>)] type Opt` borrows a `std::optional` owned by `OptionalStore` through a named template instance. `StableNode` deletes copy and move; reads compare the container and element addresses, check that no construction or copy happened, and pass the same container back to C++. `get_node` is the safe projection over the private pointer helper; its lifetime is tied to the borrow of the optional, and resetting the store while a projection is alive is rejected by the borrow checker (`tests/ui/optional_*`). The O1 codec paths remain the by-value comparison.
@@ -29,6 +34,39 @@ Run it from the repository root:
 ```sh
 cargo run --locked --manifest-path consumer/Cargo.toml --target-dir target/consumer
 ```
+
+## Reading sequences and returning handles
+
+Use `for_each` for a single O(n) pass in either direction. The small indexed
+checks in the sequence examples compare addresses and test bounds. Avoid an
+index loop over `CxxList` or Rust `LinkedList`. Each `get(i)` starts at the
+front and costs O(i), using `iter().nth(i)` on the Rust side. A full indexed
+traversal costs O(n²). Both deque types support O(1) indexing.
+
+`cpp_roundtrip_arc` returns the destination of the move. Returning the
+moved-from `rust::Arc` source would make Rust's `into_arc` panic.
+`cpp_moved_weak` deliberately returns a moved-from `rust::Weak`. Rust's
+`into_weak` returns `Weak::new()` and `upgrade()` yields `None` even while the
+original strong owner is alive.
+
+## C++23 expected example
+
+The default C++17 consumer uses Rust `Result<T, E>` for business outcomes.
+The separate `expected23` example requires C++23 and a standard library with
+`__cpp_lib_expected >= 202202L`. Run it from the repository root.
+
+```sh
+cargo run --locked --manifest-path consumer/Cargo.toml --features expected23 --example expected23
+```
+
+`expected/generated.rs` compares the address returned by `as_ref()` with the
+active C++ object's address, even when both branches have the same type.
+Keep that object alive and the branch unchanged until the borrow ends. The
+bridge requires two addressable object types. C++ `std::expected<void, E>`
+has no value object on success, so `CxxExpected<(), E>` is unsupported.
+
+Using `CxxExpected` in a C++17 bridge triggers the diagnostic
+`CxxExpected requires C++23 and __cpp_lib_expected >= 202202L`.
 
 ## Ownership and invalidation
 
@@ -57,9 +95,12 @@ run the generated bridge separately from the handwritten probe above.
 cargo run --locked --manifest-path consumer/Cargo.toml --features optional-ref26 --example optional-ref26
 ```
 
-`generated.rs` exercises both directions, including a throwing call. The C ABI
-uses nullable pointers. C++ constructs and inspects the real optional references.
-An engaged `const std::optional<T&>` still permits mutation of `T`.
+`optional-ref/generated.rs` exercises both directions, including a throwing
+call. In `optional-ref/generated.hpp`, `rebind` saves a const copy of `v`
+then assigns `v = other`. That assignment changes the binding of `v`.
+`++*copy` still updates the original target when the copy is engaged.
+The bridge passes nullable pointers and C++ constructs and inspects native
+optional references. This makes no assumption about the standard library ABI.
 
 ## Pinning a revision
 
@@ -133,8 +174,10 @@ outer `unique_ptr`.
 All changes needed for this container are in the consumer header, bridge,
 build inputs and test entry point. Its concrete instances use the existing
 template identity and borrow rules. New native operations still need their
-own safety contracts. For example, `#[cxx_reserve]` requires nonthrowing
-relocation and a caller that can exclude aliases, reentry and pinned elements.
+own safety contracts. For `#[cxx_reserve]`, the bridge requires C++ exceptions
+and checks `std::is_nothrow_move_constructible<T>::value` for the vector
+element `T`. Exclude aliases and reentry throughout reallocation. No pin or
+other invariant may require an element to stay at its old address.
 
 `src/text.rs` exercises the native strings and views under C++17. Use
 `cargo run --locked --manifest-path consumer/Cargo.toml --features unicode20`

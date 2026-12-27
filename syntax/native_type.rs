@@ -1,6 +1,7 @@
 //! Closed C++ type expressions shared by the two generators. Source spans,
 //! Rust aliases, ownership and available operations are deliberately separate.
 
+use crate::syntax::application::Constructor;
 use crate::syntax::atom::Atom::{self, *};
 use crate::syntax::atom::CharKind;
 use crate::syntax::resolve::TypeNames;
@@ -64,20 +65,8 @@ impl NativeType {
     }
 
     pub fn constructor(name: &Ident) -> Option<Self> {
-        if let Some((kind, _)) = crate::syntax::application::Kind::parse(name, 0)
-            && kind.native()
-        {
-            return Some(Self::builtin(kind.cpp().trim_start_matches("::")));
-        }
-        Some(Self::builtin(match name.to_string().as_str() {
-            "UniquePtr" => "std::unique_ptr",
-            "SharedPtr" => "std::shared_ptr",
-            "WeakPtr" => "std::weak_ptr",
-            "CxxVector" => "std::vector",
-            "CxxOptional" => "std::optional",
-            "CxxBasicString" => "std::basic_string",
-            _ => return None,
-        }))
+        let path = Constructor::from_name(name)?.native_cpp()?;
+        Some(Self::builtin(path.trim_start_matches("::")))
     }
 
     pub fn push(&mut self, child: Self) -> Result<(), &'static str> {
@@ -105,9 +94,8 @@ impl NativeType {
                     Some(Self::named(types.resolutions.get(id)?.name))
                 }
             }
-            Type::Apply(a) if a.kind != crate::syntax::application::Kind::Option => {
-                Self::ordered(a, types)?.ok()
-            }
+            Type::Apply(a) => Self::ordered(a, types)?.ok(),
+            Type::Void(_) => Some(Self::builtin("rust::Unit")),
             Type::NativeRef(r) => {
                 let mut target = Self::resolve(&r.inner, types)?;
                 if target.reference.is_some() {
@@ -123,8 +111,12 @@ impl NativeType {
                 }
                 Some(target)
             }
-            Type::RustBox(t) => {
-                let mut node = Self::builtin("rust::Box");
+            Type::RustBox(t) | Type::RustVec(t) => {
+                let mut node = Self::builtin(if matches!(ty, Type::RustBox(_)) {
+                    "rust::Box"
+                } else {
+                    "rust::Vec"
+                });
                 node.push(Self::resolve(&t.inner, types)?).ok()?;
                 Some(node)
             }
@@ -210,6 +202,28 @@ impl Type {
             | Self::CxxOptional(t) => Some(t),
             _ => None,
         }
+    }
+
+    pub(crate) fn constructor(&self) -> Option<Constructor> {
+        if let Some(ty) = self.native_constructor() {
+            return ty.constructor();
+        }
+        match self {
+            Self::RustBox(_) => Some(Constructor::RustBox),
+            Self::RustVec(_) => Some(Constructor::RustVec),
+            Self::Apply(a) => Some(Constructor::Application(a.kind)),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn is_atom(&self) -> bool {
+        matches!(self, Type::Ident(ident) if Atom::from(&ident.rust).is_some())
+    }
+}
+
+impl Ty1 {
+    pub(crate) fn constructor(&self) -> Option<Constructor> {
+        Constructor::from_name(&self.name)
     }
 }
 

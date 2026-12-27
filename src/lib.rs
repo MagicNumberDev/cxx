@@ -448,7 +448,10 @@ mod native_string;
 mod opaque;
 pub mod optional;
 mod result;
+#[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
+mod rust_arc;
 mod rust_option;
+mod rust_result;
 mod rust_slice;
 mod rust_str;
 mod rust_string;
@@ -474,7 +477,8 @@ pub use crate::cxx_vector::CxxVector;
 pub use crate::exception::Exception;
 pub use crate::extern_type::{ExternType, kind};
 pub use crate::native_container::{
-    CxxArray, CxxMap, CxxPair, CxxSet, CxxTuple, CxxUnorderedMap, CxxUnorderedSet, CxxVariant,
+    CxxArray, CxxDeque, CxxExpected, CxxList, CxxMap, CxxPair, CxxSet, CxxTuple, CxxUnorderedMap,
+    CxxUnorderedSet, CxxVariant,
 };
 pub use crate::native_ref::{CxxMut, CxxRef};
 pub use crate::native_string::*;
@@ -516,7 +520,10 @@ pub mod private {
     pub use crate::opaque::Opaque;
     #[cfg(feature = "alloc")]
     pub use crate::result::{Result, r#try};
+    #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
+    pub use crate::rust_arc::RustArc;
     pub use crate::rust_option::RustOption;
+    pub use crate::rust_result::RustResult;
     pub use crate::rust_slice::RustSlice;
     pub use crate::rust_str::RustStr;
     #[cfg(feature = "alloc")]

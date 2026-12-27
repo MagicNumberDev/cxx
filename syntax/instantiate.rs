@@ -1,8 +1,10 @@
+use crate::syntax::application::Constructor;
 use crate::syntax::native_type::NativeType;
 use crate::syntax::resolve::TypeNames;
+use crate::syntax::set::UnorderedSet;
 use crate::syntax::types::Types;
 use crate::syntax::{Api, PointerMode, Symbol, Ty1, Type, mangle};
-use proc_macro2::Span;
+use proc_macro2::{Ident, Span};
 use std::hash::{Hash, Hasher};
 
 #[derive(PartialEq, Eq, Hash)]
@@ -39,7 +41,9 @@ impl<'a> ImplKey<'a> {
         }
         if inner.is_native_container() || matches!(self, ImplKey::PointerRead(_)) {
             if let ImplKey::UniquePtr(key) = self
-                && key.outer.native_constructor().unwrap().pointer == PointerMode::Default
+                && key
+                    .outer
+                    .uses_builtin_owner_abi(|id| types.instance_index.contains_key(id))
             {
                 // Upstream vector owners and precompiled optional operations.
                 return false;
@@ -94,8 +98,6 @@ pub(crate) struct NamedImplKey<'a> {
 /// Resolve this once for every occurrence, including arguments, fields and
 /// callbacks. Type tokens and operation impls must name exactly the same tag.
 pub(crate) fn assign_pointer_markers(apis: &mut [Api]) {
-    use crate::syntax::set::UnorderedSet;
-    use proc_macro2::Ident;
     let mut instances = UnorderedSet::new();
     for api in &*apis {
         match api {
@@ -108,6 +110,22 @@ pub(crate) fn assign_pointer_markers(apis: &mut [Api]) {
             _ => {}
         }
     }
+    fn pointer_mode(ty: &Ty1, instances: &UnorderedSet<Ident>, nested: bool) -> PointerMode {
+        if nested {
+            return PointerMode::Borrowed;
+        }
+        if ty
+            .constructor()
+            .is_some_and(Constructor::adopts_builtin_owner)
+            && ty.inner.has_builtin_owner(|id| instances.contains(id))
+        {
+            PointerMode::Default
+        } else if ty.inner.is_native_container() {
+            PointerMode::Tagged
+        } else {
+            PointerMode::Default
+        }
+    }
     fn mark(ty: &mut Type, instances: &UnorderedSet<Ident>, nested: bool) {
         let native = ty.is_native_container() || matches!(ty, Type::NativeRef(_));
         let child = match ty {
@@ -117,28 +135,8 @@ pub(crate) fn assign_pointer_markers(apis: &mut [Api]) {
                 }
                 return;
             }
-            // A member of another native object is only projected. Its
-            // C++ owner is responsible for the lifetime of the handle.
-            Type::UniquePtr(t) | Type::SharedPtr(t) | Type::WeakPtr(t) if nested => {
-                t.pointer = PointerMode::Borrowed;
-                &mut t.inner
-            }
-            Type::UniquePtr(t) => {
-                // Output adapters for pre-existing specializations only.
-                t.pointer = match &t.inner {
-                    Type::CxxVector(v) if matches!(&v.inner, Type::Ident(i) if !instances.contains(&i.rust)) => {
-                        PointerMode::Default
-                    }
-                    Type::CxxOptional(o) if o.inner.is_atom() => PointerMode::Default,
-                    target if target.is_native_container() => PointerMode::Tagged,
-                    _ => PointerMode::Default,
-                };
-                &mut t.inner
-            }
-            Type::SharedPtr(t) | Type::WeakPtr(t) => {
-                if t.inner.is_native_container() {
-                    t.pointer = PointerMode::Tagged;
-                }
+            Type::UniquePtr(t) | Type::SharedPtr(t) | Type::WeakPtr(t) => {
+                t.pointer = pointer_mode(t, instances, nested);
                 &mut t.inner
             }
             Type::CxxVector(t) | Type::CxxOptional(t) | Type::RustBox(t) | Type::RustVec(t) => {
@@ -165,16 +163,75 @@ pub(crate) fn assign_pointer_markers(apis: &mut [Api]) {
             mark(ret, instances, false);
         }
     }
+    // A shared borrow of an extension pointer needs only a projection. If
+    // this bridge also owns the very same handle, keep its Rust type usable
+    // at both sites (e.g. pass a factory result back by reference).
+    struct Uses<'a> {
+        owners: UnorderedSet<&'a Ty1>,
+        borrows: Vec<&'a mut Ty1>,
+    }
+    impl<'a> Uses<'a> {
+        fn collect(&mut self, ty: &'a mut Type) {
+            match ty {
+                Type::Apply(a) if a.kind.value() => {
+                    for arg in &mut a.args {
+                        self.collect(arg);
+                    }
+                }
+                Type::Fn(sig) => self.signature(sig),
+                Type::Ref(r) => {
+                    if r.mutable {
+                        self.collect(&mut r.inner);
+                    } else if let Some(ptr) = r.inner.smart_pointer_mut()
+                        && ptr.pointer == PointerMode::Tagged
+                    {
+                        self.borrows.push(ptr);
+                    }
+                }
+                Type::UniquePtr(ptr) | Type::SharedPtr(ptr) | Type::WeakPtr(ptr)
+                    if ptr.pointer == PointerMode::Tagged =>
+                {
+                    self.owners.insert(ptr);
+                }
+                _ => {}
+            }
+        }
+
+        fn signature(&mut self, sig: &'a mut crate::syntax::Signature) {
+            for arg in &mut sig.args {
+                self.collect(&mut arg.ty);
+            }
+            if let Some(ret) = &mut sig.ret {
+                self.collect(ret);
+            }
+        }
+    }
+    let mut uses = Uses {
+        owners: UnorderedSet::new(),
+        borrows: Vec::new(),
+    };
     for api in apis {
         match api {
             Api::Struct(s) => {
                 for v in &mut s.fields {
                     mark(&mut v.ty, &instances, false);
+                    uses.collect(&mut v.ty);
                 }
             }
-            Api::CxxFunction(f) | Api::RustFunction(f) => signature(&mut f.sig, &instances),
-            Api::Impl(i) => mark(&mut i.ty, &instances, false),
+            Api::CxxFunction(f) | Api::RustFunction(f) => {
+                signature(&mut f.sig, &instances);
+                uses.signature(&mut f.sig);
+            }
+            Api::Impl(i) => {
+                mark(&mut i.ty, &instances, false);
+                uses.collect(&mut i.ty);
+            }
             _ => {}
+        }
+    }
+    for ptr in uses.borrows {
+        if !uses.owners.contains(&*ptr) {
+            ptr.pointer = PointerMode::Borrowed;
         }
     }
 }
@@ -221,10 +278,49 @@ impl Ty1 {
 }
 
 impl Type {
-    // This is the one nested shape supported by the upstream ABI. It
-    // requests the original vector operations, including pointer ownership.
+    // Whether this native constructor has an owner ABI supplied by the
+    // upstream runtime instead of a bridge-generated tagged implementation.
+    pub(crate) fn has_builtin_owner(&self, is_instance: impl Fn(&Ident) -> bool) -> bool {
+        let Some(constructor) = self.constructor() else {
+            return false;
+        };
+        let Some(owner) = constructor.builtin_owner() else {
+            return false;
+        };
+        let Some(inner) = constructor.inner(self) else {
+            return false;
+        };
+        owner.applies(inner, is_instance)
+    }
+
+    pub(crate) fn uses_builtin_owner_abi(&self, is_instance: impl Fn(&Ident) -> bool) -> bool {
+        self.native_constructor().is_some_and(|ptr| {
+            ptr.pointer == PointerMode::Default
+                && ptr
+                    .constructor()
+                    .is_some_and(Constructor::adopts_builtin_owner)
+                && ptr.inner.has_builtin_owner(is_instance)
+        })
+    }
+
     pub(crate) fn uses_legacy_vector_owner(&self) -> bool {
-        matches!(self, Type::UniquePtr(p) if p.pointer == PointerMode::Default && matches!(p.inner, Type::CxxVector(_)))
+        self.native_constructor().is_some_and(|ptr| {
+            ptr.pointer == PointerMode::Default
+                && ptr
+                    .constructor()
+                    .is_some_and(Constructor::adopts_builtin_owner)
+                && ptr
+                    .inner
+                    .constructor()
+                    .is_some_and(Constructor::has_legacy_vector_ops)
+        })
+    }
+
+    fn smart_pointer_mut(&mut self) -> Option<&mut Ty1> {
+        match self {
+            Type::UniquePtr(t) | Type::SharedPtr(t) | Type::WeakPtr(t) => Some(t),
+            _ => None,
+        }
     }
 
     pub(crate) fn leaf(&self) -> &Self {
@@ -233,10 +329,6 @@ impl Type {
             ty = &t.inner;
         }
         ty
-    }
-
-    pub(crate) fn is_atom(&self) -> bool {
-        matches!(self, Type::Ident(ident) if crate::syntax::Atom::from(&ident.rust).is_some())
     }
 
     pub(crate) fn impl_key(&self, types: &TypeNames) -> Option<ImplKey> {
@@ -278,12 +370,10 @@ impl Type {
             Type::WeakPtr(ty) => Some(ImplKey::WeakPtr(NamedImplKey::new(self, ty, types)?)),
             Type::CxxVector(ty) => {
                 let key = NamedImplKey::new(self, ty, types)?;
-                if ty.inner.is_native_container()
-                    || matches!(&ty.inner, Type::Ident(id) if types.instance(&id.rust).is_some())
-                {
-                    Some(ImplKey::VectorRead(key))
-                } else {
+                if self.has_builtin_owner(|id| types.instance(id).is_some()) {
                     Some(ImplKey::CxxVector(key))
+                } else {
+                    Some(ImplKey::VectorRead(key))
                 }
             }
             Type::CxxOptional(ty) => {
@@ -312,7 +402,11 @@ impl<'a> NamedImplKey<'a> {
     fn new(outer: &'a Type, ty1: &'a Ty1, types: &TypeNames) -> Option<Self> {
         let inner = &ty1.inner;
         let identity = NativeType::resolve(inner, types)?;
-        let symbol = if inner.is_native_container() && !matches!(outer, Type::UniquePtr(_)) {
+        let symbol = if inner.is_native_container()
+            && !outer
+                .constructor()
+                .is_some_and(Constructor::adopts_builtin_owner)
+        {
             mangle::instance(&identity)
         } else {
             mangle::typename(inner, types)?

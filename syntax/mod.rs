@@ -181,7 +181,6 @@ pub(crate) struct TypeAlias {
     pub generics: Lifetimes,
     #[cfg_attr(not(proc_macro), expect(dead_code))]
     pub eq_token: Token![=],
-    #[cfg_attr(not(proc_macro), expect(dead_code))]
     pub ty: RustType,
     #[cfg_attr(not(proc_macro), expect(dead_code))]
     pub semi_token: Token![;],

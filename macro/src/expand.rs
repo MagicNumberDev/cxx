@@ -1,3 +1,4 @@
+use crate::syntax::application::Kind;
 use crate::syntax::atom::Atom::*;
 use crate::syntax::attrs::{self, OtherAttrs};
 use crate::syntax::cfg::{CfgExpr, ComputedCfg};
@@ -22,7 +23,7 @@ use crate::type_id::Crate;
 use crate::{derive, generics};
 use proc_macro2::{Ident, Span, TokenStream};
 use quote::{ToTokens, format_ident, quote, quote_spanned};
-use std::fmt::{self, Display};
+use std::fmt::{self, Display, Write as _};
 use std::mem;
 use syn::{GenericParam, Generics, Lifetime, Result, Token, Visibility, parse_quote};
 
@@ -45,6 +46,17 @@ pub(crate) fn bridge(mut ffi: Module) -> Result<TokenStream> {
     let trusted = ffi.unsafety.is_some();
     let namespace = &ffi.namespace;
     let ref mut apis = syntax::parse_items(errors, content, trusted, namespace);
+    // Gate both the shim and any impls collected from its signature on the
+    // bridge target, which may differ from the proc macro host.
+    for api in apis.iter_mut() {
+        if let Api::CxxFunction(efn) | Api::RustFunction(efn) = api
+            && needs_pointer_atomics(efn)
+        {
+            let attr = parse_quote!(#[cfg(target_has_atomic = "ptr")]);
+            efn.cfg.merge_and(syntax::cfg::parse_attribute(&attr)?);
+            efn.attrs.cfg.push(attr);
+        }
+    }
     let ref types = Types::collect(errors, apis);
     errors.propagate()?;
 
@@ -52,10 +64,115 @@ pub(crate) fn bridge(mut ffi: Module) -> Result<TokenStream> {
     check::typecheck(errors, apis, types, generator);
     errors.propagate()?;
 
-    Ok(expand(ffi, doc, attrs, apis, types))
+    expand(ffi, doc, attrs, apis, types)
 }
 
-fn expand(ffi: Module, doc: Doc, attrs: OtherAttrs, apis: &[Api], types: &Types) -> TokenStream {
+fn needs_pointer_atomics(sig: &Signature) -> bool {
+    fn contains_arc(ty: &Type) -> bool {
+        match ty {
+            Type::Apply(a) => {
+                matches!(a.kind, Kind::Arc | Kind::Weak) || a.args.iter().any(contains_arc)
+            }
+            Type::Fn(callback) => needs_pointer_atomics(callback),
+            _ => false,
+        }
+    }
+
+    sig.args.iter().any(|arg| contains_arc(&arg.ty)) || sig.ret.as_ref().is_some_and(contains_arc)
+}
+
+struct MarkerRegistry {
+    seen: Vec<(Ident, &'static str, String)>,
+}
+
+impl MarkerRegistry {
+    fn new() -> Self {
+        MarkerRegistry { seen: Vec::new() }
+    }
+
+    fn claim(
+        &mut self,
+        marker: &Ident,
+        operation: &'static str,
+        identity: &NativeType,
+        span: Span,
+    ) -> Result<bool> {
+        let name = marker.to_string();
+        let identity = identity.to_fully_qualified();
+        if let Some((_, previous_operation, previous_identity)) =
+            self.seen.iter().find(|(seen, _, _)| seen == &name)
+        {
+            if previous_operation == &operation && previous_identity == &identity {
+                return Ok(false);
+            }
+            return Err(syn::Error::new(
+                span,
+                format!(
+                    "operation marker collision: `{name}` would be generated for both {previous_operation} `{previous_identity}` and {operation} `{identity}`"
+                ),
+            ));
+        }
+        self.seen.push((marker.clone(), operation, identity));
+        Ok(true)
+    }
+}
+
+fn marker_identity(ty: &Type, types: &Types) -> NativeType {
+    NativeType::resolve(ty, &types.type_names())
+        .expect("native operation type must have a resolved identity")
+}
+
+fn encode_marker_identity(out: &mut String, identity: &NativeType) {
+    match identity.reference {
+        None => out.push('r'),
+        Some(lvalue) if lvalue.mutable => out.push('m'),
+        Some(_) => out.push('s'),
+    }
+    out.push('_');
+    write!(out, "{}_", identity.name.len()).unwrap();
+    for segment in &identity.name {
+        write!(out, "{}_", segment.len()).unwrap();
+        for byte in segment.bytes() {
+            write!(out, "{byte:02x}").unwrap();
+        }
+        out.push('_');
+    }
+    match identity.extent {
+        None => out.push('n'),
+        Some(extent) => write!(out, "e{extent}_").unwrap(),
+    }
+    write!(out, "{}_", identity.args.len()).unwrap();
+    for argument in &identity.args {
+        encode_marker_identity(out, argument);
+    }
+}
+
+fn operation_marker_ident(prefix: &str, identity: &NativeType) -> Ident {
+    let mut name = String::from("cxxbridgeOps");
+    name.push_str(prefix);
+    encode_marker_identity(&mut name, identity);
+    Ident::new(&name, Span::call_site())
+}
+
+fn native_read_marker(key: &NamedImplKey, types: &Types) -> Ident {
+    operation_marker_ident("NativeRead_", &marker_identity(key.outer, types))
+}
+
+fn native_lookup_marker(key: &NamedImplKey, types: &Types) -> Ident {
+    operation_marker_ident("NativeLookup_", &marker_identity(key.outer, types))
+}
+
+fn rust_read_marker(key: &NamedImplKey, types: &Types) -> Ident {
+    operation_marker_ident("RustRead_", &marker_identity(key.outer, types))
+}
+
+fn expand(
+    ffi: Module,
+    doc: Doc,
+    attrs: OtherAttrs,
+    apis: &[Api],
+    types: &Types,
+) -> Result<TokenStream> {
     let mut expanded = TokenStream::new();
     let mut hidden = TokenStream::new();
     let mut forbid = TokenStream::new();
@@ -116,6 +233,7 @@ fn expand(ffi: Module, doc: Doc, attrs: OtherAttrs, apis: &[Api], types: &Types)
     {
         expanded.extend(quote! { #[doc(hidden)] pub enum cxxbridgeNativeOps {} });
     }
+    let mut markers = MarkerRegistry::new();
     // A borrowed smart pointer uses a tag even if its only use is an
     // opaque native credential and no read operation is instantiated.
     for (ty, cfg) in &types.all {
@@ -125,6 +243,10 @@ fn expand(ffi: Module, doc: Doc, attrs: OtherAttrs, apis: &[Api], types: &Types)
         {
             let marker = node.standard_marker();
             let cfg = cfg.into_attr();
+            let identity = marker_identity(ty, types);
+            if !markers.claim(&marker, "pointer-read", &identity, node.name.span())? {
+                continue;
+            }
             if let Some(source) = types.imports.get(ty) {
                 expanded.extend(quote! { #cfg #[doc(hidden)] #[allow(unused_imports)] pub use #source::#marker; });
             } else {
@@ -138,6 +260,37 @@ fn expand(ffi: Module, doc: Doc, attrs: OtherAttrs, apis: &[Api], types: &Types)
         if matches!(impl_key, ImplKey::PointerRead(_)) && types.imports.contains_key(key.outer) {
             continue;
         }
+        match impl_key {
+            ImplKey::NativeRead(k) | ImplKey::Lookup(k) if k.outer.native_application() => {
+                let lookup = matches!(impl_key, ImplKey::Lookup(_));
+                let marker = if lookup {
+                    native_lookup_marker(k, types)
+                } else {
+                    native_read_marker(k, types)
+                };
+                let operation = if lookup {
+                    "native-lookup"
+                } else {
+                    "native-read"
+                };
+                let identity = marker_identity(k.outer, types);
+                let fresh = markers.claim(&marker, operation, &identity, k.begin_span)?;
+                if fresh && types.imports.get(k.outer).is_none() {
+                    let cfg = conditional_impl.cfg.into_attr();
+                    expanded.extend(quote! { #cfg #[doc(hidden)] pub enum #marker {} });
+                }
+            }
+            ImplKey::NativeRead(k) if k.outer.rust_container() => {
+                let marker = rust_read_marker(k, types);
+                let identity = marker_identity(k.outer, types);
+                let fresh = markers.claim(&marker, "rust-read", &identity, k.begin_span)?;
+                if fresh && types.imports.get(k.outer).is_none() {
+                    let cfg = conditional_impl.cfg.into_attr();
+                    expanded.extend(quote! { #cfg #[doc(hidden)] pub enum #marker {} });
+                }
+            }
+            _ => {}
+        }
         if !matches!(
             impl_key,
             ImplKey::VectorReserve(_) | ImplKey::PointerRead(_)
@@ -149,13 +302,27 @@ fn expand(ffi: Module, doc: Doc, attrs: OtherAttrs, apis: &[Api], types: &Types)
         {
             let marker = key.outer.native_constructor().unwrap().standard_marker();
             let cfg = conditional_impl.cfg.into_attr();
-            if let Some(source) = types.imports.get(key.outer) {
+            let operation = match impl_key {
+                ImplKey::UniquePtr(_) => "unique-ptr-owner",
+                ImplKey::SharedPtr(_) => "shared-ptr-owner",
+                ImplKey::WeakPtr(_) => "weak-ptr-owner",
+                ImplKey::VectorRead(_) => "vector-read",
+                ImplKey::CxxOptional(_) => "optional-read",
+                _ => "native-operation",
+            };
+            let identity = marker_identity(key.outer, types);
+            if !markers.claim(&marker, operation, &identity, key.begin_span)? {
+                if types.imports.get(key.outer).is_some() {
+                    continue;
+                }
+            } else if let Some(source) = types.imports.get(key.outer) {
                 expanded.extend(quote! {
                     #cfg #[doc(hidden)] #[allow(unused_imports)] pub use #source::#marker;
                 });
                 continue;
+            } else {
+                expanded.extend(quote! { #cfg #[doc(hidden)] pub enum #marker {} });
             }
-            expanded.extend(quote! { #cfg #[doc(hidden)] pub enum #marker {} });
         }
         match impl_key {
             ImplKey::NativeRead(key) | ImplKey::Lookup(key) if key.outer.rust_container() => {
@@ -169,7 +336,7 @@ fn expand(ffi: Module, doc: Doc, attrs: OtherAttrs, apis: &[Api], types: &Types)
             ImplKey::NativeRead(key) => {
                 expanded.extend(expand_native_read(key, conditional_impl, types));
             }
-            ImplKey::Lookup(key) => expanded.extend(expand_lookup(key, conditional_impl)),
+            ImplKey::Lookup(key) => expanded.extend(expand_lookup(key, conditional_impl, types)),
             ImplKey::RustBox(ident) => {
                 hidden.extend(expand_rust_box(ident, types, conditional_impl));
             }
@@ -224,7 +391,7 @@ fn expand(ffi: Module, doc: Doc, attrs: OtherAttrs, apis: &[Api], types: &Types)
     let span = ffi.brace_token.span;
     let expanded = quote_spanned!(span=> {#expanded});
 
-    quote! {
+    Ok(quote! {
         #doc
         #all_attrs
         #[deny(improper_ctypes, improper_ctypes_definitions)]
@@ -240,7 +407,7 @@ fn expand(ffi: Module, doc: Doc, attrs: OtherAttrs, apis: &[Api], types: &Types)
             clippy::use_self,
         )]
         #vis #mod_token #ident #expanded
-    }
+    })
 }
 
 fn expand_struct(strct: &Struct) -> TokenStream {
@@ -2507,10 +2674,11 @@ fn expand_rust_container(
     let ty = key.outer;
     let Type::Apply(a) = ty else { unreachable!() };
     let cfg = conditional.cfg.into_attr();
+    let marker = rust_read_marker(key, types);
     if let Some(provider) = types.imports.get(ty) {
         return quote! {
             #cfg const _: () = {
-                fn check<T: ::cxx::private::RustRead<#provider::cxxbridgeNativeOps>>() {}
+                fn check<T: ::cxx::private::RustRead<#provider::#marker>>() {}
                 let _ = check::<#ty>;
             };
         };
@@ -2532,14 +2700,14 @@ fn expand_rust_container(
             };
         };
     }
-    if a.kind == syntax::application::Kind::RustTuple {
+    if a.kind == Kind::RustTuple {
         let project = format!("{}$field", key.symbol);
         let fields = a.args.iter().enumerate().map(|(i, _)| {
             let field = syn::Index::from(i);
             quote!(#i => ::cxx::core::ptr::from_ref(&this.#field).cast(),)
         });
         return quote! {
-            #cfg impl ::cxx::private::RustRead<cxxbridgeNativeOps> for #ty {}
+            #cfg impl ::cxx::private::RustRead<#marker> for #ty {}
             #cfg const _: () = {
                 #[unsafe(export_name = #project)]
                 unsafe extern "C" fn field(this: *const #void, i: #size) -> *const #void {
@@ -2549,9 +2717,24 @@ fn expand_rust_container(
             };
         };
     }
+    let indexed = a.kind.sequence().then(|| {
+        let field = format!("{}$field", key.symbol);
+        let access = if a.kind == Kind::VecDeque {
+            quote!(this.get(i))
+        } else {
+            quote!(this.iter().nth(i))
+        };
+        quote! {
+            #[unsafe(export_name = #field)]
+            unsafe extern "C" fn field(this: *const #void, i: #size) -> *const #void {
+                let this = unsafe { &*this.cast::<#ty>() };
+                #access.map_or(::cxx::core::ptr::null(), |v| ::cxx::core::ptr::from_ref(v).cast())
+            }
+        }
+    });
     let len = format!("{}$len", key.symbol);
     let visit = format!("{}$visit", key.symbol);
-    let each = if a.kind.set() {
+    let each = if a.kind.set() || a.kind.sequence() {
         quote! { for value in &*this.cast::<#ty>() {
             callback(context, ::cxx::core::ptr::from_ref(value).cast(), ::cxx::core::ptr::null());
         }}
@@ -2561,8 +2744,9 @@ fn expand_rust_container(
         }}
     };
     quote! {
-        #cfg impl ::cxx::private::RustRead<cxxbridgeNativeOps> for #ty {}
+        #cfg impl ::cxx::private::RustRead<#marker> for #ty {}
         #cfg const _: () = {
+            #indexed
             #[unsafe(export_name = #len)]
             unsafe extern "C" fn len(this: *const #void) -> #size {
                 unsafe { (&*this.cast::<#ty>()).len() }
@@ -2584,10 +2768,11 @@ fn expand_native_read(
 ) -> TokenStream {
     let ty = key.outer;
     let cfg = conditional.cfg.into_attr();
+    let marker = native_read_marker(key, types);
     if let Some(provider) = types.imports.get(ty) {
         return quote! {
             #cfg const _: () = {
-                fn check<T: ::cxx::private::NativeRead<#provider::cxxbridgeNativeOps>>() {}
+                fn check<T: ::cxx::private::NativeRead<#provider::#marker>>() {}
                 let _ = check::<#ty>;
             };
         };
@@ -2598,21 +2783,23 @@ fn expand_native_read(
     let void = quote!(::cxx::core::ffi::c_void);
     let size = quote!(::cxx::core::primitive::usize);
     let Type::Apply(a) = ty else { unreachable!() };
-    let fields =
-        if matches!(
-            a.kind,
-            syntax::application::Kind::CxxTuple | syntax::application::Kind::CxxVariant
-        ) {
-            a.args.iter().enumerate().map(|(i, arg)| quote! {
-            #cfg unsafe impl ::cxx::private::NativeField<cxxbridgeNativeOps, #i> for #ty {
-                type Field = #arg;
-            }
-        }).collect::<TokenStream>()
-        } else {
-            TokenStream::new()
-        };
-    let visit_impl = a.kind.lookup().then(|| quote! {
-        #cfg unsafe impl ::cxx::private::NativeVisit<cxxbridgeNativeOps> for #ty {
+    let fields = if matches!(a.kind, Kind::CxxTuple | Kind::CxxVariant) {
+        a.args
+            .iter()
+            .enumerate()
+            .map(|(i, arg)| {
+                quote! {
+                    #cfg unsafe impl ::cxx::private::NativeField<#marker, #i> for #ty {
+                        type Field = #arg;
+                    }
+                }
+            })
+            .collect::<TokenStream>()
+    } else {
+        TokenStream::new()
+    };
+    let visit_impl = (a.kind.lookup() || a.kind.sequence()).then(|| quote! {
+        #cfg unsafe impl ::cxx::private::NativeVisit<#marker> for #ty {
             unsafe fn __visit(&self, ctx: *mut #void, callback: unsafe extern "C" fn(*mut #void, *const #void, *const #void)) {
                 unsafe extern "C" {
                     #[link_name = #visit]
@@ -2625,7 +2812,7 @@ fn expand_native_read(
     quote! {
         #fields
         #visit_impl
-        #cfg unsafe impl ::cxx::private::NativeRead<cxxbridgeNativeOps> for #ty {
+        #cfg unsafe impl ::cxx::private::NativeRead<#marker> for #ty {
             fn __measure(&self) -> #size {
                 unsafe extern "C" {
                     #[link_name = #measure]
@@ -2644,13 +2831,14 @@ fn expand_native_read(
     }
 }
 
-fn expand_lookup(key: &NamedImplKey, conditional: &ConditionalImpl) -> TokenStream {
+fn expand_lookup(key: &NamedImplKey, conditional: &ConditionalImpl, types: &Types) -> TokenStream {
     let ty = key.outer;
     let cfg = conditional.cfg.into_attr();
+    let marker = native_lookup_marker(key, types);
     let lookup = format!("{}$lookup", key.symbol);
     let void = quote!(::cxx::core::ffi::c_void);
     quote! {
-        #cfg unsafe impl ::cxx::private::Lookup<cxxbridgeNativeOps> for #ty {
+        #cfg unsafe impl ::cxx::private::Lookup<#marker> for #ty {
             unsafe fn __lookup(&self, key: *const #void) -> ::cxx::core::result::Result<*const #void, ::cxx::Exception> {
                 unsafe extern "C" {
                     #[link_name = #lookup]
@@ -2855,7 +3043,18 @@ fn indirect_return(sig: &Signature, types: &Types, lang: Lang) -> bool {
 // Handles inside a value retain their existing in-place representation.
 fn value_repr(ty: &Type) -> TokenStream {
     match ty {
-        Type::Apply(a) if a.kind == syntax::application::Kind::Option => {
+        Type::Apply(a) if a.kind == Kind::Result => {
+            let ok = value_repr(&a.args[0]);
+            let err = value_repr(&a.args[1]);
+            quote!(::cxx::private::RustResult<#ok, #err>)
+        }
+        Type::Apply(a) if matches!(a.kind, Kind::Arc | Kind::Weak) => {
+            let weak = a.kind == Kind::Weak;
+            let inner = &a.args[0];
+            quote!(::cxx::private::RustArc<#inner, #weak>)
+        }
+        Type::Void(_) => quote!(::cxx::core::primitive::u8),
+        Type::Apply(a) if a.kind == Kind::Option => {
             let inner = value_repr(&a.args[0]);
             quote!(::cxx::private::RustOption<#inner>)
         }
@@ -2871,7 +3070,15 @@ fn value_repr(ty: &Type) -> TokenStream {
 
 fn encode_value(ty: &Type, expr: TokenStream) -> TokenStream {
     match ty {
-        Type::Apply(a) if a.kind == syntax::application::Kind::Option => {
+        Type::Apply(a) if a.kind == Kind::Result => {
+            let ok = encode_value(&a.args[0], quote!(__value));
+            let err = encode_value(&a.args[1], quote!(__error));
+            quote!(::cxx::private::RustResult::from_result((#expr).map(|__value| #ok).map_err(|__error| #err)))
+        }
+        Type::Apply(a) if a.kind == Kind::Arc => quote!(::cxx::private::RustArc::from_arc(#expr)),
+        Type::Apply(a) if a.kind == Kind::Weak => quote!(::cxx::private::RustArc::from_weak(#expr)),
+        Type::Void(_) => quote!({ let () = #expr; 0u8 }),
+        Type::Apply(a) if a.kind == Kind::Option => {
             let inner = encode_value(&a.args[0], quote!(__value));
             quote!(::cxx::private::RustOption::from_option((#expr).map(|__value| #inner)))
         }
@@ -2886,7 +3093,15 @@ fn encode_value(ty: &Type, expr: TokenStream) -> TokenStream {
 
 fn decode_value(ty: &Type, expr: TokenStream) -> TokenStream {
     match ty {
-        Type::Apply(a) if a.kind == syntax::application::Kind::Option => {
+        Type::Apply(a) if a.kind == Kind::Result => {
+            let ok = decode_value(&a.args[0], quote!(__value));
+            let err = decode_value(&a.args[1], quote!(__error));
+            quote!((#expr).into_result().map(|__value| #ok).map_err(|__error| #err))
+        }
+        Type::Apply(a) if a.kind == Kind::Arc => quote!((#expr).into_arc()),
+        Type::Apply(a) if a.kind == Kind::Weak => quote!((#expr).into_weak()),
+        Type::Void(_) => quote!({ let _ = #expr; }),
+        Type::Apply(a) if a.kind == Kind::Option => {
             let inner = decode_value(&a.args[0], quote!(__value));
             quote!((#expr).into_option().map(|__value| #inner))
         }

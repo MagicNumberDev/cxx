@@ -986,8 +986,12 @@ fn recursive_projection_does_not_request_ownership() {
     assert_eq!(cc.matches("return ptr.expired();").count(), 1);
     for absent in [
         "$new(",
+        "::new (",
+        "::std::move(",
         "$reserve(",
+        "$try_reserve(",
         "$push_back(",
+        "$pop_back(",
         "$drop(",
         "$release(",
         "$clone(",
@@ -1007,9 +1011,29 @@ fn one_provider_for_each_recursive_operation() {
     let uses = str::from_utf8(&importer.implementation).unwrap();
     assert_eq!(definitions.matches("$read_vector$").count(), 9);
     assert_eq!(definitions.matches("$read(").count(), 1);
-    assert!(!uses.contains("$read_vector$"));
-    assert!(!uses.contains("$read("));
-    assert!(!uses.contains("$has_value("));
+    assert_eq!(definitions.matches("$measure(").count(), 4);
+    assert_eq!(definitions.matches("$project(").count(), 4);
+    assert_eq!(definitions.matches("$lookup(").count(), 1);
+    for absent in [
+        "$read_vector$",
+        "$read(",
+        "$has_value(",
+        "$measure(",
+        "$project(",
+        "$lookup(",
+        "$drop(",
+        "$clone(",
+        "$new(",
+        "$reserve(",
+        "$try_reserve(",
+        "$push_back(",
+        "$pop_back(",
+        "$release(",
+        "$raw(",
+        "$null(",
+    ] {
+        assert!(!uses.contains(absent), "consumer emitted {absent}");
+    }
     assert!(uses.contains("::composition::Entry< ::composition::Item>"));
     for (body, message) in [
         (
@@ -1210,5 +1234,332 @@ fn array_extents_and_variadic_arguments_have_distinct_identities() {
             panic!("accepted {decl}")
         };
         assert!(error.to_string().contains(err), "{decl} -- {error}");
+    }
+}
+
+#[test]
+fn business_results_are_distinct_from_exception_returns() {
+    let generate = |items: &str| {
+        let src = format!(r#"#[cxx::bridge] mod ffi {{ unsafe extern "C++" {{ {items} }} }}"#);
+        generate_header_and_cc(src.parse().unwrap(), &Opt::default())
+    };
+    let output = generate(
+        "fn status(v: Result<(), Arc<i32>>) -> Result<Result<(), Arc<i32>>>;
+         fn legacy() -> Result<i32>;",
+    )
+    .unwrap();
+    let code = str::from_utf8(&output.implementation).unwrap();
+    assert!(code.contains("::rust::Result<::rust::Unit, ::rust::Arc<::std::int32_t>>"));
+    assert!(code.contains("::std::int32_t (*legacy$)()"));
+    assert!(!code.contains("#include <expected>"));
+    for (item, message) in [
+        ("fn f(v: Result<i32>);", "2 type argument"),
+        ("fn f(v: Result<i32,i32,u8>);", "2 type argument"),
+        ("fn f(v: &Result<i32,i32>);", "by-value bridge boundary"),
+        ("fn f(v: &Arc<i32>);", "by-value bridge boundary"),
+        ("fn f(v: *const Weak<i32>);", "by-value bridge boundary"),
+        ("fn f(v: Arc<CxxString>);", "Rust object"),
+        ("fn f(v: Weak<&i32>);", "Rust object"),
+        ("fn f(v: Result<&i32, i32>);", "owned bridge value"),
+        ("fn f(v: Result<i32, CxxList<i32>>);", "owned bridge value"),
+        ("fn f(v: &CxxList<Arc<i32>>);", "addressable"),
+        ("fn f(v: &CxxExpected<(), i32>);", "addressable"),
+        ("fn f(v: &CxxExpected<i32>);", "2 type argument"),
+        ("fn f(v: &LinkedList<CxxDeque<i32>>);", "Rust object"),
+        ("fn f(v: &mut VecDeque<i32>);", "shared borrow"),
+    ] {
+        let Err(error) = generate(item) else {
+            panic!("accepted {item}")
+        };
+        assert!(error.to_string().contains(message), "{item} -- {error}");
+    }
+}
+
+fn generate_items(items: &str) -> Result<cxx_gen::GeneratedCode, cxx_gen::Error> {
+    let src = format!(r#"#[cxx::bridge] mod ffi {{ unsafe extern "C++" {{ {items} }} }}"#);
+    generate_header_and_cc(src.parse().unwrap(), &Opt::default())
+}
+
+#[test]
+fn result_payloads_and_arc_targets_are_checked_recursively() {
+    for item in [
+        "fn f(x: Result<Arc<u8>, u8>);",
+        "fn f(x: Result<Arc<u8>, Weak<u8>>) -> Result<(), String>;",
+        "fn f(x: Option<Result<Vec<u8>, Arc<i64>>>);",
+    ] {
+        generate_items(item).unwrap_or_else(|error| panic!("{item} -- {error}"));
+    }
+    for (item, message) in [
+        (
+            "fn f() -> Result<i32, E, F>;",
+            "expected 2 type argument(s) for Result",
+        ),
+        (
+            "fn f(x: Result<Arc<CxxString>, u8>);",
+            "expected a Rust object without a borrowed lifetime",
+        ),
+        (
+            "fn f(x: Option<Result<&i32, i32>>);",
+            "unsupported Result payload; expected an owned bridge value",
+        ),
+        (
+            "unsafe fn f(x: *const Result<Arc<u8>, u8>);",
+            "Rust value carriers require a by-value bridge boundary",
+        ),
+    ] {
+        let Err(error) = generate_items(item) else {
+            panic!("accepted {item}")
+        };
+        assert!(error.to_string().contains(message), "{item} -- {error}");
+    }
+}
+
+#[test]
+fn result_payloads_cannot_spell_const_values() {
+    // Neither Rust type syntax nor a C++ identifier can express a cv-qualifier.
+    for item in [
+        "fn f(x: Result<const i32, u8>);",
+        "fn f(x: Result<u8, const i32>);",
+        r#"#[cxx_name = "const int"] type ConstInt; fn f(x: Result<ConstInt, u8>);"#,
+    ] {
+        assert!(generate_items(item).is_err(), "accepted {item}");
+    }
+    // An opaque alias and a pointer to const are not owned value payloads.
+    for item in [
+        "type ConstInt = crate::ConstInt; fn f(x: Result<ConstInt, u8>);",
+        "unsafe fn f(x: Result<*const i32, u8>);",
+        "unsafe fn f(x: Result<u8, *const i32>);",
+    ] {
+        let Err(error) = generate_items(item) else {
+            panic!("accepted {item}")
+        };
+        assert!(
+            error
+                .to_string()
+                .contains("unsupported Result payload; expected an owned bridge value"),
+            "{item} -- {error}"
+        );
+    }
+}
+
+#[test]
+fn named_and_builtin_constructors_share_recursive_identity() {
+    for (namespace, name, args, builtin) in [
+        ("rust", "Arc", "u8", "Arc<u8>"),
+        ("rust", "Weak", "u8", "Weak<u8>"),
+        ("rust", "Option", "u8", "Option<u8>"),
+        ("rust", "Result", "u8,u8", "Result<u8,u8>"),
+        ("rust", "LinkedList", "u8", "&LinkedList<u8>"),
+        ("rust", "VecDeque", "u8", "&VecDeque<u8>"),
+        ("std", "list", "u8", "&CxxList<u8>"),
+        ("std", "deque", "u8", "&CxxDeque<u8>"),
+        ("std", "expected", "u8,u8", "&CxxExpected<u8,u8>"),
+    ] {
+        let params = if args.contains(',') { "T,U" } else { "T" };
+        let item = format!(
+            r#"#[namespace = "{namespace}"] #[cxx_name = "{name}"]
+            #[cxx_template] type Native<{params}>;
+            #[cxx_instance(Native<{args}>)] type Alias;
+            fn f(x: {builtin});"#
+        );
+        let Err(error) = generate_items(&item) else {
+            panic!("accepted {item}")
+        };
+        assert!(
+            error
+                .to_string()
+                .contains("same native type; use one spelling"),
+            "{item} -- {error}"
+        );
+    }
+    let nested = r#"
+        #[namespace = "rust"] #[cxx_name = "Result"] #[cxx_template] type R<T,E>;
+        #[namespace = "rust"] #[cxx_name = "Arc"] #[cxx_template] type A<T>;
+        #[namespace = "rust"] #[cxx_name = "Vec"] #[cxx_template] type V<T>;
+        #[cxx_instance(R<A<u8>,V<u8>>)] type Alias;
+        fn f(x: Result<Arc<u8>,Vec<u8>>);"#;
+    let Err(error) = generate_items(nested) else {
+        panic!("accepted duplicate Result")
+    };
+    assert!(
+        error
+            .to_string()
+            .contains("same native type; use one spelling"),
+        "{error}"
+    );
+    generate_items(&nested.replace("R<A<u8>,V<u8>>", "R<V<u8>,A<u8>>")).unwrap();
+}
+
+#[test]
+fn value_carriers_share_template_expansion_limits() {
+    let check = |ty: &str, expected: Option<&str>| {
+        let result = generate_items(&format!("fn f(v: {ty});"));
+        if let Some(message) = expected {
+            let Err(error) = result else {
+                panic!("accepted {message}")
+            };
+            assert!(error.to_string().contains(message), "{error}");
+        } else {
+            result.unwrap();
+        }
+    };
+    let mut depth = "Result<Arc<u8>, Weak<u8>>".to_owned();
+    for _ in 2..16 {
+        depth = format!("Option<{depth}>");
+    }
+    check(&depth, None);
+    check(
+        &format!("Option<{depth}>"),
+        Some("template instance is nested too deeply"),
+    );
+
+    // Eleven binary levels contain 4095 nodes including the leaves.
+    let mut tree = "u8".to_owned();
+    for _ in 0..11 {
+        tree = format!("Result<{tree},{tree}>");
+    }
+    check(&format!("Option<{tree}>"), None);
+    check(
+        &format!("Result<{tree},()>"),
+        Some("expanded template instance is too large"),
+    );
+}
+
+#[test]
+fn closed_arguments_reject_erased_lifetimes() {
+    for (item, message) in [
+        (
+            "type X<'a>; fn f<'a>(v: Result<UniquePtr<X<'a>>, u8>);",
+            "owned bridge values cannot erase",
+        ),
+        (
+            "type X<'a>; fn f(v: Option<SharedPtr<X>>);",
+            "owned bridge values cannot erase",
+        ),
+        (
+            "type X<'a>; fn f<'a>(v: UniquePtr<CxxOptional<X<'a>>>);",
+            "native template arguments cannot erase",
+        ),
+        (
+            "type X<'a>; fn f(v: &CxxVector<CxxOptional<X>>);",
+            "native template arguments cannot erase",
+        ),
+        (
+            "type X = crate::Other<'static>; fn f(v: &CxxList<X>);",
+            "without a borrowed lifetime",
+        ),
+        (
+            "type X = crate::Other<'static>; #[cxx_template] type H<T>; #[cxx_instance(H<H<X>>)] type A;",
+            "cannot erase a borrowed lifetime through an alias",
+        ),
+        (
+            "type X; #[cxx_template] type H<T>; #[cxx_instance(H<X>)] type A<'a> = crate::A<'a>;",
+            "named template instance cannot erase",
+        ),
+    ] {
+        let Err(error) = generate_items(item) else {
+            panic!("accepted {item}")
+        };
+        assert!(error.to_string().contains(message), "{item} -- {error}");
+    }
+    // The upstream handle API carries this lifetime in its Rust signature.
+    generate_items("type X<'a>; fn f<'a>(s: &'a CxxString) -> UniquePtr<X<'a>>;").unwrap();
+}
+
+#[test]
+fn shared_borrows_project_extension_pointers_without_ownership() {
+    for pointer in ["SharedPtr", "WeakPtr", "UniquePtr"] {
+        let item = format!("fn inspect(v: &{pointer}<CxxList<i32>>);");
+        let output = generate_items(&item).unwrap();
+        let code = str::from_utf8(&output.implementation).unwrap();
+        assert_eq!(code.matches("$read(").count(), 1, "{item}");
+        assert_eq!(code.matches("$measure(").count(), 1, "{item}");
+        for op in [
+            "$drop(",
+            "$release(",
+            "$clone(",
+            "$upgrade(",
+            "$new(",
+            "$null(",
+        ] {
+            assert!(!code.contains(op), "{item} emitted {op}");
+        }
+    }
+    let mixed = generate_items(
+        "fn view(v: &SharedPtr<CxxList<i32>>); fn make() -> SharedPtr<CxxList<i32>>;",
+    )
+    .unwrap();
+    let code = str::from_utf8(&mixed.implementation).unwrap();
+    assert_eq!(code.matches("$drop(").count(), 1);
+    assert_eq!(code.matches("$clone(").count(), 1);
+    assert!(!code.contains("$read("));
+}
+
+#[test]
+fn repeated_projections_share_operations_and_reserve_marker_names() {
+    let output =
+        generate_items("fn f(a: &CxxList<i32>, b: &CxxList<u8>, c: &CxxList<i32>);").unwrap();
+    let code = str::from_utf8(&output.implementation).unwrap();
+    assert_eq!(code.matches("$measure(").count(), 2);
+    assert_eq!(code.matches("$project(").count(), 2);
+    let Err(error) = generate_items("type cxxbridgeNativeOps; fn f(v: &CxxList<i32>);") else {
+        panic!("accepted a reserved marker name");
+    };
+    assert!(
+        error
+            .to_string()
+            .contains("identifiers starting with cxxbridge are reserved"),
+        "{error}"
+    );
+}
+
+#[test]
+fn sequence_and_expected_readers_request_only_projections() {
+    let output = generate_header_and_cc(
+        quote::quote! {
+            #[cxx::bridge] mod ffi {
+                unsafe extern "C++" {
+                    type Item;
+                    fn read(a: &CxxExpected<CxxDeque<CxxList<Item>>, Item>,
+                            b: &CxxList<Item>, c: &LinkedList<VecDeque<i32>>);
+                }
+            }
+        },
+        &Opt::default(),
+    )
+    .unwrap();
+    let code = str::from_utf8(&output.implementation).unwrap();
+    for header in ["expected", "deque", "list"] {
+        assert!(code.contains(&format!("#include <{header}>")));
+    }
+    assert_eq!(code.matches("$measure(").count(), 3);
+    assert!(code.contains("::std::addressof(v->error())"));
+    for absent in ["$lookup(", "$drop(", "$clone(", "$new(", "v->value()"] {
+        assert!(!code.contains(absent), "unexpected {absent}");
+    }
+}
+
+#[test]
+fn list_pair_array_reads_are_projection_only() {
+    let output =
+        generate_items("type Item; fn inspect(v: &CxxList<CxxPair<Item, CxxArray<u16, 3>>>);")
+            .unwrap();
+    let code = str::from_utf8(&output.implementation).unwrap();
+    assert_eq!(code.matches("$measure(").count(), 3);
+    assert_eq!(code.matches("$project(").count(), 3);
+    for absent in [
+        "$drop(",
+        "$clone(",
+        "$new(",
+        "$reserve(",
+        "$try_reserve(",
+        "$push_back(",
+        "$pop_back(",
+        "$release(",
+        "$raw(",
+        "$null(",
+        "$read(",
+    ] {
+        assert!(!code.contains(absent), "unexpected {absent}");
     }
 }

@@ -1,8 +1,11 @@
 #pragma once
+#include <array>
 #include <cstdint>
+#include <list>
 #include <map>
 #include <memory>
 #include <optional>
+#include <utility>
 #include <vector>
 
 namespace composition {
@@ -25,12 +28,19 @@ struct Entry {
 using Entries = std::vector<std::optional<Entry<Item>>>;
 using Numbers = std::vector<std::optional<std::int32_t>>;
 using Pointers = std::vector<std::shared_ptr<std::int32_t>>;
+using PairArrays =
+    std::list<std::pair<std::int32_t, std::array<std::uint16_t, 3>>>;
 struct Store {
   std::map<std::int32_t, std::int32_t> weights{{7, 91}};
   Entries rows{2};
   Numbers numbers{std::nullopt, 42};
   Pointers pointers{nullptr, std::make_shared<std::int32_t>(31)};
-  Store() { rows[1].emplace(17); }
+  PairArrays pair_arrays;
+  Store() {
+    rows[1].emplace(17);
+    pair_arrays.emplace_back(29, std::array<std::uint16_t, 3>{4, 19, 60000});
+    pair_arrays.emplace_back(-37, std::array<std::uint16_t, 3>{0, 65535, 513});
+  }
 };
 inline std::unique_ptr<Store> store() { return std::make_unique<Store>(); }
 inline const Entry<Item> &row_ref(const Store &s) { return *s.rows[1]; }
@@ -41,6 +51,9 @@ inline const std::map<std::int32_t, std::int32_t> &weights(const Store &s) {
 inline const Entries &entries(const Store &s) { return s.rows; }
 inline const Numbers &numbers(const Store &s) { return s.numbers; }
 inline const Pointers &pointers(const Store &s) { return s.pointers; }
+inline const PairArrays &pair_array_list(const Store &s) {
+  return s.pair_arrays;
+}
 inline const Entries &again(const Store &s) { return s.rows; }
 inline const Numbers &more(const Store &s) { return s.numbers; }
 inline const Item &item_of(const Entry<Item> &entry) { return entry.item; }

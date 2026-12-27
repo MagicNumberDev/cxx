@@ -1,0 +1,9 @@
+error[E0502]: cannot borrow `owner` as mutable because it is also borrowed as immutable
+  --> tests/ui/mutation_replace_while_borrowed.rs:13:18
+   |
+12 |     let node = owner.get(0).unwrap().as_ref().unwrap();
+   |                ----- immutable borrow occurs here
+13 |     ffi::replace(owner.pin_mut());
+   |                  ^^^^^^^^^^^^^^^ mutable borrow occurs here
+14 |     std::hint::black_box(node);
+   |                          ---- immutable borrow later used here

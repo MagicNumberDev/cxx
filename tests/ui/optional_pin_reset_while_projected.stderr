@@ -1,0 +1,9 @@
+error[E0499]: cannot borrow `owner` as mutable more than once at a time
+  --> tests/ui/optional_pin_reset_while_projected.rs:24:21
+   |
+23 |     let projected = as_pin_mut(owner.pin_mut()).unwrap();
+   |                                ----- first mutable borrow occurs here
+24 |     ffi::reset_node(owner.pin_mut());
+   |                     ^^^^^ second mutable borrow occurs here
+25 |     drop(projected);
+   |          --------- first borrow later used here

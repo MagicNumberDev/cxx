@@ -1,0 +1,9 @@
+error[E0502]: cannot borrow `owner` as mutable because it is also borrowed as immutable
+  --> tests/ui/mutation_reserve_while_borrowed.rs:20:14
+   |
+19 |     let node = owner.get(0).unwrap().as_ref().unwrap();
+   |                ----- immutable borrow occurs here
+20 |     unsafe { owner.pin_mut().try_reserve(1) }.unwrap();
+   |              ^^^^^^^^^^^^^^^ mutable borrow occurs here
+21 |     std::hint::black_box(node);
+   |                          ---- immutable borrow later used here

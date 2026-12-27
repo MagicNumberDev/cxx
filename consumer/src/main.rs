@@ -1,15 +1,20 @@
 //! Runs the same scenario through the handwritten bridge and through the
 //! extension, and checks that they behave alike.
 
+mod arc;
+mod arc_threads;
 mod collections;
 mod composition;
 mod events;
 mod manual;
+mod mixed;
 mod mutation;
 mod native_events;
 mod optional;
+mod outcome;
 mod references;
 mod reuse;
+mod sequences;
 mod templates;
 mod text;
 mod values;
@@ -33,7 +38,12 @@ fn exercise<Handle: cxx::memory::UniquePtrTarget>(
 
 fn main() {
     reuse::exercise();
+    mixed::exercise();
     composition::exercise();
+    sequences::exercise();
+    outcome::exercise();
+    arc::exercise();
+    arc_threads::exercise();
     collections::exercise();
     mutation::exercise();
     window::exercise();

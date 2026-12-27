@@ -89,6 +89,7 @@ fn as_pin_mut(
 
 pub fn exercise_mutation() {
     use crate::templates::ffi::{replace_number, swap_numbers, take_number};
+    let live = ffi::optional_node_live();
     let mut node = ffi::own_node(1).unwrap();
     assert!(as_pin_mut(node.pin_mut()).is_none());
     let drops = ffi::node_drops();
@@ -96,11 +97,26 @@ pub fn exercise_mutation() {
     let mut projected = as_pin_mut(node.pin_mut()).unwrap();
     projected.as_mut().update(99);
     assert_eq!(projected.id(), 99);
+    assert_eq!(ffi::optional_node_live(), live + 1);
+    assert_eq!(ffi::node_drops(), drops);
     ffi::reset_node(node.pin_mut());
-    assert_eq!(ffi::node_drops(), drops + 1);
-    ffi::emplace_node(node.pin_mut(), false).unwrap();
-    assert!(ffi::emplace_node(node.pin_mut(), true).is_err());
     assert!(node.is_none());
+    assert_eq!(ffi::optional_node_live(), live);
+    assert_eq!(ffi::node_drops(), drops + 1);
+
+    ffi::emplace_node(node.pin_mut(), false).unwrap();
+    assert_eq!(node.as_ref().unwrap().as_ref().unwrap().id(), 41);
+    assert_eq!(ffi::optional_node_live(), live + 1);
+    assert_eq!(ffi::node_drops(), drops + 1);
+    // emplace destroys the old node, then the throwing delegating constructor
+    // unwinds the newly constructed node as well.
+    let err = ffi::emplace_node(node.pin_mut(), true).unwrap_err();
+    assert_eq!(err.what(), "in-place construction failed");
+    assert!(node.is_none());
+    assert!(as_pin_mut(node.pin_mut()).is_none());
+    assert_eq!(ffi::optional_node_live(), live);
+    assert_eq!(ffi::node_drops(), drops + 3);
+    drop(node);
     assert_eq!(ffi::node_drops(), drops + 3);
 
     let mut a = ffi::own_number().unwrap();
@@ -125,7 +141,8 @@ pub fn exercise_batch() {
         assert!(std::ptr::eq(slot, batch.at(i).unwrap()));
     }
     assert!(slots.get(0).unwrap().is_none());
-    assert_eq!(slots.get(1).unwrap().as_ref().unwrap().id(), 17);
+    let node = slots.get(1).unwrap().as_ref().unwrap();
+    assert_eq!(node.id(), 17);
     assert!(slots.get(3).is_none());
     assert_eq!(ffi::optional_node_live(), live + 1);
     let ids: Vec<_> = (0..batch.size())
@@ -133,6 +150,11 @@ pub fn exercise_batch() {
         .collect();
     assert_eq!(ids, [None, Some(17), None]);
     assert!(batch.at(3).is_err());
+    let again = batch.at(1).unwrap().as_ref().unwrap();
+    assert!(std::ptr::eq(node, again));
+    assert_eq!(again.id(), 17);
+    assert_eq!(ffi::optional_node_live(), live + 1);
+    assert_eq!(ffi::node_drops(), drops);
     drop(batch);
     assert_eq!(ffi::node_drops(), drops + 1);
     assert!(ffi::make_batch(&[1, 2, 255, 3]).is_err());

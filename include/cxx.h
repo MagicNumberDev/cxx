@@ -52,7 +52,9 @@ class Option final {
 public:
   Option() noexcept : present(false) {}
   explicit Option(T value) noexcept : present(true) {
-    ::new (static_cast<void *>(std::addressof(payload))) T(std::move(value));
+    ::new (const_cast<void *>(
+               static_cast<const void *>(std::addressof(payload))))
+        T(std::move(value));
   }
   Option(Option &&other) noexcept : present(false) { take(other); }
   Option &operator=(Option &&other) & noexcept {
@@ -84,7 +86,9 @@ public:
 private:
   void take(Option &other) noexcept {
     if (T *p = other.as_mut()) {
-      ::new (static_cast<void *>(std::addressof(payload))) T(std::move(*p));
+      ::new (const_cast<void *>(
+                 static_cast<const void *>(std::addressof(payload))))
+          T(std::move(*p));
       present = true;
       other.reset();
     }
@@ -96,6 +100,171 @@ private:
   bool present;
 };
 #endif // CXXBRIDGE1_RUST_OPTION
+
+// The single-argument Result return convention continues to use exceptions.
+// Only a two-argument Rust result uses this explicit, move-only discriminator.
+#ifndef CXXBRIDGE1_RUST_RESULT
+#define CXXBRIDGE1_RUST_RESULT
+struct Unit final {
+  std::uint8_t reserved = 0;
+};
+
+template <typename T, typename E>
+class Result final {
+  static_assert(std::is_nothrow_move_constructible<T>::value &&
+                    std::is_nothrow_move_constructible<E>::value &&
+                    std::is_nothrow_destructible<T>::value &&
+                    std::is_nothrow_destructible<E>::value,
+                "rust::Result requires nonthrowing transfer and destruction");
+
+public:
+  static Result ok(T value) noexcept { return Result(Ok{}, std::move(value)); }
+  static Result err(E error) noexcept { return Result(Err{}, std::move(error)); }
+  Result(Result &&other) noexcept : tag(2) { take(other); }
+  Result &operator=(Result &&other) & noexcept {
+    if (this != &other) {
+      reset();
+      take(other);
+    }
+    return *this;
+  }
+  ~Result() noexcept { reset(); }
+
+  bool is_ok() const noexcept { return tag == 0; }
+  bool is_err() const noexcept { return tag == 1; }
+  const T *value() const & noexcept {
+    return is_ok() ? std::addressof(success) : nullptr;
+  }
+  const E *error() const & noexcept {
+    return is_err() ? std::addressof(failure) : nullptr;
+  }
+  const T *value() const && = delete;
+  const E *error() const && = delete;
+
+private:
+  struct Ok {};
+  struct Err {};
+  Result(Ok, T &&v) noexcept : success(std::move(v)), tag(0) {}
+  Result(Err, E &&e) noexcept : failure(std::move(e)), tag(1) {}
+  void reset() noexcept {
+    const auto active = tag;
+    tag = 2;
+    if (active == 0) {
+      success.~T();
+    } else if (active == 1) {
+      failure.~E();
+    }
+  }
+  void take(Result &other) noexcept {
+    if (other.is_ok()) {
+      ::new (const_cast<void *>(
+                 static_cast<const void *>(std::addressof(success))))
+          T(std::move(other.success));
+    } else if (other.is_err()) {
+      ::new (const_cast<void *>(
+                 static_cast<const void *>(std::addressof(failure))))
+          E(std::move(other.failure));
+    }
+    tag = other.tag;
+    other.reset();
+  }
+  union {
+    T success;
+    E failure;
+  };
+  std::uint8_t tag;
+};
+#endif // CXXBRIDGE1_RUST_RESULT
+
+#ifndef CXXBRIDGE1_RUST_ARC
+#define CXXBRIDGE1_RUST_ARC
+namespace detail {
+// Keep in sync with src/rust_arc.rs. Weak pointers can refer to expired
+// allocations or the sentinel for an empty Weak. Only Rust may inspect them.
+struct ArcOps final {
+  void (*clone_arc)(const void *);
+  void (*drop_arc)(const void *);
+  const void *(*downgrade)(const void *);
+  const void *(*clone_weak)(const void *);
+  void (*drop_weak)(const void *);
+  const void *(*upgrade)(const void *);
+};
+} // namespace detail
+
+template <typename T>
+class Weak;
+
+template <typename T>
+class Arc final {
+public:
+  Arc(const Arc &other) noexcept : Arc(other.ptr, other.ops) {
+    if (ptr) ops->clone_arc(ptr);
+  }
+  Arc(Arc &&other) noexcept : Arc(other.ptr, other.ops) { other.ptr = nullptr; }
+  Arc &operator=(Arc other) & noexcept {
+    std::swap(ptr, other.ptr);
+    std::swap(ops, other.ops);
+    return *this;
+  }
+  ~Arc() noexcept {
+    if (ptr) ops->drop_arc(ptr);
+  }
+  const T *get() const & noexcept { return static_cast<const T *>(ptr); }
+  const T *get() const && = delete;
+  Weak<T> downgrade() const noexcept {
+    return Weak<T>(ptr ? ops->downgrade(ptr) : nullptr, ops);
+  }
+
+private:
+  friend class Weak<T>;
+  Arc(const void *p, const detail::ArcOps *f) noexcept : ptr(p), ops(f) {}
+  const void *ptr;
+  const detail::ArcOps *ops;
+};
+
+template <typename T>
+class Weak final {
+public:
+  Weak(const Weak &other) noexcept
+      : Weak(other.ptr ? other.ops->clone_weak(other.ptr) : nullptr, other.ops) {}
+  Weak(Weak &&other) noexcept : Weak(other.ptr, other.ops) { other.ptr = nullptr; }
+  Weak &operator=(Weak other) & noexcept {
+    std::swap(ptr, other.ptr);
+    std::swap(ops, other.ops);
+    return *this;
+  }
+  ~Weak() noexcept {
+    if (ptr) ops->drop_weak(ptr);
+  }
+  Option<Arc<T>> upgrade() const noexcept {
+    if (ptr) {
+      if (const void *p = ops->upgrade(ptr)) {
+        return Option<Arc<T>>(Arc<T>(p, ops));
+      }
+    }
+    return Option<Arc<T>>();
+  }
+
+private:
+  friend class Arc<T>;
+  Weak(const void *p, const detail::ArcOps *f) noexcept : ptr(p), ops(f) {}
+  const void *ptr;
+  const detail::ArcOps *ops;
+};
+
+static_assert(std::is_standard_layout<Arc<int>>::value,
+              "rust::Arc must have standard layout");
+static_assert(std::is_standard_layout<Weak<int>>::value,
+              "rust::Weak must have standard layout");
+static_assert(sizeof(Arc<int>) == 2 * sizeof(void *),
+              "rust::Arc must contain exactly two pointers");
+static_assert(sizeof(Weak<int>) == 2 * sizeof(void *),
+              "rust::Weak must contain exactly two pointers");
+static_assert(alignof(Arc<int>) == alignof(void *),
+              "rust::Arc must align like a pointer");
+static_assert(alignof(Weak<int>) == alignof(void *),
+              "rust::Weak must align like a pointer");
+#endif // CXXBRIDGE1_RUST_ARC
 
 struct unsafe_bitcopy_t;
 
@@ -566,13 +735,18 @@ public:
 CXXBRIDGE1_RUST_MAP(BTreeMap)
 CXXBRIDGE1_RUST_MAP(HashMap)
 #undef CXXBRIDGE1_RUST_MAP
-#define CXXBRIDGE1_RUST_SET(Name)                                              \
+#define CXXBRIDGE1_COLLECTION_AT(Name, T, Unused)                             \
+    const T *get(std::size_t i) const noexcept {                               \
+      extern const void *collection_field(const Name *, std::size_t) noexcept;\
+      return static_cast<const T *>(collection_field(this, i));               \
+    }
+#define CXXBRIDGE1_RUST_ELEMENTS(Name, Access)                                 \
   template <typename T>                                                        \
   class Name final : public Opaque {                                           \
   public:                                                                      \
     ~Name() = delete;                                                          \
     CXXBRIDGE1_COLLECTION_SIZE(Name)                                           \
-    CXXBRIDGE1_COLLECTION_GET(Name, T, T)                                      \
+    Access(Name, T, T)                                                        \
     template <typename F>                                                      \
     void for_each(F &&fn) const noexcept {                                     \
       static_assert(noexcept(fn(std::declval<const T &>())),                   \
@@ -584,9 +758,12 @@ CXXBRIDGE1_RUST_MAP(HashMap)
       });                                                                      \
     }                                                                          \
   };
-CXXBRIDGE1_RUST_SET(BTreeSet)
-CXXBRIDGE1_RUST_SET(HashSet)
-#undef CXXBRIDGE1_RUST_SET
+CXXBRIDGE1_RUST_ELEMENTS(BTreeSet, CXXBRIDGE1_COLLECTION_GET)
+CXXBRIDGE1_RUST_ELEMENTS(HashSet, CXXBRIDGE1_COLLECTION_GET)
+CXXBRIDGE1_RUST_ELEMENTS(VecDeque, CXXBRIDGE1_COLLECTION_AT)
+CXXBRIDGE1_RUST_ELEMENTS(LinkedList, CXXBRIDGE1_COLLECTION_AT)
+#undef CXXBRIDGE1_RUST_ELEMENTS
+#undef CXXBRIDGE1_COLLECTION_AT
 #undef CXXBRIDGE1_COLLECTION_VISIT
 #undef CXXBRIDGE1_COLLECTION_GET
 #undef CXXBRIDGE1_COLLECTION_SIZE

@@ -307,3 +307,44 @@ impl<Fields> CxxVariant<Fields> {
         }
     }
 }
+
+opaque_native!(
+    CxxDeque<T>,
+    "Opaque C++ `std::deque<T>` with indexed access."
+);
+impl<T> CxxDeque<T> {
+    sequence_read!();
+}
+opaque_native!(
+    CxxList<T>,
+    "Opaque C++ `std::list<T>` with linear indexed access."
+);
+impl<T> CxxList<T> {
+    sequence_read!();
+}
+
+opaque_native!(CxxExpected<T, E>, "Opaque C++23 `std::expected<T, E>`.");
+impl<T, E> CxxExpected<T, E> {
+    /// Whether the expected object holds a value.
+    pub fn has_value<Tag>(&self) -> bool
+    where
+        Self: NativeRead<Tag>,
+    {
+        self.__measure() != 0
+    }
+
+    /// Borrows the active alternative without calling the throwing `value()`.
+    pub fn as_ref<Tag>(&self) -> Result<&T, &E>
+    where
+        Self: NativeRead<Tag>,
+    {
+        // SAFETY: exactly one alternative is live throughout this borrow.
+        unsafe {
+            if let Some(value) = self.__project(0, 0).cast::<T>().as_ref() {
+                Ok(value)
+            } else {
+                Err(&*self.__project(0, 1).cast::<E>())
+            }
+        }
+    }
+}

@@ -141,7 +141,30 @@ pub(super) fn write(out: &mut OutFile) {
             writeln!(out, "#error \"CxxVariant requires C++17 or later\"");
             writeln!(out, "#endif");
         }
-        writeln!(out, "#include <{header}>");
+        if *header == "expected" {
+            // The header may be present even in language modes before C++23.
+            writeln!(
+                out,
+                "#if __cplusplus >= 202302L || (defined(_MSVC_LANG) && _MSVC_LANG >= 202302L)"
+            );
+            writeln!(out, "#ifdef __has_include");
+            writeln!(out, "#if __has_include(<expected>)");
+            writeln!(out, "#include <expected>");
+            writeln!(out, "#endif");
+            writeln!(out, "#endif");
+            writeln!(out, "#endif");
+            writeln!(
+                out,
+                "#if !defined(__cpp_lib_expected) || __cpp_lib_expected < 202202L"
+            );
+            writeln!(
+                out,
+                "#error \"CxxExpected requires C++23 and __cpp_lib_expected >= 202202L\""
+            );
+            writeln!(out, "#endif");
+        } else {
+            writeln!(out, "#include <{header}>");
+        }
     }
     if algorithm && !cxx_header {
         writeln!(out, "#include <algorithm>");

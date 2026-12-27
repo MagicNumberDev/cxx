@@ -409,3 +409,142 @@ fn native_lvalue_qualification_is_recursive() {
     assert!(mangle::instance(&shared) != mangle::instance(&writable));
     assert!(mangle::instance(&shared) != mangle::instance(&make(None)));
 }
+
+fn compact(rs: &str) -> String {
+    rs.chars().filter(|c| !c.is_whitespace()).collect()
+}
+
+fn enum_names(rs: &str) -> Vec<String> {
+    let file = syn::parse_str::<syn::File>(rs).unwrap();
+    let mut names = Vec::new();
+    fn visit(items: &[syn::Item], names: &mut Vec<String>) {
+        for item in items {
+            match item {
+                syn::Item::Enum(item) => names.push(item.ident.to_string()),
+                syn::Item::Mod(item) => {
+                    if let Some((_, items)) = &item.content {
+                        visit(items, names);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    visit(&file.items, &mut names);
+    names
+}
+
+#[test]
+fn operation_markers_are_unique_per_identity_and_reused_across_crates() {
+    let owner = bridge(quote! {
+        mod ffi {
+            unsafe extern "C++" {
+                include!("composition.hpp");
+                type Item;
+                type Store;
+                #[cxx_template]
+                type Entry<T>;
+                #[cxx_instance(Entry<Item>)]
+                type Row;
+                fn entries(s: &Store) -> &CxxVector<CxxOptional<Row>>;
+                fn numbers(s: &Store) -> &CxxVector<CxxOptional<i32>>;
+                fn pointers(s: &Store) -> &CxxVector<SharedPtr<i32>>;
+                fn pair_array_list(s: &Store) -> &CxxList<CxxPair<i32, CxxArray<u16, 3>>>;
+                fn other_list(s: &Store) -> &CxxList<CxxPair<i32, CxxArray<u16, 4>>>;
+                fn weights(s: &Store) -> &CxxMap<i32, i32>;
+            }
+            impl CxxVector<CxxOptional<i32>> {}
+            impl CxxMap<i32, i32> {}
+        }
+    });
+    let reuse = bridge(quote! {
+        mod ffi {
+            unsafe extern "C++" {
+                include!("composition.hpp");
+                #[cxx_name = "Item"]
+                type Element = composition_owner::ffi::Item;
+                type Store = composition_owner::ffi::Store;
+                fn again(s: &Store) -> &CxxVector<CxxOptional<Element>>;
+                fn more(s: &Store) -> &CxxVector<CxxOptional<i32>>;
+                #[cxx_name = "pointers"]
+                fn handles(s: &Store) -> &CxxVector<SharedPtr<i32>>;
+                #[cxx_name = "pair_array_list"]
+                fn imported_pair_array_list(s: &Store) -> &CxxList<CxxPair<i32, CxxArray<u16, 3>>>;
+                #[cxx_name = "other_list"]
+                fn imported_other_list(s: &Store) -> &CxxList<CxxPair<i32, CxxArray<u16, 4>>>;
+                #[cxx_name = "weights"]
+                fn imported_weights(s: &Store) -> &CxxMap<i32, i32>;
+            }
+            #[cxx_reuse(composition_owner::ffi)]
+            impl CxxVector<CxxOptional<i32>> {}
+            #[cxx_reuse(composition_owner::ffi)]
+            impl CxxVector<SharedPtr<i32>> {}
+            #[cxx_reuse(composition_owner::ffi)]
+            impl CxxList<CxxPair<i32, CxxArray<u16, 3>>> {}
+            #[cxx_reuse(composition_owner::ffi)]
+            impl CxxPair<i32, CxxArray<u16, 3>> {}
+            #[cxx_reuse(composition_owner::ffi)]
+            impl CxxArray<u16, 3> {}
+            #[cxx_reuse(composition_owner::ffi)]
+            impl CxxList<CxxPair<i32, CxxArray<u16, 4>>> {}
+            #[cxx_reuse(composition_owner::ffi)]
+            impl CxxPair<i32, CxxArray<u16, 4>> {}
+            #[cxx_reuse(composition_owner::ffi)]
+            impl CxxArray<u16, 4> {}
+            #[cxx_reuse(composition_owner::ffi)]
+            impl CxxMap<i32, i32> {}
+        }
+    });
+
+    let owner_names = enum_names(&owner);
+    let mut unique = owner_names.clone();
+    unique.sort();
+    unique.dedup();
+    assert_eq!(owner_names.len(), unique.len(), "{owner_names:?}");
+    assert_eq!(
+        owner_names
+            .iter()
+            .filter(|name| name.starts_with("cxxbridgeOpsNativeRead_"))
+            .count(),
+        7
+    );
+    assert_eq!(
+        owner_names
+            .iter()
+            .filter(|name| name.starts_with("cxxbridgeOpsNativeLookup_"))
+            .count(),
+        1
+    );
+    // Existing standard marker names stay unchanged.
+    assert!(owner.contains("cxxbridgeOps_3std_6vector_3std_8optional_3std_7int32_t"));
+    assert!(owner.contains("cxxbridgeOpsRead_3std_10shared_ptr_3std_7int32_t"));
+
+    let owner_compact = compact(&owner);
+    assert_eq!(owner_compact.matches("$measure\"").count(), 7);
+    assert_eq!(owner_compact.matches("$project\"").count(), 7);
+    assert_eq!(owner_compact.matches("$lookup\"").count(), 1);
+
+    let reuse_names = enum_names(&reuse);
+    let mut unique_reuse = reuse_names.clone();
+    unique_reuse.sort();
+    unique_reuse.dedup();
+    assert_eq!(reuse_names.len(), unique_reuse.len(), "{reuse_names:?}");
+    let reuse_compact = compact(&reuse);
+    for absent in [
+        "$measure\"",
+        "$project\"",
+        "$lookup\"",
+        "$read\"",
+        "$read_vector$",
+        "$drop\"",
+        "$clone\"",
+        "$new\"",
+        "$reserve\"",
+        "$try_reserve\"",
+    ] {
+        assert!(!reuse_compact.contains(absent), "consumer emitted {absent}");
+    }
+    assert!(reuse_compact.contains("NativeRead<composition_owner::ffi::cxxbridgeOpsNativeRead_"));
+    assert!(!reuse_compact.contains("Lookup<"));
+    assert!(!reuse_compact.contains("RustRead<"));
+}
