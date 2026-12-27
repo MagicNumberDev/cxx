@@ -2,6 +2,10 @@
 mod ffi {
     unsafe extern "C++" {
         include!("demo/text.hpp");
+        #[cfg(feature = "unicode20")]
+        fn head(v: CxxSpan<&[i32]>) -> CxxSpan<&[i32]>;
+        #[cfg(feature = "unicode20")]
+        fn update<'a>(v: CxxSpan<&'a mut [i32]>) -> Result<CxxSpan<&'a mut [i32]>>;
         fn own16(s: CxxU16StringView<'_>) -> Result<UniquePtr<CxxU16String>>;
         fn borrow16<'a>(s: &'a CxxBasicString<CxxChar16>) -> CxxU16StringView<'a>;
         fn texts() -> &'static CxxVector<CxxOptional<CxxU32String>>;
@@ -31,9 +35,17 @@ mod ffi {
     }
 
     extern "Rust" {
+        #[cfg(feature = "unicode20")]
+        fn rust_span(v: CxxSpan<&mut [i32]>) -> CxxSpan<&mut [i32]>;
         fn rust_echo(value: CxxStringView<'_>) -> CxxStringView<'_>;
         fn rust_checked(value: CxxStringView<'_>) -> Result<CxxStringView<'_>>;
     }
+}
+
+#[cfg(feature = "unicode20")]
+fn rust_span(mut v: cxx::CxxSpan<&mut [i32]>) -> cxx::CxxSpan<&mut [i32]> {
+    v[0] += 1;
+    v
 }
 
 fn rust_echo(value: cxx::CxxStringView<'_>) -> cxx::CxxStringView<'_> {
@@ -110,6 +122,18 @@ pub fn exercise() {
     );
     #[cfg(feature = "unicode20")]
     {
+        let mut data = [3, 5, 11];
+        let shared = cxx::CxxSpan::from(&data[..]);
+        let first = ffi::head(shared);
+        assert_eq!(first.as_ptr(), shared.as_ptr());
+        assert_eq!(&*first, &[3]);
+        assert!(ffi::head((&[][..]).into()).is_empty());
+        let p = data.as_ptr();
+        let mut writable = ffi::update((&mut data[..]).into()).unwrap();
+        assert_eq!(writable.as_ptr(), p);
+        writable[2] *= 2;
+        assert_eq!(data, [4, 6, 22]);
+        assert!(ffi::update((&mut [][..]).into()).is_err());
         let raw = [cxx::CxxChar8(0xff)];
         assert!(
             ffi::echo8(cxx::CxxU8StringView::from_units(&raw))

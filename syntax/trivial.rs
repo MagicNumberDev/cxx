@@ -98,7 +98,7 @@ pub(crate) fn required_trivial_reasons<'a>(
                     insist_extern_types_are_trivial(ident, reason);
                 }
             }
-            Type::SliceRef(ty) => {
+            Type::Span(ty) | Type::SliceRef(ty) => {
                 if let Type::Ident(ident) = &ty.inner {
                     let reason = TrivialReason::SliceElement(ty);
                     insist_extern_types_are_trivial(ident, reason);

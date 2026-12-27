@@ -856,6 +856,7 @@ fn expand_cxx_function_shim(efn: &ExternFn, types: &Types) -> TokenStream {
             }
             Type::Str(_) => quote_spanned!(span=> ::cxx::private::RustStr::from(#var)),
             ty if ty.string_view().is_some() => quote_spanned!(span=> ::cxx::private::ViewRepr::from_view(#var)),
+            Type::Span(_) => quote_spanned!(span=> ::cxx::private::SpanRepr::from(#var)),
             Type::SliceRef(ty) => match ty.mutable {
                 false => quote_spanned!(span=> ::cxx::private::RustSlice::from_ref(#var)),
                 true => quote_spanned!(span=> ::cxx::private::RustSlice::from_mut(#var)),
@@ -884,10 +885,14 @@ fn expand_cxx_function_shim(efn: &ExternFn, types: &Types) -> TokenStream {
         .map(|arg| {
             let var = &arg.name.rust;
             let span = var.span();
+            let value = match &arg.ty {
+                Type::Apply(_) => encode_value(&arg.ty, quote!(#var)),
+                _ => quote!(#var),
+            };
             // These are arguments for which C++ has taken ownership of the data
             // behind the mut reference it received.
             quote_spanned! {span=>
-                let mut #var = ::cxx::core::mem::MaybeUninit::new(#var);
+                let mut #var = ::cxx::core::mem::MaybeUninit::new(#value);
             }
         })
         .collect::<TokenStream>();
@@ -920,6 +925,7 @@ fn expand_cxx_function_shim(efn: &ExternFn, types: &Types) -> TokenStream {
     let mut expr;
     if let Some(ret) = &efn.ret {
         expr = match ret {
+            Type::Apply(_) => decode_value(ret, call),
             Type::Ident(ident) if ident.rust == RustString => {
                 quote_spanned!(span=> #call.into_string())
             }
@@ -970,6 +976,7 @@ fn expand_cxx_function_shim(efn: &ExternFn, types: &Types) -> TokenStream {
             }
             Type::Str(_) => quote_spanned!(span=> #call.as_str()),
             ty if ty.string_view().is_some() => quote_spanned!(span=> #call.into_view()),
+            Type::Span(_) => quote_spanned!(span=> #call.into_span()),
             Type::SliceRef(slice) => {
                 let inner = &slice.inner;
                 match slice.mutable {
@@ -1281,6 +1288,10 @@ fn expand_rust_function_shim_impl(
                 requires_unsafe = true;
                 quote_spanned!(span=> #var.as_str())
             }
+            Type::Span(_) => {
+                requires_unsafe = true;
+                quote_spanned!(span=> #var.into_span())
+            }
             ty if ty.string_view().is_some() => {
                 requires_unsafe = true;
                 quote_spanned!(span=> #var.into_view())
@@ -1292,6 +1303,10 @@ fn expand_rust_function_shim_impl(
                     false => quote_spanned!(span=> #var.as_slice::<#inner>()),
                     true => quote_spanned!(span=> #var.as_mut_slice::<#inner>()),
                 }
+            }
+            Type::Apply(_) => {
+                requires_unsafe = true;
+                decode_value(&arg.ty, quote!(::cxx::core::ptr::read(#var)))
             }
             ty if types.needs_indirect_abi(ty) => {
                 requires_unsafe = true;
@@ -1326,6 +1341,10 @@ fn expand_rust_function_shim_impl(
 
     let span = body_span;
     let conversion = sig.ret.as_ref().and_then(|ret| match ret {
+        Type::Apply(_) => {
+            let encoded = encode_value(ret, quote!(__v));
+            Some(quote!((|__v: #ret| #encoded)))
+        }
         Type::Ident(ident) if ident.rust == RustString => {
             Some(quote_spanned!(span=> ::cxx::private::RustString::from))
         }
@@ -1343,6 +1362,7 @@ fn expand_rust_function_shim_impl(
             },
             _ => None,
         },
+        Type::Span(_) => Some(quote_spanned!(span=> ::cxx::private::SpanRepr::from)),
         Type::Str(_) => Some(quote_spanned!(span=> ::cxx::private::RustStr::from)),
         ty if ty.string_view().is_some() => {
             Some(quote_spanned!(span=> ::cxx::private::ViewRepr::from_view))
@@ -2594,8 +2614,62 @@ fn indirect_return(sig: &Signature, types: &Types, lang: Lang) -> bool {
     })
 }
 
+// Conversion is recursive only for values with a distinct bridge layout.
+// Handles inside a value retain their existing in-place representation.
+fn value_repr(ty: &Type) -> TokenStream {
+    match ty {
+        Type::Apply(a) => {
+            let inner = value_repr(&a.args[0]);
+            quote!(::cxx::private::RustOption<#inner>)
+        }
+        Type::RustVec(t) => {
+            let elem = &t.inner;
+            quote!(::cxx::private::RustVec<#elem>)
+        }
+        Type::RustBox(_) => quote!(*mut ::cxx::core::ffi::c_void),
+        ty if ty == RustString => quote!(::cxx::private::RustString),
+        _ => quote!(#ty),
+    }
+}
+
+fn encode_value(ty: &Type, expr: TokenStream) -> TokenStream {
+    match ty {
+        Type::Apply(a) => {
+            let inner = encode_value(&a.args[0], quote!(__value));
+            quote!(::cxx::private::RustOption::from_option((#expr).map(|__value| #inner)))
+        }
+        Type::RustBox(_) => {
+            quote!(::cxx::alloc::boxed::Box::into_raw(#expr).cast::<::cxx::core::ffi::c_void>())
+        }
+        Type::RustVec(_) => quote!(::cxx::private::RustVec::from(#expr)),
+        ty if ty == RustString => quote!(::cxx::private::RustString::from(#expr)),
+        _ => expr,
+    }
+}
+
+fn decode_value(ty: &Type, expr: TokenStream) -> TokenStream {
+    match ty {
+        Type::Apply(a) => {
+            let inner = decode_value(&a.args[0], quote!(__value));
+            quote!((#expr).into_option().map(|__value| #inner))
+        }
+        Type::RustBox(_) => quote!(::cxx::alloc::boxed::Box::from_raw((#expr).cast())),
+        Type::RustVec(_) => quote!((#expr).into_vec()),
+        ty if ty == RustString => quote!((#expr).into_string()),
+        _ => expr,
+    }
+}
+
 fn expand_extern_type(ty: &Type, types: &Types, proper: bool) -> TokenStream {
     match ty {
+        Type::Span(s) => {
+            if s.mutable {
+                quote!(::cxx::private::SpanRepr<*mut ::cxx::core::ffi::c_void>)
+            } else {
+                quote!(::cxx::private::SpanRepr<*const ::cxx::core::ffi::c_void>)
+            }
+        }
+        Type::Apply(_) => value_repr(ty),
         ty if ty.string_view().is_some() => quote!(::cxx::private::ViewRepr),
         Type::Ident(ident) if ident.rust == RustString => {
             let span = ident.rust.span();

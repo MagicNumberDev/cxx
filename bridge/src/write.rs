@@ -47,7 +47,7 @@ fn write_extension_guard(out: &mut OutFile, apis: &[Api], types: &Types) {
         || !out.include.code_units.is_empty()
         || !types.instances.is_empty()
         || types.into_iter().any(|ty| {
-            matches!(ty, Type::CxxOptional(_))
+            matches!(ty, Type::CxxOptional(_) | Type::Apply(_) | Type::Span(_))
                 || (ty
                     .native_constructor()
                     .is_some_and(|t| t.inner.native_constructor().is_some())
@@ -329,6 +329,7 @@ fn pick_includes_and_builtins(out: &mut OutFile, apis: &[Api]) {
                 Some(Char(kind)) => out.include.code_unit(kind),
                 Some(Bool | F32 | F64) | None => {}
             },
+            Type::Apply(_) => {}
             Type::RustBox(_) => out.builtin.rust_box = true,
             Type::RustVec(_) => out.builtin.rust_vec = true,
             Type::UniquePtr(_) => out.include.memory = true,
@@ -337,6 +338,10 @@ fn pick_includes_and_builtins(out: &mut OutFile, apis: &[Api]) {
             Type::CxxVector(_) => out.include.vector = true,
             Type::CxxOptional(_) => out.include.optional = true,
             Type::Fn(_) => out.builtin.rust_fn = true,
+            Type::Span(_) => {
+                out.include.span = true;
+                out.builtin.span = !out.header;
+            }
             Type::SliceRef(_) => out.builtin.rust_slice = true,
             Type::Array(_) => out.include.array = true,
             Type::Ref(_) | Type::Void(_) | Type::Ptr(_) => {}
@@ -1200,7 +1205,7 @@ fn write_cxx_function_shim<'a>(out: &mut OutFile<'a>, efn: &'a ExternFn) {
     }
     match &efn.ret {
         Some(Type::Ref(_)) => write!(out, "&"),
-        Some(ty) if ty.string_view().is_some() => write!(out, "::rust::repr::from_view("),
+        Some(ty) if is_native_view(ty) => write!(out, "::rust::repr::from_view("),
         Some(Type::Str(_)) if !indirect_return => {
             out.builtin.rust_str_repr = true;
             write!(out, "::rust::impl<::rust::Str>::repr(");
@@ -1224,13 +1229,9 @@ fn write_cxx_function_shim<'a>(out: &mut OutFile<'a>, efn: &'a ExternFn) {
         if i > 0 {
             write!(out, ", ");
         }
-        if let Some(kind) = arg.ty.string_view() {
-            write!(
-                out,
-                "::rust::repr::to_view<{}>({})",
-                kind.cpp(),
-                arg.name.cxx
-            );
+        if is_native_view(&arg.ty) {
+            write_view_conversion(out, &arg.ty);
+            write!(out, "{})", arg.name.cxx);
         } else if !efn.sig.native_args.is_empty() {
             if native_arg_for(efn, arg).is_some() {
                 let native_arg = native_arg_for(efn, arg).unwrap();
@@ -1284,7 +1285,7 @@ fn write_cxx_function_shim<'a>(out: &mut OutFile<'a>, efn: &'a ExternFn) {
     match &efn.ret {
         Some(Type::RustBox(_)) => write!(out, ".into_raw()"),
         Some(Type::UniquePtr(_)) => write!(out, ".release()"),
-        Some(ty) if ty.string_view().is_some() => write!(out, ")"),
+        Some(ty) if is_native_view(ty) => write!(out, ")"),
         Some(Type::Str(_) | Type::SliceRef(_)) if !indirect_return => write!(out, ")"),
         _ => {}
     }
@@ -1442,7 +1443,7 @@ fn write_rust_function_decl_impl(
                 }
                 write!(out, "*");
             }
-            ret if ret.string_view().is_some() => write_indirect_return_type_space(out, ret),
+            ret if is_native_view(ret) => write_indirect_return_type_space(out, ret),
             ret => write_type_space(out, ret),
         }
         write!(out, "*return$");
@@ -1572,7 +1573,7 @@ fn write_rust_function_shim_impl(
                 }
                 write!(out, "*");
             }
-            ret if ret.string_view().is_some() => write_indirect_return_type(out, ret),
+            ret if is_native_view(ret) => write_indirect_return_type(out, ret),
             ret => write_type(out, ret),
         }
         writeln!(out, "> return$;");
@@ -1589,11 +1590,9 @@ fn write_rust_function_shim_impl(
                 write!(out, "(");
             }
             Type::Ref(_) => write!(out, "*"),
-            ty if ty.string_view().is_some() => write!(
-                out,
-                "::rust::repr::to_view<{}>(",
-                ty.string_view().unwrap().cpp()
-            ),
+            ty if is_native_view(ty) => {
+                write_view_conversion(out, ty);
+            }
             Type::Str(_) => {
                 out.builtin.rust_str_new_unchecked = true;
                 write!(out, "::rust::impl<::rust::Str>::new_unchecked(");
@@ -1621,7 +1620,7 @@ fn write_rust_function_shim_impl(
         if needs_comma {
             write!(out, ", ");
         }
-        if arg.ty.string_view().is_some() {
+        if is_native_view(&arg.ty) {
             write!(out, "::rust::repr::from_view({})", arg.name.cxx);
             needs_comma = true;
             continue;
@@ -1654,7 +1653,7 @@ fn write_rust_function_shim_impl(
     write!(out, ")");
     if !indirect_return
         && sig.ret.as_ref().is_some_and(|ty| {
-            ty.string_view().is_some()
+            is_native_view(ty)
                 || matches!(
                     ty,
                     Type::RustBox(_) | Type::UniquePtr(_) | Type::Str(_) | Type::SliceRef(_)
@@ -1674,11 +1673,10 @@ fn write_rust_function_shim_impl(
         write!(out, "  return ");
         match sig.ret.as_ref().unwrap() {
             Type::Ref(_) => write!(out, "*return$.value"),
-            ty if ty.string_view().is_some() => write!(
-                out,
-                "::rust::repr::to_view<{}>(return$.value)",
-                ty.string_view().unwrap().cpp()
-            ),
+            ty if is_native_view(ty) => {
+                write_view_conversion(out, ty);
+                write!(out, "return$.value)");
+            }
             _ => {
                 out.include.utility = true;
                 write!(out, "::std::move(return$.value)");
@@ -1707,8 +1705,28 @@ fn indirect_return(sig: &Signature, types: &Types, lang: Lang) -> bool {
     })
 }
 
+fn is_native_view(ty: &Type) -> bool {
+    matches!(ty, Type::Span(_)) || ty.string_view().is_some()
+}
+
+fn write_view_conversion(out: &mut OutFile, ty: &Type) {
+    if let Type::Span(s) = ty {
+        write!(out, "::rust::repr::to_span<");
+        write_type(out, &s.inner);
+        write!(out, ">(");
+    } else {
+        write!(
+            out,
+            "::rust::repr::to_view<{}>(",
+            ty.string_view().unwrap().cpp()
+        );
+    }
+}
+
 fn write_indirect_return_type(out: &mut OutFile, ty: &Type) {
     match ty {
+        Type::Span(s) if s.mutable => write!(out, "::rust::repr::MutableSpan"),
+        Type::Span(_) => write!(out, "::rust::repr::Span"),
         ty if ty.string_view().is_some() => write!(out, "::rust::repr::StringView"),
         Type::RustBox(ty) | Type::UniquePtr(ty) => {
             write_type_space(out, &ty.inner);
@@ -1737,7 +1755,7 @@ fn write_indirect_return_type_space(out: &mut OutFile, ty: &Type) {
 fn write_extern_return_type_space(out: &mut OutFile, sig: &Signature, lang: Lang) {
     match &sig.ret {
         Some(_) if indirect_return(sig, out.types, lang) => write!(out, "void "),
-        Some(ty) if ty.string_view().is_some() => write_indirect_return_type_space(out, ty),
+        Some(ty) if is_native_view(ty) => write_indirect_return_type_space(out, ty),
         Some(Type::RustBox(ty) | Type::UniquePtr(ty)) => {
             write_type_space(out, &ty.inner);
             write!(out, "*");
@@ -1759,7 +1777,7 @@ fn write_extern_return_type_space(out: &mut OutFile, sig: &Signature, lang: Lang
 
 fn write_extern_arg(out: &mut OutFile, arg: &Var) {
     match &arg.ty {
-        ty if ty.string_view().is_some() => write_indirect_return_type_space(out, ty),
+        ty if is_native_view(ty) => write_indirect_return_type_space(out, ty),
         Type::RustBox(ty) | Type::UniquePtr(ty) | Type::CxxVector(ty) => {
             write_type_space(out, &ty.inner);
             write!(out, "*");
@@ -1784,6 +1802,16 @@ fn stringify_type(ty: &Type, types: &Types) -> String {
 
 fn write_type_to_generic_writer(out: &mut impl InfallibleWrite, ty: &Type, types: &Types) {
     match ty {
+        Type::Apply(a) => {
+            write!(out, "{}<", a.kind.cpp());
+            for (i, arg) in a.args.iter().enumerate() {
+                if i > 0 {
+                    write!(out, ", ");
+                }
+                write_type_to_generic_writer(out, arg, types);
+            }
+            write!(out, ">");
+        }
         Type::Ident(ident) => write_named_type_to_generic_writer(out, ident, types),
         Type::RustBox(ty) => {
             write!(out, "::rust::Box<");
@@ -1836,6 +1864,14 @@ fn write_type_to_generic_writer(out: &mut impl InfallibleWrite, ty: &Type, types
         }
         Type::Str(_) => {
             write!(out, "::rust::Str");
+        }
+        Type::Span(slice) => {
+            write!(out, "::std::span<");
+            if !slice.mutable {
+                write!(out, "const ");
+            }
+            write_type_to_generic_writer(out, &slice.inner, types);
+            write!(out, ">");
         }
         Type::SliceRef(slice) => {
             write!(out, "::rust::Slice<");
@@ -1909,6 +1945,7 @@ fn write_type_space_to_generic_writer(out: &mut impl InfallibleWrite, ty: &Type,
 fn write_space_after_type(out: &mut impl InfallibleWrite, ty: &Type) {
     match ty {
         Type::Ident(_)
+        | Type::Apply(_)
         | Type::RustBox(_)
         | Type::UniquePtr(_)
         | Type::SharedPtr(_)
@@ -1917,6 +1954,7 @@ fn write_space_after_type(out: &mut impl InfallibleWrite, ty: &Type) {
         | Type::CxxVector(_)
         | Type::CxxOptional(_)
         | Type::RustVec(_)
+        | Type::Span(_)
         | Type::SliceRef(_)
         | Type::Fn(_)
         | Type::Array(_) => write!(out, " "),

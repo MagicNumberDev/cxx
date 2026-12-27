@@ -13,6 +13,7 @@
 #include <initializer_list>
 #include <iosfwd>
 #include <iterator>
+#include <memory>
 #include <new>
 #include <stdexcept>
 #include <string>
@@ -35,6 +36,65 @@
 
 namespace rust {
 inline namespace cxxbridge1 {
+
+// An explicit by-value carrier. Only the active payload has a lifetime.
+// A moved-from Option is empty, including after a move into a throwing call.
+#ifndef CXXBRIDGE1_RUST_OPTION
+#define CXXBRIDGE1_RUST_OPTION
+template <typename T>
+class Option final {
+  static_assert(std::is_nothrow_move_constructible<T>::value,
+                "rust::Option requires nonthrowing ownership transfer");
+  static_assert(std::is_nothrow_destructible<T>::value,
+                "rust::Option requires nonthrowing destruction");
+
+public:
+  Option() noexcept : present(false) {}
+  explicit Option(T value) noexcept : present(true) {
+    ::new (static_cast<void *>(std::addressof(payload))) T(std::move(value));
+  }
+  Option(Option &&other) noexcept : present(false) { take(other); }
+  Option &operator=(Option &&other) & noexcept {
+    if (this != &other) {
+      reset();
+      take(other);
+    }
+    return *this;
+  }
+  ~Option() noexcept { reset(); }
+
+  bool is_some() const noexcept { return present; }
+  bool is_none() const noexcept { return !present; }
+  explicit operator bool() const noexcept { return present; }
+  const T *as_ref() const & noexcept {
+    return present ? std::addressof(payload) : nullptr;
+  }
+  const T *as_ref() const && = delete;
+  T *as_mut() & noexcept {
+    return present ? std::addressof(payload) : nullptr;
+  }
+  void reset() noexcept {
+    if (T *p = as_mut()) {
+      present = false;
+      p->~T();
+    }
+  }
+
+private:
+  void take(Option &other) noexcept {
+    if (T *p = other.as_mut()) {
+      ::new (static_cast<void *>(std::addressof(payload))) T(std::move(*p));
+      present = true;
+      other.reset();
+    }
+  }
+
+  union {
+    T payload;
+  };
+  bool present;
+};
+#endif // CXXBRIDGE1_RUST_OPTION
 
 struct unsafe_bitcopy_t;
 

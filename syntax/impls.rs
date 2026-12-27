@@ -43,6 +43,7 @@ impl Hash for Type {
     fn hash<H: Hasher>(&self, state: &mut H) {
         mem::discriminant(self).hash(state);
         match self {
+            Type::Apply(t) => t.hash(state),
             Type::Ident(t) => t.hash(state),
             Type::RustBox(t) => t.hash(state),
             Type::UniquePtr(t) => t.hash(state),
@@ -55,7 +56,7 @@ impl Hash for Type {
             Type::CxxVector(t) => t.hash(state),
             Type::CxxOptional(t) => t.hash(state),
             Type::Fn(t) => t.hash(state),
-            Type::SliceRef(t) => t.hash(state),
+            Type::Span(t) | Type::SliceRef(t) => t.hash(state),
             Type::Array(t) => t.hash(state),
             Type::Void(_) => {}
         }
@@ -67,6 +68,7 @@ impl Eq for Type {}
 impl PartialEq for Type {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
+            (Type::Apply(lhs), Type::Apply(rhs)) => lhs == rhs,
             (Type::Ident(lhs), Type::Ident(rhs)) => lhs == rhs,
             (Type::RustBox(lhs), Type::RustBox(rhs)) => lhs == rhs,
             (Type::UniquePtr(lhs), Type::UniquePtr(rhs)) => lhs == rhs,
@@ -78,7 +80,9 @@ impl PartialEq for Type {
             (Type::CxxVector(lhs), Type::CxxVector(rhs)) => lhs == rhs,
             (Type::CxxOptional(lhs), Type::CxxOptional(rhs)) => lhs == rhs,
             (Type::Fn(lhs), Type::Fn(rhs)) => lhs == rhs,
-            (Type::SliceRef(lhs), Type::SliceRef(rhs)) => lhs == rhs,
+            (Type::Span(lhs), Type::Span(rhs)) | (Type::SliceRef(lhs), Type::SliceRef(rhs)) => {
+                lhs == rhs
+            }
             (Type::Void(_), Type::Void(_)) => true,
             (_, _) => false,
         }

@@ -12,6 +12,11 @@ where
 {
     match ty {
         Type::Ident(_) | Type::Str(_) | Type::Void(_) => {}
+        Type::Apply(a) => {
+            for arg in &a.args {
+                visitor.visit_type(arg);
+            }
+        }
         Type::RustBox(ty)
         | Type::UniquePtr(ty)
         | Type::SharedPtr(ty)
@@ -22,7 +27,7 @@ where
         Type::Ref(r) => visitor.visit_type(&r.inner),
         Type::Ptr(p) => visitor.visit_type(&p.inner),
         Type::Array(a) => visitor.visit_type(&a.inner),
-        Type::SliceRef(s) => visitor.visit_type(&s.inner),
+        Type::Span(s) | Type::SliceRef(s) => visitor.visit_type(&s.inner),
         Type::Fn(fun) => {
             if let Some(ret) = &fun.ret {
                 visitor.visit_type(ret);

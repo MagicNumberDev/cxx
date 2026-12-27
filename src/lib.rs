@@ -446,12 +446,14 @@ mod native_string;
 mod opaque;
 pub mod optional;
 mod result;
+mod rust_option;
 mod rust_slice;
 mod rust_str;
 mod rust_string;
 mod rust_type;
 mod rust_vec;
 mod shared_ptr;
+mod span;
 #[path = "cxx_string.rs"]
 mod string;
 mod string_view;
@@ -471,6 +473,7 @@ pub use crate::exception::Exception;
 pub use crate::extern_type::{ExternType, kind};
 pub use crate::native_string::*;
 pub use crate::shared_ptr::SharedPtr;
+pub use crate::span::CxxSpan;
 pub use crate::string::CxxString;
 pub use crate::string_view::{
     CxxBasicStringView, CxxStringView, CxxU8StringView, CxxU16StringView, CxxU32StringView,
@@ -504,6 +507,7 @@ pub mod private {
     pub use crate::opaque::Opaque;
     #[cfg(feature = "alloc")]
     pub use crate::result::{Result, r#try};
+    pub use crate::rust_option::RustOption;
     pub use crate::rust_slice::RustSlice;
     pub use crate::rust_str::RustStr;
     #[cfg(feature = "alloc")]
@@ -513,6 +517,7 @@ pub mod private {
     };
     #[cfg(feature = "alloc")]
     pub use crate::rust_vec::RustVec;
+    pub use crate::span::SpanRepr;
     pub use crate::string::StackString;
     pub use crate::string_view::ViewRepr;
     pub use crate::unwind::prevent_unwind;

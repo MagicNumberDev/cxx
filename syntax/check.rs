@@ -53,10 +53,18 @@ fn do_typecheck(cx: &mut Check) {
         let inner = match ty {
             Type::Ref(t) => Some(&t.inner),
             Type::Ptr(t) => Some(&t.inner),
-            Type::SliceRef(t) => Some(&t.inner),
+            Type::Span(t) | Type::SliceRef(t) => Some(&t.inner),
             Type::Array(t) => Some(&t.inner),
             _ => ty.native_constructor().map(|t| &t.inner),
         };
+        if inner.is_some_and(|t| matches!(t, Type::Span(_))) {
+            cx.error(ty, "CxxSpan requires a by-value bridge boundary");
+            continue;
+        }
+        if inner.is_some_and(|t| matches!(t, Type::Apply(_))) {
+            cx.error(ty, "Rust value carriers require a by-value bridge boundary");
+            continue;
+        }
         if inner.is_some_and(|t| t.string_view().is_some()) {
             cx.error(
                 ty,
@@ -68,6 +76,37 @@ fn do_typecheck(cx: &mut Check) {
             check_native_identity(cx, t);
         }
         match ty {
+            Type::Apply(a) => {
+                if cx.types.resolutions.contains_key(&a.name) {
+                    cx.error(ty, format!("{} conflicts with a declared type", a.name));
+                }
+                for arg in &a.args {
+                    let supported = match arg {
+                        Type::Ident(i) => {
+                            (Atom::from(&i.rust).is_some() || cx.types.enums.contains_key(&i.rust))
+                                && !is_unsized(cx.types, arg)
+                                && arg.string_view().is_none()
+                                && i.generics.lifetimes.is_empty()
+                        }
+                        Type::Apply(_)
+                        | Type::RustBox(_)
+                        | Type::RustVec(_)
+                        | Type::UniquePtr(_)
+                        | Type::SharedPtr(_)
+                        | Type::WeakPtr(_) => true,
+                        _ => false,
+                    };
+                    if !supported {
+                        cx.error(
+                            arg,
+                            format!(
+                                "unsupported {} payload; expected an owned bridge value",
+                                a.name
+                            ),
+                        );
+                    }
+                }
+            }
             Type::Ident(ident) => check_type_ident(cx, ident),
             Type::RustBox(ptr) => check_type_box(cx, ptr),
             Type::RustVec(ty) => check_type_rust_vec(cx, ty),
@@ -79,6 +118,17 @@ fn do_typecheck(cx: &mut Check) {
             Type::Ptr(ty) => check_type_ptr(cx, ty),
             Type::Array(array) => check_type_array(cx, array),
             Type::Fn(ty) => check_type_fn(cx, ty),
+            Type::Span(s) => {
+                if !matches!(&s.inner, Type::Ident(i) if !cx.types.rust.contains(&i.rust) && i.rust != RustString)
+                {
+                    cx.error(
+                        ty,
+                        "CxxSpan requires a contiguous element with a shared layout",
+                    );
+                } else {
+                    check_type_slice_ref(cx, s);
+                }
+            }
             Type::SliceRef(ty) => check_type_slice_ref(cx, ty),
             Type::CxxOptional(ty) => check_type_cxx_optional(cx, ty),
             Type::Str(_) | Type::Void(_) => {}
@@ -433,7 +483,14 @@ fn check_api_struct(cx: &mut Check, strct: &Struct) {
     }
 
     for field in &strct.fields {
-        if field.ty.string_view().is_some() {
+        if matches!(field.ty, Type::Span(_)) {
+            cx.error(field, "CxxSpan cannot be a field of a shared struct");
+        } else if matches!(field.ty, Type::Apply(_)) {
+            cx.error(
+                field,
+                "Rust value carriers cannot be fields of shared structs",
+            );
+        } else if field.ty.string_view().is_some() {
             cx.error(
                 field,
                 "native string views cannot be fields of shared structs",
@@ -648,7 +705,7 @@ fn check_api_fn(cx: &mut Check, efn: &ExternFn) {
     }
 
     if let Some(ty) = &efn.ret {
-        if ty.string_view().is_some() {
+        if ty.string_view().is_some() || matches!(ty, Type::Span(_)) {
             check_view_return(cx, efn, ty);
         }
         if let Type::Fn(_) = ty {
@@ -674,27 +731,49 @@ fn check_api_fn(cx: &mut Check, efn: &ExternFn) {
 // Trust the foreign implementation to uphold the declared borrow, but require
 // an explicit static contract or an input borrow it can be tied to.
 fn check_view_return(cx: &mut Check, efn: &ExternFn, ty: &Type) {
-    let Type::Ident(view) = ty else { return };
-    let Some(lt) = view.generics.lifetimes.first() else {
-        return;
+    let (lifetime, mutable, kind) = match ty {
+        Type::Span(s) => (s.lifetime.as_ref(), s.mutable, "CxxSpan"),
+        Type::Ident(view) => (view.generics.lifetimes.first(), false, "string view"),
+        _ => return,
     };
-    let matches = |source: Option<&Lifetime>| lt.ident == "_" || source == Some(lt);
-    if lt.ident == "static"
-        || efn.receiver().is_some_and(|r| matches(r.lifetime.as_ref()))
+    // Method lifetime elision chooses the receiver even if another
+    // parameter happens to be mutable.
+    if mutable
+        && lifetime.is_none_or(|lt| lt.ident == "_")
+        && efn.receiver().is_some_and(|r| !r.mutable)
+    {
+        cx.error(
+            ty,
+            "CxxSpan return lifetime must be tied to an exclusive input borrow",
+        );
+        return;
+    }
+    let accepts = |source: Option<&Lifetime>, exclusive: bool| {
+        (!mutable || exclusive) && lifetime.is_none_or(|lt| lt.ident == "_" || source == Some(lt))
+    };
+    if (lifetime.is_some_and(|lt| lt.ident == "static") && (!mutable || efn.unsafety.is_some()))
+        || efn
+            .receiver()
+            .is_some_and(|r| accepts(r.lifetime.as_ref(), r.mutable))
         || efn.args.iter().any(|arg| match &arg.ty {
-            Type::Ref(r) | Type::Str(r) => matches(r.lifetime.as_ref()),
-            Type::SliceRef(s) => matches(s.lifetime.as_ref()),
+            Type::Ref(r) | Type::Str(r) => accepts(r.lifetime.as_ref(), r.mutable),
+            Type::Span(s) | Type::SliceRef(s) => accepts(s.lifetime.as_ref(), s.mutable),
             Type::Ident(id) if arg.ty.string_view().is_some() => {
-                matches(id.generics.lifetimes.first())
+                accepts(id.generics.lifetimes.first(), false)
             }
             _ => false,
         })
     {
         return;
     }
+    let source = if mutable {
+        "an exclusive input borrow"
+    } else {
+        "an input borrow or explicitly 'static"
+    };
     cx.error(
         ty,
-        "string view return lifetime must be tied to an input borrow or explicitly 'static",
+        format!("{kind} return lifetime must be tied to {source}"),
     );
 }
 
@@ -769,7 +848,12 @@ fn is_borrowed_type(ty: &Type) -> bool {
     ty.string_view().is_some()
         || matches!(
             ty,
-            Type::Ref(_) | Type::Ptr(_) | Type::Str(_) | Type::SliceRef(_) | Type::Fn(_)
+            Type::Ref(_)
+                | Type::Ptr(_)
+                | Type::Str(_)
+                | Type::Span(_)
+                | Type::SliceRef(_)
+                | Type::Fn(_)
         )
 }
 
@@ -913,7 +997,7 @@ fn check_mut_return_restriction(cx: &mut Check, efn: &ExternFn) {
 
     match &efn.ret {
         Some(Type::Ref(ty)) if ty.mutable => {}
-        Some(Type::SliceRef(slice)) if slice.mutable => {}
+        Some(Type::Span(slice) | Type::SliceRef(slice)) if slice.mutable => {}
         _ => return,
     }
 
@@ -938,7 +1022,7 @@ fn check_mut_return_restriction(cx: &mut Check, efn: &ExternFn) {
         fn visit_type(&mut self, ty: &'t Type) {
             self.found |= match ty {
                 Type::Ref(ty) => ty.mutable,
-                Type::SliceRef(slice) => slice.mutable,
+                Type::Span(slice) | Type::SliceRef(slice) => slice.mutable,
                 Type::Ident(ident) if Atom::from(&ident.rust).is_none() => {
                     match self.cx.types.try_resolve(ident) {
                         Some(resolve) => !resolve.generics.lifetimes.is_empty(),
@@ -974,6 +1058,7 @@ fn check_reserved_name(cx: &mut Check, ident: &Ident) {
         || ident == "WeakPtr"
         || ident == "Vec"
         || ident == "CxxVector"
+        || ident == "CxxSpan"
         || ident == "CxxBasicString"
         || ident == "CxxBasicStringView"
         || ident == "str"
@@ -1020,6 +1105,7 @@ fn is_unsized(types: &Types, ty: &Type) -> bool {
                         && types.required_trivial.contains_key(ident)))
                 || types.rust.contains(ident)
         }
+        Type::Apply(_) => false,
         Type::Array(array) => is_unsized(types, &array.inner),
         Type::CxxVector(_) | Type::CxxOptional(_) | Type::Fn(_) | Type::Void(_) => true,
         Type::RustBox(_)
@@ -1030,6 +1116,7 @@ fn is_unsized(types: &Types, ty: &Type) -> bool {
         | Type::Ref(_)
         | Type::Ptr(_)
         | Type::Str(_)
+        | Type::Span(_)
         | Type::SliceRef(_) => false,
     }
 }
@@ -1089,6 +1176,7 @@ fn describe(types: &Types, ty: &Type) -> String {
                 ident.rust.to_string()
             }
         }
+        Type::Apply(a) => a.name.to_string(),
         Type::RustBox(_) => "Box".to_owned(),
         Type::RustVec(_) => "Vec".to_owned(),
         Type::UniquePtr(_) => "unique_ptr".to_owned(),
@@ -1099,6 +1187,7 @@ fn describe(types: &Types, ty: &Type) -> String {
         Type::Str(_) => "&str".to_owned(),
         Type::CxxVector(_) => "C++ vector".to_owned(),
         Type::CxxOptional(_) => "C++ optional".to_owned(),
+        Type::Span(_) => "CxxSpan".to_owned(),
         Type::SliceRef(_) => "slice".to_owned(),
         Type::Fn(_) => "function pointer".to_owned(),
         Type::Void(_) => "()".to_owned(),

@@ -62,6 +62,11 @@ impl Signature {
 
         fn collect_type<'a>(collect_lifetime: &mut impl FnMut(&'a Lifetime), ty: &'a Type) {
             match ty {
+                Type::Apply(a) => {
+                    for arg in &a.args {
+                        collect_type(collect_lifetime, arg);
+                    }
+                }
                 Type::Ident(named_type) => {
                     for lifetime in &named_type.generics.lifetimes {
                         collect_lifetime(lifetime);
@@ -87,7 +92,7 @@ impl Signature {
                     }
                 }
                 Type::Void(_) => {}
-                Type::SliceRef(ty) => {
+                Type::Span(ty) | Type::SliceRef(ty) => {
                     if let Some(lifetime) = &ty.lifetime {
                         collect_lifetime(lifetime);
                     }

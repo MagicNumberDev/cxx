@@ -469,6 +469,7 @@ impl<'a> Types<'a> {
 
     pub(crate) fn contains_elided_lifetime(&self, ty: &Type) -> bool {
         match ty {
+            Type::Apply(a) => a.args.iter().any(|t| self.contains_elided_lifetime(t)),
             Type::Ident(id) if ty.string_view().is_some() => {
                 id.generics.lifetimes.iter().any(|l| l.ident == "_")
             }
@@ -487,7 +488,9 @@ impl<'a> Types<'a> {
             Type::Ref(ty) => ty.lifetime.is_none() || self.contains_elided_lifetime(&ty.inner),
             Type::Ptr(ty) => self.contains_elided_lifetime(&ty.inner),
             Type::Str(ty) => ty.lifetime.is_none(),
-            Type::SliceRef(ty) => ty.lifetime.is_none() || self.contains_elided_lifetime(&ty.inner),
+            Type::Span(ty) | Type::SliceRef(ty) => {
+                ty.lifetime.is_none() || self.contains_elided_lifetime(&ty.inner)
+            }
             Type::Array(ty) => self.contains_elided_lifetime(&ty.inner),
             Type::Fn(_) | Type::Void(_) => false,
         }
@@ -506,7 +509,8 @@ impl<'a> Types<'a> {
                 // also considered local."
                 self.is_local(&ty1.inner)
             }
-            Type::Array(_)
+            Type::Apply(_)
+            | Type::Array(_)
             | Type::CxxVector(_)
             | Type::CxxOptional(_)
             | Type::Fn(_)
@@ -518,6 +522,7 @@ impl<'a> Types<'a> {
             | Type::Ref(_)
             | Type::Ptr(_)
             | Type::Str(_)
+            | Type::Span(_)
             | Type::SliceRef(_) => false,
         }
     }

@@ -38,6 +38,7 @@ pub(crate) struct Includes<'a> {
     pub memory: bool,
     pub new: bool,
     pub optional: bool,
+    pub span: bool,
     pub ranges: bool,
     pub stdexcept: bool,
     pub string: bool,
@@ -113,6 +114,7 @@ pub(super) fn write(out: &mut OutFile) {
         memory,
         new,
         optional,
+        span,
         ranges,
         stdexcept,
         string,
@@ -161,6 +163,16 @@ pub(super) fn write(out: &mut OutFile) {
     }
     if memory {
         writeln!(out, "#include <memory>");
+    }
+    if span {
+        writeln!(
+            out,
+            "#if (defined(_MSVC_LANG) && _MSVC_LANG < 202002L) || (!defined(_MSVC_LANG) && __cplusplus < 202002L)"
+        );
+        writeln!(out, "#error \"CxxSpan requires C++20 or later\"");
+        writeln!(out, "#else");
+        writeln!(out, "#include <span>");
+        writeln!(out, "#endif");
     }
     if optional {
         writeln!(

@@ -29,7 +29,7 @@ pub(crate) fn required_unpin_reasons<'a>(
     };
 
     for (ty, _cfgs) in all {
-        if let Type::SliceRef(slice) = ty
+        if let Type::Span(slice) | Type::SliceRef(slice) = ty
             && let Type::Ident(inner) = &slice.inner
             && slice.mutable
             && is_extern_type_alias(inner)

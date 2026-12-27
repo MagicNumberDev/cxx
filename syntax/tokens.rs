@@ -11,6 +11,7 @@ use syn::{Token, token};
 impl ToTokens for Type {
     fn to_tokens(&self, tokens: &mut TokenStream) {
         match self {
+            Type::Apply(a) => a.to_tokens(tokens),
             Type::Ident(ident) => {
                 if ident.rust == Char(CharKind::Narrow) {
                     let span = ident.rust.span();
@@ -39,6 +40,10 @@ impl ToTokens for Type {
             Type::Array(a) => a.to_tokens(tokens),
             Type::Fn(f) => f.to_tokens(tokens),
             Type::Void(span) => tokens.extend(quote_spanned!(*span=> ())),
+            Type::Span(r) => {
+                let span = r.ampersand.span;
+                tokens.extend(quote_spanned!(span=> ::cxx::CxxSpan<#r>));
+            }
             Type::SliceRef(r) => r.to_tokens(tokens),
         }
     }

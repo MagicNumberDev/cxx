@@ -13,6 +13,56 @@ const BRIDGE0: &str = r#"
 "#;
 
 #[test]
+fn span_requires_a_slice_and_matching_permission() {
+    for (decl, diagnostic) in [
+        ("fn raw(v: CxxSpan<i32>);", "expected CxxSpan"),
+        (
+            "fn wrong(v: CxxSpan<&[i32]>) -> CxxSpan<&mut [i32]>;",
+            "exclusive input",
+        ),
+        (
+            "fn other<'a,'b>(v: CxxSpan<&'a mut [i32]>, w: &'b i32) -> CxxSpan<&'b mut [i32]>;",
+            "exclusive input",
+        ),
+        ("fn free<'a>() -> CxxSpan<&'a [i32]>;", "input borrow"),
+        (
+            "fn invalid(x: &CxxSpan<&[i32]>);",
+            "by-value bridge boundary",
+        ),
+    ] {
+        let src = format!("#[cxx::bridge] mod ffi {{ unsafe extern \"C++\" {{ {decl} }} }}");
+        let Err(e) = generate_header_and_cc(src.parse().unwrap(), &Opt::default()) else {
+            panic!("unexpected success for {decl}");
+        };
+        assert!(e.to_string().contains(diagnostic), "{e}");
+    }
+}
+
+#[test]
+fn rust_option_uses_a_separate_value_carrier() {
+    for (decl, diagnostic) in [
+        ("fn borrow(v: &Option<i32>);", "by-value bridge boundary"),
+        (
+            "fn inside(v: &CxxOptional<Option<i32>>);",
+            "by-value bridge boundary",
+        ),
+        ("fn raw(v: Option<*const u8>);", "owned bridge value"),
+        ("fn invalid(v: Option<CxxString>);", "owned bridge value"),
+        (
+            "fn borrowed(v: Option<CxxStringView<'_>>);",
+            "owned bridge value",
+        ),
+        ("fn wrong(v: Option<u8,i8>);", "expected 1 type argument"),
+    ] {
+        let src = format!("#[cxx::bridge] mod ffi {{ unsafe extern \"C++\" {{ {decl} }} }}");
+        let Err(e) = generate_header_and_cc(src.parse().unwrap(), &Opt::default()) else {
+            panic!("unexpected success for {decl}");
+        };
+        assert!(e.to_string().contains(diagnostic), "{e}");
+    }
+}
+
+#[test]
 fn native_string_identity_and_ownership() {
     for (decl, diagnostic) in [
         ("fn pass(s: CxxU16String);", "passing C++ string by value"),

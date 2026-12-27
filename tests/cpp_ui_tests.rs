@@ -1042,6 +1042,36 @@ fn test_cxx_optional_opaque_element_ops() {
 }
 
 #[test]
+fn span_uses_const_and_mutable_elements() {
+    let test = cpp_compile::Test::new(quote! {
+        #[cxx::bridge]
+        mod ffi {
+            extern "Rust" {
+                fn shared(v: CxxSpan<&[i32]>) -> CxxSpan<&[i32]>;
+                fn exclusive(v: CxxSpan<&mut [i32]>) -> Result<CxxSpan<&mut [i32]>>;
+            }
+        }
+    });
+    test.compile_with_std("c++20").assert_success();
+    test.compile_with_std("c++17")
+        .expect_error_containing("CxxSpan requires C++20");
+}
+
+#[test]
+fn rust_option_is_independent_of_cpp17_optional() {
+    let test = cpp_compile::Test::new(quote! {
+        #[cxx::bridge]
+        mod ffi {
+            extern "Rust" {
+                fn rust_option(v: Option<Option<u32>>) -> Option<Option<u32>>;
+                fn moved(v: Option<String>) -> Result<Option<String>>;
+            }
+        }
+    });
+    test.compile_with_std("c++14").assert_success();
+}
+
+#[test]
 fn native_views_include_string_view_and_keep_the_native_signature() {
     let test = cpp_compile::Test::new(quote! {
         #[cxx::bridge]

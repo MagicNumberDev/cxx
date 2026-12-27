@@ -7,7 +7,27 @@
 #include <string_view>
 #include <vector>
 
+#ifdef __cpp_char8_t
+#include <span>
+#endif
+
 namespace text {
+#ifdef __cpp_lib_span
+std::span<std::int32_t> rust_span(std::span<std::int32_t>) noexcept;
+inline std::span<const std::int32_t> head(std::span<const std::int32_t> v) {
+  if (v.empty()) {
+    return {};
+  }
+  return v.first(1);
+}
+inline std::span<std::int32_t> update(std::span<std::int32_t> v) {
+  if (v.size() < 2) {
+    throw std::invalid_argument("too short");
+  }
+  v[1]++;
+  return rust_span(v);
+}
+#endif
 inline std::unique_ptr<std::u16string> own16(std::u16string_view s) {
   return std::make_unique<std::u16string>(s);
 }

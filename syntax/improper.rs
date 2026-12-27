@@ -26,7 +26,8 @@ impl<'a> Types<'a> {
                     Definite(self.rust.contains(ident) || self.aliases.contains_key(ident))
                 }
             }
-            TypeQuery::RustBox
+            TypeQuery::Apply
+            | TypeQuery::RustBox
             | TypeQuery::RustVec
             | TypeQuery::Str
             | TypeQuery::Fn

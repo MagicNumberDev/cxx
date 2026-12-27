@@ -1401,6 +1401,40 @@ fn parse_type_path(ty: &TypePath) -> Result<Type> {
         match &segment.arguments {
             PathArguments::None => return Ok(Type::Ident(NamedType::new(ident))),
             PathArguments::AngleBracketed(generic) => {
+                use crate::syntax::application::{Application, Kind};
+                if let Some((kind, arity)) = Kind::parse(&ident) {
+                    if generic.args.len() != arity {
+                        return Err(Error::new_spanned(
+                            ty,
+                            format!("expected {arity} type argument(s) for {ident}"),
+                        ));
+                    }
+                    let args = generic
+                        .args
+                        .iter()
+                        .map(|arg| match arg {
+                            GenericArgument::Type(arg) => parse_type(arg),
+                            _ => Err(Error::new_spanned(arg, "expected a type argument")),
+                        })
+                        .collect::<Result<_>>()?;
+                    return Ok(Type::Apply(Box::new(Application {
+                        name: ident,
+                        kind,
+                        args,
+                    })));
+                }
+                if ident == "CxxSpan" {
+                    if generic.args.len() == 1
+                        && let GenericArgument::Type(arg) = &generic.args[0]
+                        && let Type::SliceRef(slice) = parse_type(arg)?
+                    {
+                        return Ok(Type::Span(slice));
+                    }
+                    return Err(Error::new_spanned(
+                        ty,
+                        "expected CxxSpan<&[T]> or CxxSpan<&mut [T]>",
+                    ));
+                }
                 if ident == "CxxBasicString" {
                     if generic.args.len() == 1
                         && let GenericArgument::Type(arg) = &generic.args[0]

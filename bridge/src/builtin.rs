@@ -25,6 +25,7 @@ pub(crate) struct Builtins<'a> {
     pub ptr_len: bool,
     pub repr_fat: bool,
     pub native_view: bool,
+    pub span: bool,
     pub rust_str_new_unchecked: bool,
     pub rust_str_repr: bool,
     pub rust_slice_new: bool,
@@ -233,6 +234,9 @@ pub(super) fn write(out: &mut OutFile) {
     if builtin.repr_fat {
         write_builtin!("builtin/repr_fat.h");
     }
+    if builtin.span {
+        write_builtin!("builtin/span.h");
+    }
     if builtin.native_view {
         write_builtin!("builtin/string_view.h");
     }
@@ -379,6 +383,7 @@ fn write_builtin<'a>(
                 memory,
                 new,
                 optional: _,
+                span: _,
                 ranges,
                 stdexcept,
                 string,

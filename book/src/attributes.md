@@ -628,3 +628,31 @@ entire borrow, including across callbacks. A copied view cannot extend that
 lifetime. Foreign functions must never retain a short-lived input. Return a
 view tied to an input borrow or backed by static storage. Native view objects
 cannot be projected directly as Rust references or embedded in shared structs.
+
+## Moving Rust optional values
+
+Write `Option<T>` at a function boundary to pass `rust::Option<T>` by value.
+`rust::Option<T>()` creates an empty value. `rust::Option<T>(std::move(x))`
+constructs the present alternative. Use `is_some()`, `as_ref()`, `as_mut()`
+and `reset()` on the C++ side. Moving an option empties the source. A present
+null smart pointer and an absent value remain distinct, as do `None` and
+`Some(None)`. The shim tracks the active payload independently of Rust's
+internal layout. Only the active payload is destroyed, including on failure.
+
+Use owned payloads such as integers, `String`, `Vec<u8>`, `Box<T>` or
+`UniquePtr<T>`. The bridge rejects direct references to a Rust `Option`,
+borrowed views as payloads and layout-dependent uses in shared structs.
+`Result<Option<T>>` keeps the exception channel separate. For an existing
+`std::optional<T>` use `&CxxOptional<T>`.
+
+## One span type with two borrow permissions
+
+`CxxSpan<&'a [T]>` binds `std::span<const T>` and `CxxSpan<&'a mut [T]>`
+binds `std::span<T>` in C++20. The latter consumes an exclusive slice borrow
+and cannot be copied. Only a matching exclusive input can supply a safe mutable
+return. `let mut` on the binding cannot grant access to immutable elements.
+
+Construct a view with `CxxSpan::from(&data[..])` or
+`CxxSpan::from(&mut data[..])`. Index the view directly and call `into_inner()`
+to recover the slice. These bindings require the C++ implementation to uphold
+Rust slice validity and aliasing for the entire borrow, including during reentry.

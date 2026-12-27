@@ -21,7 +21,8 @@ impl<'a> Types<'a> {
                     self.enums.contains_key(ident)
                 }
             }
-            TypeQuery::RustBox
+            TypeQuery::Apply
+            | TypeQuery::RustBox
             | TypeQuery::RustVec
             | TypeQuery::UniquePtr
             | TypeQuery::SharedPtr

@@ -1,5 +1,6 @@
 // Functionality that is shared between the cxxbridge macro and the cmd.
 
+pub(crate) mod application;
 pub(crate) mod atom;
 pub(crate) mod attrs;
 pub(crate) mod cfg;
@@ -284,6 +285,7 @@ pub(crate) struct Variant {
 
 pub(crate) enum Type {
     Ident(NamedType),
+    Apply(Box<application::Application>),
     RustBox(Box<Ty1>),
     RustVec(Box<Ty1>),
     UniquePtr(Box<Ty1>),
@@ -297,6 +299,7 @@ pub(crate) enum Type {
     Fn(Box<Signature>),
     Void(Span),
     SliceRef(Box<SliceRef>),
+    Span(Box<SliceRef>),
     Array(Box<Array>),
 }
 

@@ -104,6 +104,12 @@ pub(crate) fn assign_pointer_markers(apis: &mut [Api]) {
     fn mark(ty: &mut Type, instances: &UnorderedSet<Ident>, nested: bool) {
         let native = ty.native_constructor().is_some();
         let child = match ty {
+            Type::Apply(a) => {
+                for arg in &mut a.args {
+                    mark(arg, instances, nested);
+                }
+                return;
+            }
             // A member of another native object is only projected. Its
             // C++ owner is responsible for the lifetime of the handle.
             Type::UniquePtr(t) | Type::SharedPtr(t) | Type::WeakPtr(t) if nested => {
@@ -133,7 +139,7 @@ pub(crate) fn assign_pointer_markers(apis: &mut [Api]) {
             }
             Type::Ref(t) => &mut t.inner,
             Type::Ptr(t) => &mut t.inner,
-            Type::SliceRef(t) => &mut t.inner,
+            Type::Span(t) | Type::SliceRef(t) => &mut t.inner,
             Type::Array(t) => &mut t.inner,
             Type::Fn(sig) => {
                 signature(sig, instances);

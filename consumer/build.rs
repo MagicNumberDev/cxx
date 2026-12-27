@@ -9,6 +9,7 @@ fn main() {
         "src/mutation.rs",
         "src/window.rs",
         "src/text.rs",
+        "src/values.rs",
     ]);
     build
         .include("include")
@@ -32,5 +33,6 @@ fn main() {
     println!("cargo:rerun-if-changed=include/demo/mutation.hpp");
     println!("cargo:rerun-if-changed=include/demo/window.hpp");
     println!("cargo:rerun-if-changed=include/demo/text.hpp");
+    println!("cargo:rerun-if-changed=include/demo/values.hpp");
     println!("cargo:rerun-if-changed=src");
 }
