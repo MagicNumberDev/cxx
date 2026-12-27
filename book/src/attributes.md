@@ -163,3 +163,110 @@ mod other {
     }
 }
 ```
+
+## cxx\_return
+
+A C++ function may return a native type that the bridge does not expose, as
+long as a codec turns it into a type the bridge can carry. `#[cxx_return]`
+names both the native return type and the codec; the Rust signature declares
+only the type the bridge carries.
+
+```rust,noplayground
+#[cxx::bridge(namespace = "demo")]
+mod ffi {
+    unsafe extern "C++" {
+        include!("demo/types.hpp");
+
+        type Node;
+
+        #[cxx_template]
+        type Handle<T>;
+
+        #[cxx_instance(Handle<Node>)]
+        type NodeHandle;
+
+        #[cxx_return(native = NodeHandle, via = "demo::NodeCodec")]
+        fn lookup(id: u32) -> Result<SharedPtr<Node>>;
+    }
+}
+```
+
+The C++ function keeps its own signature, `Handle<Node> lookup(u32)`, and the
+generated shim calls it through a pointer to that exact signature, so overloads
+are selected by the native types. It then calls the codec's `lower` to obtain
+the bridge's return type, `std::shared_ptr<Node>`. `native` and `via` are
+checked against the codec's `Native` and `Repr` and the signature of `lower` at
+compile time:
+
+```cpp
+struct NodeCodec {
+    using Native = demo::Handle<demo::Node>;
+    using Repr = std::shared_ptr<demo::Node>;
+    static Repr lower(Native value);
+};
+```
+
+`#[cxx_return]` is only allowed on functions declared in an `extern "C++"`
+block. The function must return `Result` of an owning type: `SharedPtr`,
+`UniquePtr`, `Box` or `Vec`. The native call and `lower` run in the bridge's
+exception handler, so the function must return `Result` and C++ exceptions must
+be enabled; the bridge does not compile without them. As with any other
+`Result`-returning function, the handler catches `std::exception` only, and an
+exception of another type terminates the program.
+
+## cxx\_arg
+
+The reverse of `#[cxx_return]`: a C++ function may take a native type that the
+bridge does not expose, with a codec that turns the bridge argument into it.
+`#[cxx_arg]` names the argument, the native type and the codec; the Rust
+signature declares only the type the bridge carries.
+
+```rust,noplayground
+#[cxx::bridge(namespace = "demo")]
+mod ffi {
+    unsafe extern "C++" {
+        include!("demo/types.hpp");
+
+        type Node;
+
+        #[cxx_template]
+        type Handle<T>;
+
+        #[cxx_instance(Handle<Node>)]
+        type NodeHandle;
+
+        #[cxx_arg(name = "node", native = NodeHandle, via = "demo::NodeCodec")]
+        fn save(node: SharedPtr<Node>) -> Result<()>;
+    }
+}
+```
+
+The C++ function keeps its own signature, `void save(Handle<Node>)`, and the
+generated shim calls it through a pointer to that exact signature, so overloads
+are selected by the native types. Before the call, the codec's `lift` turns the
+bridge argument into the native type:
+
+```cpp
+struct NodeCodec {
+    using Native = demo::Handle<demo::Node>;
+    using Repr = std::shared_ptr<demo::Node>;
+    static Native lift(Repr value);
+};
+```
+
+`name` must match one of the function's arguments; the receiver cannot be
+converted. `native` and `via` are checked against the codec's `Native` and
+`Repr` and the signature of `lift` at compile time. The attribute is only
+allowed on functions declared in an `extern "C++"` block, the argument must be
+an owning type (`SharedPtr`, `UniquePtr`, `Box` or `Vec`), and the function
+must return `Result` with C++ exceptions enabled, like `#[cxx_return]`.
+
+Arguments that move out of Rust, including any `UniquePtr` or `Box` passed as a
+raw pointer and any `SharedPtr` or Rust container passed indirectly, are first
+taken over into named C++ owners. Only then are the `lift` conversions run, in
+argument declaration order, inside the exception handler. A `lift` that throws
+therefore leaves the target function uncalled and every taken-over argument
+released. A `SharedPtr` argument is moved into `lift` with its original control
+block; it is never rebuilt from the raw pointer. Different converters with the
+same `Repr` are not merged: each declaration calls the codec named in its own
+`#[cxx_arg]`, so they may apply different null policies.

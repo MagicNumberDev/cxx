@@ -1,0 +1,23 @@
+error: #[cxx_arg] requires an owning argument type such as SharedPtr or UniquePtr, not reference
+  --> tests/ui/native_arg_borrowed.rs:13:27
+   |
+13 |         fn borrowed(node: &'static Node) -> Result<()>;
+   |                           ^^^^^^^^^^^^^
+
+error: #[cxx_arg] requires an owning argument type such as SharedPtr or UniquePtr, not &str
+  --> tests/ui/native_arg_borrowed.rs:15:23
+   |
+15 |         fn text(text: &'static str) -> Result<()>;
+   |                       ^^^^^^^^^^^^
+
+error: #[cxx_arg] requires an owning argument type such as SharedPtr or UniquePtr, not slice
+  --> tests/ui/native_arg_borrowed.rs:17:25
+   |
+17 |         fn slice(slice: &'static [u8]) -> Result<()>;
+   |                         ^^^^^^^^^^^^^
+
+error: #[cxx_arg] requires an owning argument type such as SharedPtr or UniquePtr, not raw pointer
+  --> tests/ui/native_arg_borrowed.rs:19:28
+   |
+19 |         unsafe fn raw(raw: *const Node) -> Result<()>;
+   |                            ^^^^^^^^^^^

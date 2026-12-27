@@ -238,3 +238,105 @@ fn test_template_instance_cfg() {
     assert!(!implementation.contains("inspect"));
     assert!(implementation.contains("$node_name("));
 }
+
+const BRIDGE4: &str = r#"
+    #[cxx::bridge(namespace = "demo")]
+    mod ffi {
+        unsafe extern "C++" {
+            include!("demo/types.hpp");
+
+            type Node;
+
+            #[cxx_template]
+            type Handle<T>;
+
+            #[cxx_instance(Handle<Node>)]
+            type NodeHandle;
+
+            #[cxx_return(native = NodeHandle, via = "demo::NodeCodec")]
+            fn lookup(id: u32) -> Result<SharedPtr<Node>>;
+        }
+    }
+"#;
+
+// The C++ function is called through a pointer with its native return type;
+// the codec lowers the result inside the exception guard, and the codec's
+// associated types and conversion are checked at compile time.
+#[test]
+fn test_native_return() {
+    let opt = Opt::default();
+    let source = BRIDGE4.parse().unwrap();
+    let generated = generate_header_and_cc(source, &opt).unwrap();
+    let implementation = str::from_utf8(&generated.implementation).unwrap();
+
+    assert!(
+        implementation.contains(
+            "::demo::Handle< ::demo::Node> (*lookup$)(::std::uint32_t) = ::demo::lookup;",
+        )
+    );
+    assert!(implementation.contains(
+        "new (return$) ::std::shared_ptr<::demo::Node>(::demo::NodeCodec::lower(lookup$(id)));",
+    ));
+    assert!(implementation.contains(
+        "static_assert(::std::is_same<::demo::NodeCodec::Native, ::demo::Handle< ::demo::Node>>::value, \"Codec::Native must be the native return type\");",
+    ));
+    assert!(implementation.contains(
+        "static_assert(::std::is_same<::demo::NodeCodec::Repr, ::std::shared_ptr<::demo::Node>>::value, \"Codec::Repr must be the bridge return type\");",
+    ));
+    assert!(implementation.contains(
+        "static_assert(::std::is_convertible<decltype(+::demo::NodeCodec::lower), ::std::shared_ptr<::demo::Node> (*)(::demo::Handle< ::demo::Node>)>::value, \"Codec::lower must be Repr(Native)\");",
+    ));
+    assert!(implementation.contains("#if !defined(__cpp_exceptions) && !defined(_CPPUNWIND)"));
+}
+
+const BRIDGE5: &str = r#"
+    #[cxx::bridge(namespace = "demo")]
+    mod ffi {
+        unsafe extern "C++" {
+            include!("demo/types.hpp");
+
+            type Node;
+
+            #[cxx_template]
+            type Handle<T>;
+
+            #[cxx_instance(Handle<Node>)]
+            type NodeHandle;
+
+            #[cxx_arg(name = "node", native = NodeHandle, via = "demo::NodeCodec")]
+            fn save(node: SharedPtr<Node>) -> Result<()>;
+        }
+    }
+"#;
+
+// The native function takes the codec's native type; the shim takes over the
+// bridge argument, lifts it, and calls the overload selected by the native
+// signature. The codec's types and lift are checked at compile time.
+#[test]
+fn test_native_arg() {
+    let opt = Opt::default();
+    let source = BRIDGE5.parse().unwrap();
+    let generated = generate_header_and_cc(source, &opt).unwrap();
+    let implementation = str::from_utf8(&generated.implementation).unwrap();
+
+    assert!(implementation.contains(
+        "static_assert(::std::is_same<::demo::NodeCodec::Native, ::demo::Handle< ::demo::Node>>::value, \"Codec::Native must be the native argument type\");",
+    ));
+    assert!(implementation.contains(
+        "static_assert(::std::is_same<::demo::NodeCodec::Repr, ::std::shared_ptr<::demo::Node>>::value, \"Codec::Repr must be the bridge argument type\");",
+    ));
+    assert!(implementation.contains(
+        "static_assert(::std::is_convertible<decltype(+::demo::NodeCodec::lift), ::demo::Handle< ::demo::Node> (*)(::std::shared_ptr<::demo::Node>)>::value, \"Codec::lift must be Native(Repr)\");",
+    ));
+    assert!(
+        implementation.contains("void (*save$)(::demo::Handle< ::demo::Node>) = ::demo::save;",)
+    );
+    assert!(
+        implementation.contains("::std::shared_ptr<::demo::Node> arg$node(::std::move(*node));",)
+    );
+    assert!(implementation.contains(
+        "::demo::Handle< ::demo::Node> native$node = ::demo::NodeCodec::lift(::std::move(arg$node));",
+    ));
+    assert!(implementation.contains("save$(::std::move(native$node));"));
+    assert!(implementation.contains("#if !defined(__cpp_exceptions) && !defined(_CPPUNWIND)"));
+}

@@ -13,8 +13,8 @@ use crate::syntax::set::UnorderedSet;
 use crate::syntax::symbol::Symbol;
 use crate::syntax::trivial::{self, TrivialReason};
 use crate::syntax::{
-    Api, Doc, Enum, ExternFn, ExternType, FnKind, Lang, Pair, Signature, Struct, Trait, Type,
-    TypeAlias, Types, Var, derive, mangle,
+    Api, Doc, Enum, ExternFn, ExternType, FnKind, Lang, NamedType, NativeArg, Pair, Signature,
+    Struct, Trait, Type, TypeAlias, Types, Var, derive, mangle,
 };
 
 pub(super) fn generate(apis: &[Api], types: &Types, opt: &Opt, header: bool) -> Vec<u8> {
@@ -856,6 +856,26 @@ fn write_cxx_function_shim<'a>(out: &mut OutFile<'a>, efn: &'a ExternFn) {
     out.next_section();
     out.set_namespace(&efn.name.namespace);
     out.begin_block(Block::ExternC);
+    // The conversions run inside trycatch, so the bridge cannot be built
+    // without exceptions. MSVC defines _CPPUNWIND when /EH is enabled, GCC and
+    // Clang define __cpp_exceptions.
+    let requires_exceptions = match (
+        efn.sig.native_return.is_some(),
+        !efn.sig.native_args.is_empty(),
+    ) {
+        (true, true) => Some("#[cxx_return] and #[cxx_arg] require C++ exceptions to be enabled"),
+        (true, false) => Some("#[cxx_return] requires C++ exceptions to be enabled"),
+        (false, true) => Some("#[cxx_arg] requires C++ exceptions to be enabled"),
+        (false, false) => None,
+    };
+    if let Some(message) = requires_exceptions {
+        writeln!(
+            out,
+            "#if !defined(__cpp_exceptions) && !defined(_CPPUNWIND)"
+        );
+        writeln!(out, "#error \"{}\"", message);
+        writeln!(out, "#endif");
+    }
     begin_function_definition(out);
     if efn.throws {
         out.builtin.ptr_len = true;
@@ -905,8 +925,58 @@ fn write_cxx_function_shim<'a>(out: &mut OutFile<'a>, efn: &'a ExternFn) {
         Lang::Rust => unreachable!(),
     }
     writeln!(out, " {{");
+    if let Some(native_return) = &efn.sig.native_return {
+        out.include.type_traits = true;
+        let codec = native_return.codec.to_fully_qualified();
+        let native = stringify_named_type(&native_return.native, out.types);
+        let repr = stringify_type(efn.ret.as_ref().unwrap(), out.types);
+        writeln!(
+            out,
+            "  static_assert(::std::is_same<{}::Native, {}>::value, \"Codec::Native must be the native return type\");",
+            codec, native,
+        );
+        writeln!(
+            out,
+            "  static_assert(::std::is_same<{}::Repr, {}>::value, \"Codec::Repr must be the bridge return type\");",
+            codec, repr,
+        );
+        writeln!(
+            out,
+            "  static_assert(::std::is_convertible<decltype(+{}::lower), {} (*)({})>::value, \"Codec::lower must be Repr(Native)\");",
+            codec, repr, native,
+        );
+    }
+    for arg in &efn.args {
+        let Some(native_arg) = native_arg_for(efn, arg) else {
+            continue;
+        };
+        out.include.type_traits = true;
+        let codec = native_arg.codec.to_fully_qualified();
+        let native = stringify_named_type(&native_arg.native, out.types);
+        let repr = stringify_type(&arg.ty, out.types);
+        writeln!(
+            out,
+            "  static_assert(::std::is_same<{}::Native, {}>::value, \"Codec::Native must be the native argument type\");",
+            codec, native,
+        );
+        writeln!(
+            out,
+            "  static_assert(::std::is_same<{}::Repr, {}>::value, \"Codec::Repr must be the bridge argument type\");",
+            codec, repr,
+        );
+        writeln!(
+            out,
+            "  static_assert(::std::is_convertible<decltype(+{}::lift), {} (*)({})>::value, \"Codec::lift must be Native(Repr)\");",
+            codec, native, repr,
+        );
+    }
     write!(out, "  ");
-    write_return_type(out, &efn.ret);
+    if let Some(native_return) = &efn.sig.native_return {
+        write_named_type(out, &native_return.native);
+        write!(out, " ");
+    } else {
+        write_return_type(out, &efn.ret);
+    }
     match efn.receiver() {
         None => write!(out, "(*{}$)(", efn.name.rust),
         Some(receiver) => write!(
@@ -920,7 +990,11 @@ fn write_cxx_function_shim<'a>(out: &mut OutFile<'a>, efn: &'a ExternFn) {
         if i > 0 {
             write!(out, ", ");
         }
-        write_type(out, &arg.ty);
+        if let Some(native_arg) = native_arg_for(efn, arg) {
+            write_named_type(out, &native_arg.native);
+        } else {
+            write_type(out, &arg.ty);
+        }
     }
     write!(out, ")");
     if let Some(receiver) = efn.receiver()
@@ -946,6 +1020,29 @@ fn write_cxx_function_shim<'a>(out: &mut OutFile<'a>, efn: &'a ExternFn) {
         writeln!(out, "::rust::repr::PtrLen throw$;");
         writeln!(out, "  ::rust::behavior::trycatch(");
         writeln!(out, "      [&] {{");
+        if !efn.sig.native_args.is_empty() {
+            out.include.utility = true;
+            // Take over everything that moves out of Rust before the first
+            // conversion that can throw, so that no exception can skip a
+            // takeover and leak a raw pointer or bitcopied value.
+            for arg in &efn.args {
+                write_arg_takeover(out, arg);
+            }
+            for arg in &efn.args {
+                let Some(native_arg) = native_arg_for(efn, arg) else {
+                    continue;
+                };
+                write!(out, "        ");
+                write_named_type(out, &native_arg.native);
+                writeln!(
+                    out,
+                    " native${} = {}::lift(::std::move(arg${}));",
+                    arg.name.cxx,
+                    native_arg.codec.to_fully_qualified(),
+                    arg.name.cxx,
+                );
+            }
+        }
         write!(out, "        ");
     }
     if indirect_return {
@@ -970,6 +1067,9 @@ fn write_cxx_function_shim<'a>(out: &mut OutFile<'a>, efn: &'a ExternFn) {
         }
         _ => {}
     }
+    if let Some(native_return) = &efn.sig.native_return {
+        write!(out, "{}::lower(", native_return.codec.to_fully_qualified());
+    }
     match efn.receiver() {
         None => write!(out, "{}$(", efn.name.rust),
         Some(_) => write!(out, "(self.*{}$)(", efn.name.rust),
@@ -978,7 +1078,15 @@ fn write_cxx_function_shim<'a>(out: &mut OutFile<'a>, efn: &'a ExternFn) {
         if i > 0 {
             write!(out, ", ");
         }
-        if let Type::RustBox(_) = &arg.ty {
+        if !efn.sig.native_args.is_empty() {
+            if native_arg_for(efn, arg).is_some() {
+                write!(out, "::std::move(native${})", arg.name.cxx);
+            } else if arg_takeover_needed(&arg.ty, out.types) {
+                write!(out, "::std::move(arg${})", arg.name.cxx);
+            } else {
+                write!(out, "{}", arg.name.cxx);
+            }
+        } else if let Type::RustBox(_) = &arg.ty {
             write_type(out, &arg.ty);
             write!(out, "::from_raw({})", arg.name.cxx);
         } else if let Type::UniquePtr(_) = &arg.ty {
@@ -1003,6 +1111,9 @@ fn write_cxx_function_shim<'a>(out: &mut OutFile<'a>, efn: &'a ExternFn) {
         }
     }
     write!(out, ")");
+    if efn.sig.native_return.is_some() {
+        write!(out, ")");
+    }
     match &efn.ret {
         Some(Type::RustBox(_)) => write!(out, ".into_raw()"),
         Some(Type::UniquePtr(_)) => write!(out, ".release()"),
@@ -1027,6 +1138,62 @@ fn write_cxx_function_shim<'a>(out: &mut OutFile<'a>, efn: &'a ExternFn) {
         }
     }
     out.end_block(Block::ExternC);
+}
+
+fn native_arg_for<'a>(efn: &'a ExternFn, arg: &Var) -> Option<&'a NativeArg> {
+    efn.sig
+        .native_args
+        .iter()
+        .find(|native_arg| native_arg.name == arg.name.rust)
+}
+
+// Whether the C++ shim must move this argument into a named owner before the
+// native call: the argument is an owning type, or is passed through the
+// indirect ABI as a value the Rust side has already given up.
+fn arg_takeover_needed(ty: &Type, types: &Types) -> bool {
+    match ty {
+        Type::RustBox(_) | Type::UniquePtr(_) | Type::RustVec(_) => true,
+        _ => ty == RustString || types.needs_indirect_abi(ty),
+    }
+}
+
+fn write_arg_takeover(out: &mut OutFile, arg: &Var) {
+    let name = &arg.name.cxx;
+    match &arg.ty {
+        Type::RustBox(_) => {
+            write!(out, "        ");
+            write_type(out, &arg.ty);
+            write!(out, " arg${} = ", name);
+            write_type(out, &arg.ty);
+            writeln!(out, "::from_raw({});", name);
+        }
+        Type::UniquePtr(_) => {
+            write!(out, "        ");
+            write_type(out, &arg.ty);
+            writeln!(out, " arg${}({});", name, name);
+        }
+        Type::RustVec(_) => {
+            out.builtin.unsafe_bitcopy = true;
+            write!(out, "        ");
+            write_type(out, &arg.ty);
+            writeln!(out, " arg${}(::rust::unsafe_bitcopy, *{});", name, name);
+        }
+        _ if arg.ty == RustString => {
+            out.builtin.unsafe_bitcopy = true;
+            writeln!(
+                out,
+                "        ::rust::String arg${}(::rust::unsafe_bitcopy, *{});",
+                name, name,
+            );
+        }
+        ty if out.types.needs_indirect_abi(ty) => {
+            out.include.utility = true;
+            write!(out, "        ");
+            write_type(out, ty);
+            writeln!(out, " arg${}(::std::move(*{}));", name, name);
+        }
+        _ => {}
+    }
 }
 
 fn write_function_pointer_trampoline(out: &mut OutFile, efn: &ExternFn, var: &Pair, f: &Signature) {
@@ -1424,13 +1591,7 @@ fn stringify_type(ty: &Type, types: &Types) -> String {
 
 fn write_type_to_generic_writer(out: &mut impl InfallibleWrite, ty: &Type, types: &Types) {
     match ty {
-        Type::Ident(ident) => match Atom::from(&ident.rust) {
-            Some(atom) => write_atom(out, atom),
-            None => match types.instance_to_fully_qualified(&ident.rust) {
-                Some(instance) => write!(out, "{}", instance),
-                None => write!(out, "{}", types.resolve(ident).name.to_fully_qualified()),
-            },
-        },
+        Type::Ident(ident) => write_named_type_to_generic_writer(out, ident, types),
         Type::RustBox(ty) => {
             write!(out, "::rust::Box<");
             write_type_to_generic_writer(out, &ty.inner, types);
@@ -1508,6 +1669,30 @@ fn write_type_to_generic_writer(out: &mut impl InfallibleWrite, ty: &Type, types
         }
         Type::Void(_) => unreachable!(),
     }
+}
+
+fn write_named_type(out: &mut OutFile, ident: &NamedType) {
+    write_named_type_to_generic_writer(out, ident, out.types);
+}
+
+fn write_named_type_to_generic_writer(
+    out: &mut impl InfallibleWrite,
+    ident: &NamedType,
+    types: &Types,
+) {
+    match Atom::from(&ident.rust) {
+        Some(atom) => write_atom(out, atom),
+        None => match types.instance_to_fully_qualified(&ident.rust) {
+            Some(instance) => write!(out, "{}", instance),
+            None => write!(out, "{}", types.resolve(ident).name.to_fully_qualified()),
+        },
+    }
+}
+
+fn stringify_named_type(ident: &NamedType, types: &Types) -> String {
+    let mut s = String::new();
+    write_named_type_to_generic_writer(&mut s, ident, types);
+    s
 }
 
 fn write_atom(out: &mut impl InfallibleWrite, atom: Atom) {

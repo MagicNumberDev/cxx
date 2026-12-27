@@ -30,6 +30,26 @@ std::size_t release_instance_handle(std::unique_ptr<Handle<Node>> handle) {
   return release_handle(std::move(handle));
 }
 
+std::shared_ptr<Node> NodeCodec::lower(Handle<Node> value) {
+  return std::make_shared<Node>(value.get());
+}
+
+Handle<Node> make_native_handle(std::size_t id) { return Handle<Node>(Node(id)); }
+
+Handle<Node> NodeArgCodec::lift(std::shared_ptr<Node> value) {
+  return Handle<Node>(value ? *value : Node(0));
+}
+
+namespace {
+std::size_t saved_native = 0;
+} // namespace
+
+void save_native_handle(Handle<Node> handle) {
+  saved_native = handle.get().id();
+}
+
+std::size_t saved_native_id() { return saved_native; }
+
 std::function<std::int32_t(std::int32_t)> &transform_slot() {
   static std::function<std::int32_t(std::int32_t)> transform;
   return transform;

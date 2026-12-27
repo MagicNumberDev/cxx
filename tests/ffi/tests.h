@@ -269,6 +269,179 @@ size_t c_template_take_handle(std::unique_ptr<Handle<C>> handle);
 size_t c_template_nested_value(const Pair<Handle<C>, Handle<Handle<C>>> &pair);
 std::unique_ptr<Pair<Handle<C>, Handle<Handle<C>>>> c_template_make_nested(size_t value);
 
+// Native return conversion. `Node` is returned by value in a `NativeBox`,
+// which the codecs lower into the bridge's owning pointer type.
+class Node {
+public:
+  explicit Node(size_t value) : id(value) {}
+  Node(const Node &) = default;
+  Node(Node &&) noexcept = default;
+  size_t value() const { return id; }
+
+  size_t id;
+};
+
+template <typename T>
+class NativeBox {
+public:
+  static size_t live;
+
+  explicit NativeBox(T inner) : value(std::move(inner)) { ++live; }
+  NativeBox(NativeBox &&other) noexcept : value(std::move(other.value)) { ++live; }
+  NativeBox(const NativeBox &) = delete;
+  NativeBox &operator=(const NativeBox &) = delete;
+  ~NativeBox() { --live; }
+
+  const T &get() const { return value; }
+  T &get() { return value; }
+
+private:
+  T value;
+};
+
+template <typename T> size_t NativeBox<T>::live = 0;
+
+struct SharedNodeCodec {
+  using Native = NativeBox<Node>;
+  using Repr = std::shared_ptr<Node>;
+  static Repr lower(Native value);
+};
+
+struct UniqueNodeCodec {
+  using Native = NativeBox<Node>;
+  using Repr = std::unique_ptr<Node>;
+  static Repr lower(Native value);
+};
+
+struct ThrowingNodeCodec {
+  using Native = NativeBox<Node>;
+  using Repr = std::shared_ptr<Node>;
+  static Repr lower(Native value);
+};
+
+size_t c_native_live();
+size_t c_native_lower_calls();
+size_t c_native_shared_use_count();
+bool c_native_shared_expired();
+NativeBox<Node> c_native_make_shared(uint32_t id);
+std::shared_ptr<Node> c_native_make_shared(int64_t id);
+NativeBox<Node> c_native_make_unique(uint32_t id);
+NativeBox<Node> c_native_make_shared_throws(uint32_t id);
+NativeBox<Node> c_native_make_shared_lower_throws(uint32_t id);
+NativeBox<Node> c_native_make_shared_non_std_throws(uint32_t id);
+
+class NativeSource {
+public:
+  explicit NativeSource(size_t offset) : base(offset) {}
+  NativeBox<Node> lookup(uint32_t id) const;
+  std::shared_ptr<Node> lookup(int64_t id) const;
+  NativeBox<Node> lookup_unique(uint32_t id) const;
+  NativeBox<Node> lookup_throws(uint32_t id) const;
+
+private:
+  size_t base;
+};
+
+std::unique_ptr<NativeSource> c_native_make_source(size_t base);
+
+// Native argument conversion. The bridge declares an owning pointer argument;
+// a codec lifts it into the native type that the C++ function takes.
+class ArgNode {
+public:
+  explicit ArgNode(size_t value) : id(value) { ++live; }
+  ArgNode(const ArgNode &other) : id(other.id) { ++live; }
+  ArgNode(ArgNode &&other) noexcept : id(other.id) { ++live; }
+  ~ArgNode() { --live; }
+  size_t value() const { return id; }
+
+  size_t id;
+  static size_t live;
+};
+
+template <typename T>
+class ArgBox {
+public:
+  static size_t live;
+
+  explicit ArgBox(T inner) : value(std::move(inner)) { ++live; }
+  ArgBox(ArgBox &&other) noexcept : value(std::move(other.value)) { ++live; }
+  ArgBox(const ArgBox &) = delete;
+  ArgBox &operator=(const ArgBox &) = delete;
+  ~ArgBox() { --live; }
+
+  const T &get() const { return value; }
+  T &get() { return value; }
+
+private:
+  T value;
+};
+
+template <typename T> size_t ArgBox<T>::live = 0;
+
+struct SharedArgCodec {
+  using Native = ArgBox<ArgNode>;
+  using Repr = std::shared_ptr<ArgNode>;
+  static Native lift(Repr value);
+};
+
+struct AllowNullArgCodec {
+  using Native = ArgBox<ArgNode>;
+  using Repr = std::shared_ptr<ArgNode>;
+  static Native lift(Repr value);
+};
+
+struct DenyNullArgCodec {
+  using Native = ArgBox<ArgNode>;
+  using Repr = std::shared_ptr<ArgNode>;
+  static Native lift(Repr value);
+};
+
+struct ThrowingFirstArgCodec {
+  using Native = ArgBox<ArgNode>;
+  using Repr = std::shared_ptr<ArgNode>;
+  static Native lift(Repr value);
+};
+
+struct ThrowingSecondArgCodec {
+  using Native = ArgBox<ArgNode>;
+  using Repr = std::unique_ptr<ArgNode>;
+  static Native lift(Repr value);
+};
+
+struct ArgReturnCodec {
+  using Native = ArgBox<ArgNode>;
+  using Repr = std::shared_ptr<ArgNode>;
+  static Repr lower(Native value);
+};
+
+struct ThrowingLowerArgCodec {
+  using Native = ArgBox<ArgNode>;
+  using Repr = std::shared_ptr<ArgNode>;
+  static Repr lower(Native value);
+};
+
+size_t c_arg_live();
+size_t c_arg_node_live();
+size_t c_arg_lift_use_count();
+size_t c_arg_target_calls();
+size_t c_arg_last_overload();
+size_t c_arg_last_id();
+size_t c_arg_pair_first();
+size_t c_arg_pair_second();
+bool c_arg_shared_expired();
+
+std::shared_ptr<ArgNode> c_arg_make_shared(uint32_t id);
+std::unique_ptr<ArgNode> c_arg_make_unique(uint32_t id);
+
+void c_arg_save(ArgBox<ArgNode> value);
+void c_arg_save(std::shared_ptr<ArgNode> value);
+void c_arg_save_throws(ArgBox<ArgNode> value);
+void c_arg_pair(ArgBox<ArgNode> first, ArgBox<ArgNode> second);
+void c_arg_allow_null(ArgBox<ArgNode> value);
+void c_arg_deny_null(ArgBox<ArgNode> value);
+ArgBox<ArgNode> c_arg_roundtrip(ArgBox<ArgNode> value);
+ArgBox<ArgNode> c_arg_lower_throws(ArgBox<ArgNode> value);
+
 const std::vector<uint8_t> &c_lifetime_elision_fn(const C &c);
 rust::String cOverloadedFunction(int32_t x);
 rust::String cOverloadedFunction(rust::Str x);

@@ -3,7 +3,7 @@ use crate::syntax::namespace::Namespace;
 use crate::syntax::report::Errors;
 use crate::syntax::repr::Repr;
 use crate::syntax::template::{Template, TemplateInstance};
-use crate::syntax::{Derive, Doc, ForeignName, cfg};
+use crate::syntax::{Derive, Doc, ForeignName, NativeArg, NativeReturn, cfg};
 use proc_macro2::Ident;
 use syn::parse::ParseStream;
 use syn::{Attribute, Error, Expr, Lit, LitStr, Meta, Path, Result, Token};
@@ -40,6 +40,8 @@ pub(crate) struct Parser<'a> {
     // Only honored on types declared in an extern "C++" block.
     pub template: Option<&'a mut bool>,
     pub instance: Option<&'a mut Option<TemplateInstance>>,
+    pub native_return: Option<&'a mut Option<NativeReturn>>,
+    pub native_args: Option<&'a mut Vec<NativeArg>>,
     pub ignore_unrecognized: bool,
 
     // Suppress clippy needless_update lint ("struct update has no effect, all
@@ -178,6 +180,32 @@ pub(crate) fn parse(cx: &mut Errors, attrs: Vec<Attribute>, mut parser: Parser) 
                 Ok(instance) => {
                     if let Some(parser_instance) = &mut parser.instance {
                         **parser_instance = Some(instance);
+                        continue;
+                    }
+                }
+                Err(err) => {
+                    cx.push(err);
+                    break;
+                }
+            }
+        } else if attr_path.is_ident("cxx_return") {
+            match NativeReturn::parse_attribute(&attr.meta) {
+                Ok(native_return) => {
+                    if let Some(parser_native_return) = &mut parser.native_return {
+                        **parser_native_return = Some(native_return);
+                        continue;
+                    }
+                }
+                Err(err) => {
+                    cx.push(err);
+                    break;
+                }
+            }
+        } else if attr_path.is_ident("cxx_arg") {
+            match NativeArg::parse_attribute(&attr.meta) {
+                Ok(native_arg) => {
+                    if let Some(parser_native_args) = &mut parser.native_args {
+                        parser_native_args.push(native_arg);
                         continue;
                     }
                 }

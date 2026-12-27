@@ -1,0 +1,5 @@
+error: expected `native = Type, via = "path::Codec"`, like #[cxx_return(native = NodeHandle, via = "demo::NodeCodec")]
+  --> tests/ui/native_return_attribute_syntax.rs:12:11
+   |
+12 |         #[cxx_return]
+   |           ^^^^^^^^^^

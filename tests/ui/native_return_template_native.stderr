@@ -1,0 +1,5 @@
+error: `Handle` is a template rather than a type; name an instance of it with #[cxx_instance(Handle<...>)]
+  --> tests/ui/native_return_template_native.rs:12:31
+   |
+12 |         #[cxx_return(native = Handle, via = "demo::NodeCodec")]
+   |                               ^^^^^^

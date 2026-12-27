@@ -33,6 +33,11 @@ fn main() {
         templates::ffi::make_instance_handle,
         templates::ffi::release_instance_handle,
     );
+    let node = templates::ffi::make_native_handle(5).unwrap();
+    assert_eq!(5, node.id());
+    let node = templates::ffi::make_native_handle(7).unwrap();
+    templates::ffi::save_native_handle(node).unwrap();
+    assert_eq!(7, templates::ffi::saved_native_id());
 
     // The handwritten owning callback, the reference for a future extension.
     // `manual::Transform` is the Rust struct; the bridge refers to it.

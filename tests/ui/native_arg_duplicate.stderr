@@ -1,0 +1,5 @@
+error: duplicate #[cxx_arg] for argument `node`
+  --> tests/ui/native_arg_duplicate.rs:13:26
+   |
+13 |         #[cxx_arg(name = "node", native = NodeHandle, via = "demo::NodeCodec")]
+   |                          ^^^^^^

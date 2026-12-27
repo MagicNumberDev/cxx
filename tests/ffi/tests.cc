@@ -815,6 +815,237 @@ std::unique_ptr<Pair<Handle<C>, Handle<Handle<C>>>> c_template_make_nested(size_
                                              Handle<Handle<C>>(Handle<C>(C(value + 1)))});
 }
 
+namespace {
+std::weak_ptr<Node> &native_node_weak() {
+  static std::weak_ptr<Node> &weak = *new std::weak_ptr<Node>();
+  return weak;
+}
+
+size_t native_lower_calls = 0;
+} // namespace
+
+size_t c_native_live() { return NativeBox<Node>::live; }
+
+size_t c_native_lower_calls() { return native_lower_calls; }
+
+size_t c_native_shared_use_count() {
+  std::shared_ptr<Node> shared = native_node_weak().lock();
+  // Subtract the temporary owner held by lock().
+  return shared ? shared.use_count() - 1 : 0;
+}
+
+bool c_native_shared_expired() { return native_node_weak().expired(); }
+
+std::shared_ptr<Node> SharedNodeCodec::lower(NativeBox<Node> value) {
+  ++native_lower_calls;
+  std::shared_ptr<Node> shared = std::make_shared<Node>(value.get());
+  native_node_weak() = shared;
+  return shared;
+}
+
+std::unique_ptr<Node> UniqueNodeCodec::lower(NativeBox<Node> value) {
+  ++native_lower_calls;
+  return std::unique_ptr<Node>(new Node(value.get()));
+}
+
+std::shared_ptr<Node> ThrowingNodeCodec::lower(NativeBox<Node> value) {
+  if (value.get().id == 0) {
+    throw std::runtime_error("lower threw");
+  }
+  ++native_lower_calls;
+  return std::make_shared<Node>(value.get());
+}
+
+NativeBox<Node> c_native_make_shared(uint32_t id) {
+  return NativeBox<Node>(Node(id));
+}
+
+std::shared_ptr<Node> c_native_make_shared(int64_t id) {
+  return std::make_shared<Node>(Node(static_cast<size_t>(id) + 1000));
+}
+
+NativeBox<Node> c_native_make_unique(uint32_t id) {
+  return NativeBox<Node>(Node(id));
+}
+
+NativeBox<Node> c_native_make_shared_throws(uint32_t id) {
+  if (id == 0) {
+    throw std::runtime_error("native threw");
+  }
+  return NativeBox<Node>(Node(id));
+}
+
+NativeBox<Node> c_native_make_shared_lower_throws(uint32_t id) {
+  return NativeBox<Node>(Node(id));
+}
+
+NativeBox<Node> c_native_make_shared_non_std_throws(uint32_t id) {
+  if (id == 0) {
+    throw 42;
+  }
+  return NativeBox<Node>(Node(id));
+}
+
+NativeBox<Node> NativeSource::lookup(uint32_t id) const {
+  return NativeBox<Node>(Node(base + id));
+}
+
+std::shared_ptr<Node> NativeSource::lookup(int64_t id) const {
+  return std::make_shared<Node>(Node(base + static_cast<size_t>(id) + 1000));
+}
+
+NativeBox<Node> NativeSource::lookup_unique(uint32_t id) const {
+  return NativeBox<Node>(Node(base + id));
+}
+
+NativeBox<Node> NativeSource::lookup_throws(uint32_t id) const {
+  if (id == 0) {
+    throw std::runtime_error("method threw");
+  }
+  return NativeBox<Node>(Node(base + id));
+}
+
+std::unique_ptr<NativeSource> c_native_make_source(size_t base) {
+  return std::unique_ptr<NativeSource>(new NativeSource(base));
+}
+
+namespace {
+std::weak_ptr<ArgNode> &arg_node_weak() {
+  static std::weak_ptr<ArgNode> &weak = *new std::weak_ptr<ArgNode>();
+  return weak;
+}
+
+size_t arg_lift_use_count = 0;
+size_t arg_target_calls = 0;
+size_t arg_last_overload = 0;
+size_t arg_last_id = 0;
+size_t arg_pair_first = 0;
+size_t arg_pair_second = 0;
+} // namespace
+
+size_t ArgNode::live = 0;
+
+size_t c_arg_live() { return ArgBox<ArgNode>::live; }
+
+size_t c_arg_node_live() { return ArgNode::live; }
+
+size_t c_arg_lift_use_count() { return arg_lift_use_count; }
+
+size_t c_arg_target_calls() { return arg_target_calls; }
+
+size_t c_arg_last_overload() { return arg_last_overload; }
+
+size_t c_arg_last_id() { return arg_last_id; }
+
+size_t c_arg_pair_first() { return arg_pair_first; }
+
+size_t c_arg_pair_second() { return arg_pair_second; }
+
+bool c_arg_shared_expired() { return arg_node_weak().expired(); }
+
+ArgBox<ArgNode> SharedArgCodec::lift(std::shared_ptr<ArgNode> value) {
+  if (!value) {
+    throw std::runtime_error("null arg");
+  }
+  arg_lift_use_count = value.use_count();
+  arg_node_weak() = value;
+  return ArgBox<ArgNode>(*value);
+}
+
+ArgBox<ArgNode> AllowNullArgCodec::lift(std::shared_ptr<ArgNode> value) {
+  if (!value) {
+    return ArgBox<ArgNode>(ArgNode(0));
+  }
+  return ArgBox<ArgNode>(*value);
+}
+
+ArgBox<ArgNode> DenyNullArgCodec::lift(std::shared_ptr<ArgNode> value) {
+  if (!value) {
+    throw std::invalid_argument("null node");
+  }
+  return ArgBox<ArgNode>(*value);
+}
+
+ArgBox<ArgNode> ThrowingFirstArgCodec::lift(std::shared_ptr<ArgNode> value) {
+  if (!value || value->id == 0) {
+    throw std::runtime_error("first lift threw");
+  }
+  return ArgBox<ArgNode>(*value);
+}
+
+ArgBox<ArgNode> ThrowingSecondArgCodec::lift(std::unique_ptr<ArgNode> value) {
+  if (!value || value->id == 0) {
+    throw std::runtime_error("second lift threw");
+  }
+  return ArgBox<ArgNode>(*value);
+}
+
+std::shared_ptr<ArgNode> ArgReturnCodec::lower(ArgBox<ArgNode> value) {
+  return std::make_shared<ArgNode>(value.get());
+}
+
+std::shared_ptr<ArgNode> ThrowingLowerArgCodec::lower(ArgBox<ArgNode> value) {
+  if (value.get().id == 0) {
+    throw std::runtime_error("lower threw");
+  }
+  return std::make_shared<ArgNode>(value.get());
+}
+
+std::shared_ptr<ArgNode> c_arg_make_shared(uint32_t id) {
+  return std::make_shared<ArgNode>(ArgNode(id));
+}
+
+std::unique_ptr<ArgNode> c_arg_make_unique(uint32_t id) {
+  return std::unique_ptr<ArgNode>(new ArgNode(id));
+}
+
+void c_arg_save(ArgBox<ArgNode> value) {
+  ++arg_target_calls;
+  arg_last_overload = 1;
+  arg_last_id = value.get().id;
+}
+
+void c_arg_save(std::shared_ptr<ArgNode> value) {
+  ++arg_target_calls;
+  arg_last_overload = 2;
+  arg_last_id = value ? value->id : 0;
+}
+
+void c_arg_save_throws(ArgBox<ArgNode> value) {
+  ++arg_target_calls;
+  if (value.get().id == 0) {
+    throw std::runtime_error("target threw");
+  }
+  arg_last_id = value.get().id;
+}
+
+void c_arg_pair(ArgBox<ArgNode> first, ArgBox<ArgNode> second) {
+  ++arg_target_calls;
+  arg_pair_first = first.get().id;
+  arg_pair_second = second.get().id;
+}
+
+void c_arg_allow_null(ArgBox<ArgNode> value) {
+  ++arg_target_calls;
+  arg_last_id = value.get().id;
+}
+
+void c_arg_deny_null(ArgBox<ArgNode> value) {
+  ++arg_target_calls;
+  arg_last_id = value.get().id;
+}
+
+ArgBox<ArgNode> c_arg_roundtrip(ArgBox<ArgNode> value) {
+  ++arg_target_calls;
+  return ArgBox<ArgNode>(ArgNode(value.get().id + 1));
+}
+
+ArgBox<ArgNode> c_arg_lower_throws(ArgBox<ArgNode> value) {
+  ++arg_target_calls;
+  (void)value;
+  return ArgBox<ArgNode>(ArgNode(0));
+}
+
 void R::c_member_function_on_rust_type() const noexcept {}
 
 extern "C" const char *cxx_run_test() noexcept {

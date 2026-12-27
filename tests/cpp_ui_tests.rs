@@ -269,3 +269,215 @@ fn test_nested_template_instances() {
     );
     test.compile().assert_success();
 }
+
+fn native_return_test(codec: &str) -> cpp_compile::Test {
+    let test = cpp_compile::Test::new(quote! {
+        #[cxx::bridge(namespace = "tests")]
+        mod ffi {
+            unsafe extern "C++" {
+                include!("include.h");
+
+                type Node;
+
+                #[cxx_template]
+                type NativeBox<T>;
+
+                #[cxx_instance(NativeBox<Node>)]
+                type NodeBox;
+
+                #[cxx_return(native = NodeBox, via = "tests::Codec")]
+                fn make() -> Result<SharedPtr<Node>>;
+            }
+        }
+    });
+    test.write_file(
+        "include.h",
+        &format!(
+            indoc! {"
+                #pragma once
+                #include <memory>
+                #include <utility>
+                namespace tests {{
+                class Node {{}};
+                template <typename T>
+                class NativeBox {{
+                public:
+                  explicit NativeBox(T value) : value(std::move(value)) {{}}
+                  T value;
+                }};
+                {codec}
+                NativeBox<Node> make();
+                }} // namespace tests
+            "},
+            codec = codec,
+        ),
+    );
+    test
+}
+
+#[test]
+fn test_native_return_codec_native_mismatch() {
+    let test = native_return_test(indoc! {"
+        struct Codec {
+          using Native = int;
+          using Repr = std::shared_ptr<Node>;
+          static Repr lower(NativeBox<Node> value);
+        };
+    "});
+    let err_msg = test.compile().expect_single_error();
+    assert!(
+        err_msg.contains("Codec::Native must be the native return type"),
+        "{err_msg}",
+    );
+}
+
+#[test]
+fn test_native_return_codec_repr_mismatch() {
+    let test = native_return_test(indoc! {"
+        struct Codec {
+          using Native = NativeBox<Node>;
+          using Repr = int;
+          static std::shared_ptr<Node> lower(NativeBox<Node> value);
+        };
+    "});
+    let err_msg = test.compile().expect_single_error();
+    assert!(
+        err_msg.contains("Codec::Repr must be the bridge return type"),
+        "{err_msg}",
+    );
+}
+
+#[test]
+fn test_native_return_codec_lower_mismatch() {
+    let test = native_return_test(indoc! {"
+        struct Codec {
+          using Native = NativeBox<Node>;
+          using Repr = std::shared_ptr<Node>;
+          static Repr lower(const NativeBox<Node> &value);
+        };
+    "});
+    let err_msg = test.compile().expect_single_error();
+    assert!(
+        err_msg.contains("Codec::lower must be Repr(Native)"),
+        "{err_msg}",
+    );
+}
+
+#[test]
+fn test_native_return_requires_exceptions() {
+    let test = native_return_test(indoc! {"
+        struct Codec {
+          using Native = NativeBox<Node>;
+          using Repr = std::shared_ptr<Node>;
+          static Repr lower(NativeBox<Node> value);
+        };
+    "});
+    test.compile_without_exceptions()
+        .expect_error_containing("#[cxx_return] requires C++ exceptions to be enabled");
+}
+
+fn native_arg_test(codec: &str) -> cpp_compile::Test {
+    let test = cpp_compile::Test::new(quote! {
+        #[cxx::bridge(namespace = "tests")]
+        mod ffi {
+            unsafe extern "C++" {
+                include!("include.h");
+
+                type Node;
+
+                #[cxx_template]
+                type NativeBox<T>;
+
+                #[cxx_instance(NativeBox<Node>)]
+                type NodeBox;
+
+                #[cxx_arg(name = "node", native = NodeBox, via = "tests::Codec")]
+                fn take(node: SharedPtr<Node>) -> Result<()>;
+            }
+        }
+    });
+    test.write_file(
+        "include.h",
+        &format!(
+            indoc! {"
+                #pragma once
+                #include <memory>
+                #include <utility>
+                namespace tests {{
+                class Node {{}};
+                template <typename T>
+                class NativeBox {{
+                public:
+                  explicit NativeBox(T inner) : value(std::move(inner)) {{}}
+                  T value;
+                }};
+                {codec}
+                void take(NativeBox<Node> node);
+                }} // namespace tests
+            "},
+            codec = codec,
+        ),
+    );
+    test
+}
+
+#[test]
+fn test_native_arg_codec_native_mismatch() {
+    let test = native_arg_test(indoc! {"
+        struct Codec {
+          using Native = int;
+          using Repr = std::shared_ptr<Node>;
+          static NativeBox<Node> lift(std::shared_ptr<Node> value);
+        };
+    "});
+    let err_msg = test.compile().expect_single_error();
+    assert!(
+        err_msg.contains("Codec::Native must be the native argument type"),
+        "{err_msg}",
+    );
+}
+
+#[test]
+fn test_native_arg_codec_repr_mismatch() {
+    let test = native_arg_test(indoc! {"
+        struct Codec {
+          using Native = NativeBox<Node>;
+          using Repr = int;
+          static Native lift(std::shared_ptr<Node> value);
+        };
+    "});
+    let err_msg = test.compile().expect_single_error();
+    assert!(
+        err_msg.contains("Codec::Repr must be the bridge argument type"),
+        "{err_msg}",
+    );
+}
+
+#[test]
+fn test_native_arg_codec_lift_mismatch() {
+    let test = native_arg_test(indoc! {"
+        struct Codec {
+          using Native = NativeBox<Node>;
+          using Repr = std::shared_ptr<Node>;
+          static Native lift(const std::shared_ptr<Node> &value);
+        };
+    "});
+    let err_msg = test.compile().expect_single_error();
+    assert!(
+        err_msg.contains("Codec::lift must be Native(Repr)"),
+        "{err_msg}",
+    );
+}
+
+#[test]
+fn test_native_arg_requires_exceptions() {
+    let test = native_arg_test(indoc! {"
+        struct Codec {
+          using Native = NativeBox<Node>;
+          using Repr = std::shared_ptr<Node>;
+          static Native lift(std::shared_ptr<Node> value);
+        };
+    "});
+    test.compile_without_exceptions()
+        .expect_error_containing("#[cxx_arg] requires C++ exceptions to be enabled");
+}

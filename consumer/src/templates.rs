@@ -23,5 +23,18 @@ pub mod ffi {
         fn instance_handle_reset(handle: Pin<&mut NodeHandle>, id: usize);
         fn make_instance_handle(id: usize) -> UniquePtr<NodeHandle>;
         fn release_instance_handle(handle: UniquePtr<NodeHandle>) -> usize;
+
+        fn id(self: &Node) -> usize;
+
+        // The C++ function returns a `Handle<Node>` by value; Rust receives
+        // the `SharedPtr<Node>` that the codec lowers it into.
+        #[cxx_return(native = NodeHandle, via = "demo::NodeCodec")]
+        fn make_native_handle(id: usize) -> Result<SharedPtr<Node>>;
+
+        // The C++ function takes a `Handle<Node>` by value; Rust passes the
+        // `SharedPtr<Node>` that the codec lifts into it.
+        #[cxx_arg(name = "handle", native = NodeHandle, via = "demo::NodeArgCodec")]
+        fn save_native_handle(handle: SharedPtr<Node>) -> Result<()>;
+        fn saved_native_id() -> usize;
     }
 }

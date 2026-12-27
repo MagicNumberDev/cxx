@@ -314,6 +314,8 @@ impl PartialEq for Signature {
             args,
             ret,
             throws,
+            native_return,
+            native_args,
             paren_token: _,
             throws_tokens: _,
         } = self;
@@ -326,6 +328,8 @@ impl PartialEq for Signature {
             args: args2,
             ret: ret2,
             throws: throws2,
+            native_return: native_return2,
+            native_args: native_args2,
             paren_token: _,
             throws_tokens: _,
         } = other;
@@ -334,6 +338,8 @@ impl PartialEq for Signature {
             && kind == kind2
             && ret == ret2
             && throws == throws2
+            && native_return == native_return2
+            && native_args == native_args2
             && args.len() == args2.len()
             && args.iter().zip(args2).all(|(arg, arg2)| {
                 let Var {
@@ -370,6 +376,8 @@ impl Hash for Signature {
             args,
             ret,
             throws,
+            native_return,
+            native_args,
             paren_token: _,
             throws_tokens: _,
         } = self;
@@ -390,6 +398,8 @@ impl Hash for Signature {
         }
         ret.hash(state);
         throws.hash(state);
+        native_return.hash(state);
+        native_args.hash(state);
     }
 }
 

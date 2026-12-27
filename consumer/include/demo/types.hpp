@@ -53,6 +53,27 @@ void instance_handle_reset(Handle<Node> &handle, std::size_t id);
 std::unique_ptr<Handle<Node>> make_instance_handle(std::size_t id);
 std::size_t release_instance_handle(std::unique_ptr<Handle<Node>> handle);
 
+// A native function returns a handle by value. The bridge names the owning
+// pointer type that Rust receives, and the codec lowers one into the other.
+struct NodeCodec {
+  using Native = Handle<Node>;
+  using Repr = std::shared_ptr<Node>;
+  static Repr lower(Native value);
+};
+
+Handle<Node> make_native_handle(std::size_t id);
+
+// The reverse direction: the bridge declares `SharedPtr<Node>` and the codec
+// lifts it into the native `Handle<Node>` that the C++ function takes.
+struct NodeArgCodec {
+  using Native = Handle<Node>;
+  using Repr = std::shared_ptr<Node>;
+  static Native lift(Repr value);
+};
+
+void save_native_handle(Handle<Node> handle);
+std::size_t saved_native_id();
+
 // The function object installed by `install`.
 std::function<std::int32_t(std::int32_t)> &transform_slot();
 

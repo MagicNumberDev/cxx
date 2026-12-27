@@ -1,11 +1,12 @@
 use crate::syntax::atom::Atom::{self, *};
 use crate::syntax::message::Message;
 use crate::syntax::report::Errors;
+use crate::syntax::set::UnorderedSet;
 use crate::syntax::visit::{self, Visit};
 use crate::syntax::{
-    Api, Array, Enum, ExternFn, ExternType, FnKind, Impl, Lang, Lifetimes, NamedType, Ptr,
-    Receiver, Ref, Signature, SliceRef, Struct, Trait, Ty1, Type, TypeAlias, Types, error, ident,
-    trivial,
+    Api, Array, Enum, ExternFn, ExternType, FnKind, Impl, Lang, Lifetimes, NamedType, NativeReturn,
+    Ptr, Receiver, Ref, Signature, SliceRef, Struct, Trait, Ty1, Type, TypeAlias, Types, error,
+    ident, trivial,
 };
 use proc_macro2::{Delimiter, Group, Ident, TokenStream};
 use quote::{ToTokens, quote};
@@ -633,8 +634,113 @@ fn check_api_fn(cx: &mut Check, efn: &ExternFn) {
         }
     }
 
+    if let Some(native_return) = &efn.sig.native_return {
+        check_native_return(cx, efn, native_return);
+    }
+    check_native_args(cx, efn);
+
     if efn.lang == Lang::Cxx {
         check_mut_return_restriction(cx, efn);
+    }
+}
+
+fn check_native_type(cx: &mut Check, ty: &NamedType, what: &str) {
+    if check_not_template(cx, &ty.rust) {
+        // Reported by check_not_template.
+    } else if Atom::from(&ty.rust).is_none()
+        && !cx.types.structs.contains_key(&ty.rust)
+        && !cx.types.enums.contains_key(&ty.rust)
+        && !cx.types.cxx.contains(&ty.rust)
+        && !cx.types.rust.contains(&ty.rust)
+    {
+        cx.error(
+            ty,
+            format!("unrecognized native {} type: {}", what, ty.rust),
+        );
+    }
+}
+
+fn check_native_return(cx: &mut Check, efn: &ExternFn, native_return: &NativeReturn) {
+    let span = &native_return.native;
+    if efn.lang != Lang::Cxx {
+        cx.error(
+            span,
+            "#[cxx_return] is only supported on functions declared in an extern \"C++\" block",
+        );
+    }
+    if !efn.throws {
+        cx.error(
+            span,
+            "#[cxx_return] requires the function to return Result<...>",
+        );
+    }
+    match &efn.ret {
+        Some(Type::SharedPtr(_) | Type::UniquePtr(_) | Type::RustBox(_) | Type::RustVec(_)) => {}
+        Some(ty) => {
+            let desc = describe(cx.types, ty);
+            cx.error(
+                ty,
+                format!(
+                    "#[cxx_return] requires an owning return type such as SharedPtr or UniquePtr, not {}",
+                    desc,
+                ),
+            );
+        }
+        None => cx.error(
+            span,
+            "#[cxx_return] requires the function to return a value inside Result<...>",
+        ),
+    }
+    check_native_type(cx, span, "return");
+}
+
+fn check_native_args(cx: &mut Check, efn: &ExternFn) {
+    if efn.sig.native_args.is_empty() {
+        return;
+    }
+    let mut seen = UnorderedSet::new();
+    for native_arg in &efn.sig.native_args {
+        let span = &native_arg.native;
+        if efn.lang != Lang::Cxx {
+            cx.error(
+                span,
+                "#[cxx_arg] is only supported on functions declared in an extern \"C++\" block",
+            );
+        }
+        if !efn.throws {
+            cx.error(
+                span,
+                "#[cxx_arg] requires the function to return Result<...>",
+            );
+        }
+        if !seen.insert(&native_arg.name) {
+            cx.error(
+                &native_arg.name,
+                format!("duplicate #[cxx_arg] for argument `{}`", native_arg.name),
+            );
+            continue;
+        }
+        let Some(arg) = efn.args.iter().find(|arg| arg.name.rust == native_arg.name) else {
+            cx.error(
+                &native_arg.name,
+                format!("no argument named `{}`", native_arg.name),
+            );
+            continue;
+        };
+        match &arg.ty {
+            Type::SharedPtr(_) | Type::UniquePtr(_) | Type::RustBox(_) | Type::RustVec(_) => {}
+            ty => {
+                let desc = describe(cx.types, ty);
+                cx.error(
+                    ty,
+                    format!(
+                        "#[cxx_arg] requires an owning argument type such as SharedPtr or UniquePtr, not {}",
+                        desc,
+                    ),
+                );
+            }
+        }
+        check_native_type(cx, span, "argument");
     }
 }
 

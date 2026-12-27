@@ -1,0 +1,23 @@
+error: #[cxx_return] requires an owning return type such as SharedPtr or UniquePtr, not reference
+  --> tests/ui/native_return_borrowed.rs:13:33
+   |
+13 |         fn borrowed() -> Result<&'static Node>;
+   |                                 ^^^^^^^^^^^^^
+
+error: #[cxx_return] requires an owning return type such as SharedPtr or UniquePtr, not &str
+  --> tests/ui/native_return_borrowed.rs:15:29
+   |
+15 |         fn text() -> Result<&'static str>;
+   |                             ^^^^^^^^^^^^
+
+error: #[cxx_return] requires an owning return type such as SharedPtr or UniquePtr, not slice
+  --> tests/ui/native_return_borrowed.rs:17:30
+   |
+17 |         fn slice() -> Result<&'static [u8]>;
+   |                              ^^^^^^^^^^^^^
+
+error: #[cxx_return] requires an owning return type such as SharedPtr or UniquePtr, not raw pointer
+  --> tests/ui/native_return_borrowed.rs:19:35
+   |
+19 |         unsafe fn raw() -> Result<*const Node>;
+   |                                   ^^^^^^^^^^^

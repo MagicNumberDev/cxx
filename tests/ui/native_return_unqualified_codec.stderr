@@ -1,0 +1,5 @@
+error: expected a qualified codec name, like "demo::NodeCodec"
+  --> tests/ui/native_return_unqualified_codec.rs:12:49
+   |
+12 |         #[cxx_return(native = NodeHandle, via = "NodeCodec")]
+   |                                                 ^^^^^^^^^^^

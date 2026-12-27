@@ -494,3 +494,173 @@ fn test_unwind_safe() {
     fn require_ref_unwind_safe<T: RefUnwindSafe>() {}
     require_ref_unwind_safe::<ffi::C>();
 }
+
+#[test]
+fn test_native_return() {
+    use cxx_test_suite::module::native_return;
+
+    assert_eq!(0, native_return::c_native_live());
+
+    // The overload taking u32 returns the native type; an int64_t overload
+    // with the same name returns the bridge's shared_ptr directly.
+    let shared = native_return::c_native_make_shared(11).unwrap();
+    assert_eq!(11, shared.value());
+    assert_eq!(1, native_return::c_native_shared_use_count());
+    assert!(!native_return::c_native_shared_expired());
+
+    // The control block made by lower is the one transferred to Rust.
+    let clone = shared.clone();
+    assert_eq!(2, native_return::c_native_shared_use_count());
+    drop(clone);
+    assert_eq!(1, native_return::c_native_shared_use_count());
+    drop(shared);
+    assert_eq!(0, native_return::c_native_shared_use_count());
+    assert!(native_return::c_native_shared_expired());
+
+    let unique = native_return::c_native_make_unique(12).unwrap();
+    assert_eq!(12, unique.value());
+    assert_eq!(0, native_return::c_native_live());
+
+    // Member functions keep their const receiver and select the overload by
+    // parameter type too.
+    let source = native_return::c_native_make_source(100);
+    assert_eq!(107, source.lookup(7).unwrap().value());
+    assert_eq!(107, source.lookup_unique(7).unwrap().value());
+
+    // The native call throws before lower runs.
+    let err = native_return::c_native_make_shared_throws(0).err().unwrap();
+    assert_eq!("native threw", err.what());
+    assert_eq!(0, native_return::c_native_live());
+
+    // lower throws after the native value was created; it is still destroyed.
+    let err = native_return::c_native_make_shared_lower_throws(0)
+        .err()
+        .unwrap();
+    assert_eq!("lower threw", err.what());
+    assert_eq!(0, native_return::c_native_live());
+
+    let err = source.lookup_throws(0).err().unwrap();
+    assert_eq!("method threw", err.what());
+}
+
+/// trycatch only catches `std::exception`. Any other exception escapes the
+/// noexcept shim and terminates, which is observable only in another process.
+#[test]
+fn test_native_return_non_std_exception_terminates() {
+    use cxx_test_suite::module::native_return;
+
+    if std::env::var_os("CXX_TEST_NATIVE_RETURN_NON_STD").is_some() {
+        let _ = native_return::c_native_make_shared_non_std_throws(0);
+        panic!("non-std exception crossed the bridge");
+    }
+
+    let exe = std::env::current_exe().unwrap();
+    let status = std::process::Command::new(exe)
+        .arg("--exact")
+        .arg("test_native_return_non_std_exception_terminates")
+        .arg("--nocapture")
+        .env("CXX_TEST_NATIVE_RETURN_NON_STD", "1")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .unwrap();
+    assert!(!status.success());
+}
+
+#[test]
+fn test_native_arg() {
+    use cxx_test_suite::module::native_arg;
+
+    assert_eq!(0, native_arg::c_arg_live());
+    assert_eq!(0, native_arg::c_arg_node_live());
+
+    // The converted declaration binds the native `ArgBox<ArgNode>` overload;
+    // the plain one binds `std::shared_ptr<ArgNode>`.
+    let shared = native_arg::c_arg_make_shared(21);
+    native_arg::c_arg_save(shared).unwrap();
+    assert_eq!(1, native_arg::c_arg_last_overload());
+    assert_eq!(21, native_arg::c_arg_last_id());
+
+    let shared = native_arg::c_arg_make_shared(22);
+    native_arg::c_arg_save_shared(shared).unwrap();
+    assert_eq!(2, native_arg::c_arg_last_overload());
+    assert_eq!(22, native_arg::c_arg_last_id());
+
+    // The control block is the one Rust passed: lift observed a single owner
+    // and consuming it released the block.
+    let shared = native_arg::c_arg_make_shared(23);
+    let weak = shared.downgrade();
+    native_arg::c_arg_save(shared).unwrap();
+    assert_eq!(1, native_arg::c_arg_lift_use_count());
+    assert!(native_arg::c_arg_shared_expired());
+    assert!(weak.upgrade().is_null());
+    assert_eq!(0, native_arg::c_arg_live());
+    assert_eq!(0, native_arg::c_arg_node_live());
+
+    // Two codecs with the same Repr keep their own null policy.
+    let null = cxx::SharedPtr::<native_arg::ArgNode>::null();
+    native_arg::c_arg_allow_null(null).unwrap();
+    assert_eq!(0, native_arg::c_arg_last_id());
+    let null = cxx::SharedPtr::<native_arg::ArgNode>::null();
+    let err = native_arg::c_arg_deny_null(null).unwrap_err();
+    assert_eq!("null node", err.what());
+
+    // First lift throws: the second argument was already taken over by its
+    // RAII owner and is released; the target is not called.
+    let targets = native_arg::c_arg_target_calls();
+    let err = native_arg::c_arg_pair(
+        native_arg::c_arg_make_shared(0),
+        native_arg::c_arg_make_unique(1),
+    )
+    .unwrap_err();
+    assert_eq!("first lift threw", err.what());
+    assert_eq!(targets, native_arg::c_arg_target_calls());
+    assert_eq!(0, native_arg::c_arg_live());
+    assert_eq!(0, native_arg::c_arg_node_live());
+
+    // Second lift throws: the first lifted native value is destroyed.
+    let err = native_arg::c_arg_pair(
+        native_arg::c_arg_make_shared(1),
+        native_arg::c_arg_make_unique(0),
+    )
+    .unwrap_err();
+    assert_eq!("second lift threw", err.what());
+    assert_eq!(targets, native_arg::c_arg_target_calls());
+    assert_eq!(0, native_arg::c_arg_live());
+    assert_eq!(0, native_arg::c_arg_node_live());
+
+    // The target throws after both lifts ran.
+    let err = native_arg::c_arg_save_throws(native_arg::c_arg_make_shared(0)).unwrap_err();
+    assert_eq!("target threw", err.what());
+    assert_eq!(targets + 1, native_arg::c_arg_target_calls());
+    assert_eq!(0, native_arg::c_arg_live());
+    assert_eq!(0, native_arg::c_arg_node_live());
+
+    // Success path with two converted arguments.
+    native_arg::c_arg_pair(
+        native_arg::c_arg_make_shared(3),
+        native_arg::c_arg_make_unique(4),
+    )
+    .unwrap();
+    assert_eq!(targets + 2, native_arg::c_arg_target_calls());
+    assert_eq!(3, native_arg::c_arg_pair_first());
+    assert_eq!(4, native_arg::c_arg_pair_second());
+    assert_eq!(0, native_arg::c_arg_live());
+    assert_eq!(0, native_arg::c_arg_node_live());
+
+    // Native argument and native return together.
+    let value = native_arg::c_arg_roundtrip(native_arg::c_arg_make_shared(10)).unwrap();
+    assert_eq!(11, value.value());
+    assert_eq!(0, native_arg::c_arg_live());
+    assert_eq!(1, native_arg::c_arg_node_live());
+    drop(value);
+    assert_eq!(0, native_arg::c_arg_node_live());
+
+    // lower throws after the target ran.
+    let err = native_arg::c_arg_lower_throws(native_arg::c_arg_make_shared(5))
+        .err()
+        .unwrap();
+    assert_eq!("lower threw", err.what());
+    assert_eq!(0, native_arg::c_arg_live());
+    assert_eq!(0, native_arg::c_arg_node_live());
+}

@@ -1,0 +1,5 @@
+error: unexpected token
+  --> tests/ui/native_arg_bad_codec.rs:12:61
+   |
+12 |         #[cxx_arg(name = "node", native = NodeHandle, via = "demo::NodeCodec()")]
+   |                                                             ^^^^^^^^^^^^^^^^^^^

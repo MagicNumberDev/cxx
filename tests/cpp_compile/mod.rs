@@ -83,6 +83,17 @@ impl Test {
     /// (Compilation errors will *not* result in a panic.)
     #[must_use]
     pub fn compile(&self) -> CompilationResult {
+        self.compile_impl(true)
+    }
+
+    /// Compiles the `.cc` file generated in `Self::new` with C++ exceptions
+    /// disabled.
+    #[must_use]
+    pub fn compile_without_exceptions(&self) -> CompilationResult {
+        self.compile_impl(false)
+    }
+
+    fn compile_impl(&self, exceptions: bool) -> CompilationResult {
         let mut build = cc::Build::new();
         build
             .include(self.temp_dir.path())
@@ -103,9 +114,34 @@ impl Test {
             .host(target_tuple::TARGET)
             .target(target_tuple::TARGET);
 
+        let msvc = build.get_compiler().is_like_msvc();
+        if exceptions && msvc {
+            // Native return conversion runs inside trycatch.
+            build.flag("/EHsc");
+        }
+
         // The `cc` crate does not currently expose the `Command` for building a
         // single C++ source file. Work around that by passing `-c <file.cc>`.
         let mut command = build.get_compiler().to_command();
+        if !exceptions {
+            // `cc` appends `CXXFLAGS` after the flags set on `Build`, so a
+            // `CXXFLAGS` that enables exceptions (CI passes `/EHsc` on
+            // Windows) would override the disabled model. Rebuild the command
+            // without the exception flags and put the disabled one last.
+            let mut filtered = process::Command::new(command.get_program());
+            filtered.args(command.get_args().filter(|arg| {
+                let arg = arg.to_string_lossy();
+                !(arg.starts_with("/EH") || arg == "-fexceptions" || arg == "-fno-exceptions")
+            }));
+            for (key, value) in command.get_envs() {
+                match value {
+                    Some(value) => filtered.env(key, value),
+                    None => filtered.env_remove(key),
+                };
+            }
+            filtered.arg(if msvc { "/EHs-c-" } else { "-fno-exceptions" });
+            command = filtered;
+        }
         command
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -163,6 +199,31 @@ impl CompilationResult {
     pub fn assert_success(&self) {
         if !self.0.status.success() {
             self.dump_output_and_panic("Compiler reported an error");
+        }
+    }
+
+    /// Asserts that the compilation failed and that at least one error line
+    /// contains the expected text.
+    ///
+    /// Unlike [`Self::expect_single_error`], this accepts additional errors
+    /// that some compilers report alongside the one under test.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the compilation succeeded or if no error line contains the
+    /// expected text.
+    pub fn expect_error_containing(&self, expected: &str) {
+        let stdout = self.stdout().into_owned();
+        let stderr = self.stderr().into_owned();
+        if self.0.status.success() {
+            self.dump_output_and_panic("Compiler succeeded despite expected error");
+        }
+        let found = stdout
+            .lines()
+            .chain(stderr.lines())
+            .any(|line| line.contains(expected));
+        if !found {
+            self.dump_output_and_panic(&format!("No error line contains {expected:?}"));
         }
     }
 

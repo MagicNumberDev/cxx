@@ -1,0 +1,5 @@
+error: #[cxx_arg] cannot convert the receiver
+  --> tests/ui/native_arg_receiver.rs:12:26
+   |
+12 |         #[cxx_arg(name = "self", native = NodeHandle, via = "demo::NodeCodec")]
+   |                          ^^^^^^

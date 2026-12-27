@@ -1,0 +1,5 @@
+error: unrecognized native return type: Missing
+  --> tests/ui/native_return_unknown_native.rs:12:31
+   |
+12 |         #[cxx_return(native = Missing, via = "demo::NodeCodec")]
+   |                               ^^^^^^^

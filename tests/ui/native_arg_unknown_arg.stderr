@@ -1,0 +1,5 @@
+error: no argument named `missing`
+  --> tests/ui/native_arg_unknown_arg.rs:12:26
+   |
+12 |         #[cxx_arg(name = "missing", native = NodeHandle, via = "demo::NodeCodec")]
+   |                          ^^^^^^^^^

@@ -1,0 +1,5 @@
+error: unrecognized native argument type: Missing
+  --> tests/ui/native_arg_unknown_native.rs:12:43
+   |
+12 |         #[cxx_arg(name = "node", native = Missing, via = "demo::NodeCodec")]
+   |                                           ^^^^^^^

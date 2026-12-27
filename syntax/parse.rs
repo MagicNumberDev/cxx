@@ -654,6 +654,8 @@ fn parse_extern_fn(
     let mut cxx_name = None;
     let mut rust_name = None;
     let mut self_type = None;
+    let mut native_return = None;
+    let mut native_args = Vec::new();
     let mut attrs = attrs.clone();
     attrs.extend(attrs::parse(
         cx,
@@ -665,6 +667,8 @@ fn parse_extern_fn(
             cxx_name: Some(&mut cxx_name),
             rust_name: Some(&mut rust_name),
             self_type: Some(&mut self_type),
+            native_return: Some(&mut native_return),
+            native_args: Some(&mut native_args),
             ..Default::default()
         },
     ));
@@ -837,6 +841,8 @@ fn parse_extern_fn(
             args,
             ret,
             throws,
+            native_return,
+            native_args,
             paren_token,
             throws_tokens,
         },
@@ -1598,6 +1604,8 @@ fn parse_type_fn(ty: &TypeFnPtr) -> Result<Type> {
         args,
         ret,
         throws,
+        native_return: None,
+        native_args: Vec::new(),
         paren_token,
         throws_tokens,
     })))

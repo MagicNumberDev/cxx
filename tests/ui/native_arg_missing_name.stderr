@@ -1,0 +1,5 @@
+error: expected `name`
+  --> tests/ui/native_arg_missing_name.rs:12:19
+   |
+12 |         #[cxx_arg(native = NodeHandle, via = "demo::NodeCodec")]
+   |                   ^^^^^^

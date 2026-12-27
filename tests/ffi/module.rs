@@ -141,3 +141,117 @@ pub fn r_template_take_handle(handle: cxx::UniquePtr<templates::HandleOfNode>) -
 pub fn r_template_make_handle(value: usize) -> cxx::UniquePtr<templates::HandleOfNode> {
     templates::c_template_make_handle(value)
 }
+
+// Native return conversion: the C++ functions return `NativeBox<Node>`, and
+// the bridge declares the owning pointer type that each codec lowers it into.
+#[cxx::bridge(namespace = "tests")]
+pub mod native_return {
+    unsafe extern "C++" {
+        include!("tests/ffi/tests.h");
+
+        #[cxx_name = "Node"]
+        type NativeNode;
+        fn value(self: &NativeNode) -> usize;
+
+        #[cxx_template]
+        type NativeBox<T>;
+
+        #[cxx_instance(NativeBox<NativeNode>)]
+        type NodeBox;
+
+        type NativeSource;
+
+        fn c_native_live() -> usize;
+        fn c_native_lower_calls() -> usize;
+        fn c_native_shared_use_count() -> usize;
+        fn c_native_shared_expired() -> bool;
+        fn c_native_make_source(base: usize) -> UniquePtr<NativeSource>;
+
+        #[cxx_return(native = NodeBox, via = "tests::SharedNodeCodec")]
+        fn c_native_make_shared(id: u32) -> Result<SharedPtr<NativeNode>>;
+
+        #[cxx_return(native = NodeBox, via = "tests::UniqueNodeCodec")]
+        fn c_native_make_unique(id: u32) -> Result<UniquePtr<NativeNode>>;
+
+        #[cxx_return(native = NodeBox, via = "tests::SharedNodeCodec")]
+        fn c_native_make_shared_throws(id: u32) -> Result<SharedPtr<NativeNode>>;
+
+        #[cxx_return(native = NodeBox, via = "tests::ThrowingNodeCodec")]
+        fn c_native_make_shared_lower_throws(id: u32) -> Result<SharedPtr<NativeNode>>;
+
+        #[cxx_return(native = NodeBox, via = "tests::SharedNodeCodec")]
+        fn c_native_make_shared_non_std_throws(id: u32) -> Result<SharedPtr<NativeNode>>;
+
+        #[cxx_return(native = NodeBox, via = "tests::SharedNodeCodec")]
+        fn lookup(self: &NativeSource, id: u32) -> Result<SharedPtr<NativeNode>>;
+
+        #[cxx_return(native = NodeBox, via = "tests::UniqueNodeCodec")]
+        fn lookup_unique(self: &NativeSource, id: u32) -> Result<UniquePtr<NativeNode>>;
+
+        #[cxx_return(native = NodeBox, via = "tests::SharedNodeCodec")]
+        fn lookup_throws(self: &NativeSource, id: u32) -> Result<SharedPtr<NativeNode>>;
+    }
+}
+
+// Native argument conversion: the C++ function takes `ArgBox<ArgNode>`, and
+// the bridge declares the owning pointer type that each codec lifts into it.
+#[cxx::bridge(namespace = "tests")]
+pub mod native_arg {
+    unsafe extern "C++" {
+        include!("tests/ffi/tests.h");
+
+        type ArgNode;
+        fn value(self: &ArgNode) -> usize;
+
+        #[cxx_template]
+        type ArgBox<T>;
+
+        #[cxx_instance(ArgBox<ArgNode>)]
+        type ArgNodeBox;
+
+        fn c_arg_live() -> usize;
+        fn c_arg_node_live() -> usize;
+        fn c_arg_lift_use_count() -> usize;
+        fn c_arg_target_calls() -> usize;
+        fn c_arg_last_overload() -> usize;
+        fn c_arg_last_id() -> usize;
+        fn c_arg_pair_first() -> usize;
+        fn c_arg_pair_second() -> usize;
+        fn c_arg_shared_expired() -> bool;
+
+        fn c_arg_make_shared(id: u32) -> SharedPtr<ArgNode>;
+        fn c_arg_make_unique(id: u32) -> UniquePtr<ArgNode>;
+
+        // `c_arg_save` has a native `ArgBox<ArgNode>` overload and a
+        // `std::shared_ptr<ArgNode>` overload. The converted declaration must
+        // bind the former and the plain one the latter.
+        #[cxx_arg(name = "node", native = ArgNodeBox, via = "tests::SharedArgCodec")]
+        fn c_arg_save(node: SharedPtr<ArgNode>) -> Result<()>;
+
+        #[cxx_name = "c_arg_save"]
+        fn c_arg_save_shared(node: SharedPtr<ArgNode>) -> Result<()>;
+
+        #[cxx_arg(name = "node", native = ArgNodeBox, via = "tests::SharedArgCodec")]
+        fn c_arg_save_throws(node: SharedPtr<ArgNode>) -> Result<()>;
+
+        #[cxx_arg(name = "first", native = ArgNodeBox, via = "tests::ThrowingFirstArgCodec")]
+        #[cxx_arg(name = "second", native = ArgNodeBox, via = "tests::ThrowingSecondArgCodec")]
+        fn c_arg_pair(first: SharedPtr<ArgNode>, second: UniquePtr<ArgNode>) -> Result<()>;
+
+        #[cxx_arg(name = "node", native = ArgNodeBox, via = "tests::AllowNullArgCodec")]
+        fn c_arg_allow_null(node: SharedPtr<ArgNode>) -> Result<()>;
+
+        #[cxx_arg(name = "node", native = ArgNodeBox, via = "tests::DenyNullArgCodec")]
+        fn c_arg_deny_null(node: SharedPtr<ArgNode>) -> Result<()>;
+
+        #[cxx_return(native = ArgNodeBox, via = "tests::ArgReturnCodec")]
+        #[cxx_arg(name = "node", native = ArgNodeBox, via = "tests::SharedArgCodec")]
+        fn c_arg_roundtrip(node: SharedPtr<ArgNode>) -> Result<SharedPtr<ArgNode>>;
+
+        #[cxx_return(native = ArgNodeBox, via = "tests::ThrowingLowerArgCodec")]
+        #[cxx_arg(name = "node", native = ArgNodeBox, via = "tests::SharedArgCodec")]
+        fn c_arg_lower_throws(node: SharedPtr<ArgNode>) -> Result<SharedPtr<ArgNode>>;
+    }
+
+    impl WeakPtr<ArgNode> {}
+}

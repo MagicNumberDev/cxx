@@ -1,0 +1,5 @@
+error: #[cxx_return] requires the function to return Result<...>
+  --> tests/ui/native_return_no_result.rs:12:31
+   |
+12 |         #[cxx_return(native = NodeHandle, via = "demo::NodeCodec")]
+   |                               ^^^^^^^^^^

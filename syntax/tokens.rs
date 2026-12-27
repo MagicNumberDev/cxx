@@ -260,6 +260,8 @@ impl ToTokens for Signature {
             args,
             ret,
             throws: _,
+            native_return: _,
+            native_args: _,
             paren_token,
             throws_tokens,
         } = self;

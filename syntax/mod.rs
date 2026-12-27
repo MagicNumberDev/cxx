@@ -18,6 +18,7 @@ pub(crate) mod map;
 pub(crate) mod message;
 mod names;
 pub(crate) mod namespace;
+pub(crate) mod native;
 mod parse;
 mod pod;
 pub(crate) mod primitive;
@@ -52,6 +53,7 @@ pub(crate) use self::derive::{Derive, Trait};
 pub(crate) use self::discriminant::Discriminant;
 pub(crate) use self::doc::Doc;
 pub(crate) use self::names::ForeignName;
+pub(crate) use self::native::{NativeArg, NativeReturn};
 pub(crate) use self::parse::parse_items;
 pub(crate) use self::template::{Template, TemplateInstance};
 pub(crate) use self::types::Types;
@@ -215,6 +217,13 @@ pub(crate) struct Signature {
     pub args: Punctuated<Var, Token![,]>,
     pub ret: Option<Type>,
     pub throws: bool,
+    /// `#[cxx_return(native = Type, via = "path::Codec")]`: the C++ function
+    /// returns `native`, which the codec converts to the bridge's return type.
+    pub native_return: Option<NativeReturn>,
+    /// `#[cxx_arg(name = "arg", native = Type, via = "path::Codec")]`: the C++
+    /// function takes `native` where the bridge declares the argument, and the
+    /// codec converts the bridge argument to it.
+    pub native_args: Vec<NativeArg>,
     pub paren_token: Paren,
     pub throws_tokens: Option<(kw::Result, Token![<], Token![>])>,
 }

@@ -1,0 +1,5 @@
+error: #[cxx_arg] is only supported on functions declared in an extern "C++" block
+ --> tests/ui/native_arg_rust_fn.rs:4:43
+  |
+4 |         #[cxx_arg(name = "node", native = Node, via = "demo::NodeCodec")]
+  |                                           ^^^^
