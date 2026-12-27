@@ -77,6 +77,7 @@ impl<'a> ToTokens for ResolvedGenericType<'a> {
                     }
                 }
             }
+            Type::Apply(_) => self.ty.to_tokens(tokens),
             ty if ty.native_constructor().is_some() => {
                 let constructor = ty.native_constructor().unwrap();
                 let inner = ResolvedGenericType {
@@ -109,6 +110,7 @@ impl<'a> ToTokens for ResolvedGenericType<'a> {
 fn get_impl_generics<'a>(ty: &Type, types: &Types<'a>) -> Option<&'a Lifetimes> {
     match ty {
         Type::Ident(named_type) => types.try_resolve(named_type).map(|r| r.generics),
+        Type::Apply(_) => None,
         _ if ty.native_constructor().is_some() => {
             get_impl_generics(&ty.native_constructor()?.inner, types)
         }
@@ -138,6 +140,7 @@ pub(crate) fn format_for_prevent_unwind_label(ty: &Type) -> TokenStream {
 pub(crate) fn concise_rust_name(ty: &Type) -> String {
     match ty {
         Type::Ident(named_type) => named_type.rust.to_string(),
+        Type::Apply(_) => ty.to_token_stream().to_string(),
         _ if ty.native_constructor().is_some() => {
             let t = ty.native_constructor().unwrap();
             format!("{}<{}>", t.name, concise_rust_name(&t.inner))
@@ -160,7 +163,7 @@ pub(crate) fn concise_cxx_name(ty: &Type, types: &Types) -> String {
                 display_namespaced(res.name).to_string()
             }
         }
-        _ if ty.native_constructor().is_some() => {
+        _ if ty.is_native_container() => {
             crate::syntax::native_type::NativeType::resolve(ty, &types.type_names())
                 .unwrap()
                 .to_fully_qualified()

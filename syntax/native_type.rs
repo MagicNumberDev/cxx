@@ -18,13 +18,14 @@ pub(crate) struct Lvalue {
     pub mutable: bool,
 }
 
-/// A qualified name with ordered type arguments. A non-type template
-/// argument would need a distinct argument kind and encoding.
+/// A qualified name with ordered type arguments and an optional trailing
+/// array extent. An extent is never interpreted as a type name.
 #[derive(Clone, Eq, Hash, PartialEq)]
 pub(crate) struct NativeType {
     pub reference: Option<Lvalue>,
     pub name: Vec<String>,
     pub args: Vec<NativeType>,
+    pub extent: Option<usize>,
     pub depth: u32,
     pub nodes: usize,
 }
@@ -41,6 +42,7 @@ impl NativeType {
             name,
             reference: None,
             args: Vec::new(),
+            extent: None,
             depth: 0,
             nodes: 1,
         }
@@ -51,6 +53,7 @@ impl NativeType {
             name: path.split("::").map(str::to_owned).collect(),
             reference: None,
             args: Vec::new(),
+            extent: None,
             depth: 0,
             nodes: 1,
         }
@@ -61,6 +64,11 @@ impl NativeType {
     }
 
     pub fn constructor(name: &Ident) -> Option<Self> {
+        if let Some((kind, _)) = crate::syntax::application::Kind::parse(name, 0)
+            && kind.native()
+        {
+            return Some(Self::builtin(kind.cpp().trim_start_matches("::")));
+        }
         Some(Self::builtin(match name.to_string().as_str() {
             "UniquePtr" => "std::unique_ptr",
             "SharedPtr" => "std::shared_ptr",
@@ -97,6 +105,9 @@ impl NativeType {
                     Some(Self::named(types.resolutions.get(id)?.name))
                 }
             }
+            Type::Apply(a) if a.kind != crate::syntax::application::Kind::Option => {
+                Self::ordered(a, types)?.ok()
+            }
             Type::NativeRef(r) => {
                 let mut target = Self::resolve(&r.inner, types)?;
                 if target.reference.is_some() {
@@ -119,6 +130,20 @@ impl NativeType {
             }
             _ => Self::application(ty.native_constructor()?, types)?.ok(),
         }
+    }
+
+    pub fn ordered(
+        a: &crate::syntax::application::Application,
+        types: &TypeNames,
+    ) -> Option<Result<Self, &'static str>> {
+        let mut node = Self::builtin(a.kind.cpp().trim_start_matches("::"));
+        node.extent = a.extent;
+        for arg in &a.args {
+            if let Err(err) = node.push(Self::resolve(arg, types)?) {
+                return Some(Err(err));
+            }
+        }
+        Some(Ok(node))
     }
 
     pub fn application(t: &Ty1, types: &TypeNames) -> Option<Result<Self, &'static str>> {
@@ -152,6 +177,9 @@ impl NativeType {
                 }
                 arg.write_cpp(out);
             }
+            if let Some(n) = self.extent {
+                write!(out, ", {n}").unwrap();
+            }
             out.push('>');
         }
         if let Some(reference) = self.reference {
@@ -161,6 +189,18 @@ impl NativeType {
 }
 
 impl Type {
+    pub fn rust_container(&self) -> bool {
+        matches!(self, Self::Apply(a) if a.kind.rust_container())
+    }
+
+    pub fn native_application(&self) -> bool {
+        matches!(self, Self::Apply(a) if a.kind.native())
+    }
+
+    pub fn is_native_container(&self) -> bool {
+        self.native_constructor().is_some() || self.native_application()
+    }
+
     pub fn native_constructor(&self) -> Option<&Ty1> {
         match self {
             Self::UniquePtr(t)

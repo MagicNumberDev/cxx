@@ -13,6 +13,8 @@ pub(crate) enum ImplKey<'a> {
     SharedPtr(NamedImplKey<'a>),
     WeakPtr(NamedImplKey<'a>),
     PointerRead(NamedImplKey<'a>),
+    NativeRead(NamedImplKey<'a>),
+    Lookup(NamedImplKey<'a>),
     VectorRead(NamedImplKey<'a>),
     VectorReserve(NamedImplKey<'a>),
     CxxVector(NamedImplKey<'a>),
@@ -32,7 +34,10 @@ impl<'a> ImplKey<'a> {
     pub(crate) fn is_implicit_impl_ok(&self, types: &Types) -> bool {
         // TODO: relax this for Rust generics to allow Vec<Vec<T>> etc.
         let inner = self.inner();
-        if inner.native_constructor().is_some() || matches!(self, ImplKey::PointerRead(_)) {
+        if inner.rust_container() {
+            return true;
+        }
+        if inner.is_native_container() || matches!(self, ImplKey::PointerRead(_)) {
             if let ImplKey::UniquePtr(key) = self
                 && key.outer.native_constructor().unwrap().pointer == PointerMode::Default
             {
@@ -40,7 +45,7 @@ impl<'a> ImplKey<'a> {
                 return false;
             }
             let leaf = inner.leaf();
-            return types.is_local(leaf) || leaf.is_atom();
+            return types.is_local(leaf) || leaf.is_atom() || leaf.native_application();
         }
         types.is_local(inner)
     }
@@ -59,6 +64,8 @@ impl<'a> ImplKey<'a> {
             | ImplKey::UniquePtr(key)
             | ImplKey::SharedPtr(key)
             | ImplKey::WeakPtr(key)
+            | ImplKey::NativeRead(key)
+            | ImplKey::Lookup(key)
             | ImplKey::PointerRead(key)
             | ImplKey::VectorRead(key)
             | ImplKey::VectorReserve(key)
@@ -102,11 +109,11 @@ pub(crate) fn assign_pointer_markers(apis: &mut [Api]) {
         }
     }
     fn mark(ty: &mut Type, instances: &UnorderedSet<Ident>, nested: bool) {
-        let native = ty.native_constructor().is_some() || matches!(ty, Type::NativeRef(_));
+        let native = ty.is_native_container() || matches!(ty, Type::NativeRef(_));
         let child = match ty {
             Type::Apply(a) => {
                 for arg in &mut a.args {
-                    mark(arg, instances, nested);
+                    mark(arg, instances, nested || a.kind.native());
                 }
                 return;
             }
@@ -123,13 +130,13 @@ pub(crate) fn assign_pointer_markers(apis: &mut [Api]) {
                         PointerMode::Default
                     }
                     Type::CxxOptional(o) if o.inner.is_atom() => PointerMode::Default,
-                    target if target.native_constructor().is_some() => PointerMode::Tagged,
+                    target if target.is_native_container() => PointerMode::Tagged,
                     _ => PointerMode::Default,
                 };
                 &mut t.inner
             }
             Type::SharedPtr(t) | Type::WeakPtr(t) => {
-                if t.inner.native_constructor().is_some() {
+                if t.inner.is_native_container() {
                     t.pointer = PointerMode::Tagged;
                 }
                 &mut t.inner
@@ -174,7 +181,7 @@ pub(crate) fn assign_pointer_markers(apis: &mut [Api]) {
 
 impl Ty1 {
     pub(crate) fn needs_marker(&self) -> bool {
-        self.pointer == PointerMode::Borrowed || self.inner.native_constructor().is_some()
+        self.pointer == PointerMode::Borrowed || self.inner.is_native_container()
     }
 
     pub(crate) fn pointer_kind(&self) -> proc_macro2::Ident {
@@ -233,6 +240,21 @@ impl Type {
     }
 
     pub(crate) fn impl_key(&self, types: &TypeNames) -> Option<ImplKey> {
+        if let Type::Apply(a) = self
+            && (a.kind.native() || a.kind.rust_container())
+        {
+            let identity = NativeType::resolve(self, types)?;
+            return Some(ImplKey::NativeRead(NamedImplKey {
+                begin_span: a.name.span(),
+                end_span: a.name.span(),
+                symbol: mangle::instance(&identity),
+                identity,
+                // Operations belong to the whole specialization. Selecting
+                // a particular key/value leaf would misassign ownership.
+                outer: self,
+                inner: self,
+            }));
+        }
         if let Some(ty) = self.native_constructor()
             && ty.pointer == PointerMode::Borrowed
         {
@@ -256,7 +278,7 @@ impl Type {
             Type::WeakPtr(ty) => Some(ImplKey::WeakPtr(NamedImplKey::new(self, ty, types)?)),
             Type::CxxVector(ty) => {
                 let key = NamedImplKey::new(self, ty, types)?;
-                if ty.inner.native_constructor().is_some()
+                if ty.inner.is_native_container()
                     || matches!(&ty.inner, Type::Ident(id) if types.instance(&id.rust).is_some())
                 {
                     Some(ImplKey::VectorRead(key))
@@ -290,8 +312,7 @@ impl<'a> NamedImplKey<'a> {
     fn new(outer: &'a Type, ty1: &'a Ty1, types: &TypeNames) -> Option<Self> {
         let inner = &ty1.inner;
         let identity = NativeType::resolve(inner, types)?;
-        let symbol = if inner.native_constructor().is_some() && !matches!(outer, Type::UniquePtr(_))
-        {
+        let symbol = if inner.is_native_container() && !matches!(outer, Type::UniquePtr(_)) {
             mangle::instance(&identity)
         } else {
             mangle::typename(inner, types)?

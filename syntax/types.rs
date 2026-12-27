@@ -116,7 +116,7 @@ impl<'a> Types<'a> {
                         // The upstream unique_ptr representation needs the
                         // vector target implementation even below a container.
                         self.nested = false;
-                    } else if !nested && ty.native_constructor().is_some() {
+                    } else if !nested && ty.is_native_container() {
                         self.direct
                             .entry(ty)
                             .and_modify(|c| c.merge_or(self.cfg.clone()))
@@ -291,7 +291,11 @@ impl<'a> Types<'a> {
                 && let Some(key) = imp.ty.impl_key(&type_names)
             {
                 if let Some(source) = &imp.reuse {
-                    if !key.inner().leaf().is_atom() || key.inner().native_constructor().is_none() {
+                    if !imp.ty.native_application()
+                        && !imp.ty.rust_container()
+                        && (!key.inner().leaf().is_atom()
+                            || key.inner().native_constructor().is_none())
+                    {
                         cx.error(imp, "#[cxx_reuse] requires a nested standard type; use a type alias for a named leaf");
                         continue;
                     }
@@ -301,6 +305,13 @@ impl<'a> Types<'a> {
                             "put cfg on the bridge when selecting an external implementation",
                         );
                         continue;
+                    }
+                    if (imp.ty.native_application() || imp.ty.rust_container())
+                        && let Some(prev) = imports.insert(&imp.ty, source)
+                        && prev.to_token_stream().to_string()
+                            != source.to_token_stream().to_string()
+                    {
+                        cx.error(imp, "conflicting providers for the same native operation");
                     }
                     let mut ty = &imp.ty;
                     while let Some(node) = ty.native_constructor() {
@@ -314,6 +325,12 @@ impl<'a> Types<'a> {
                         ty = &node.inner;
                     }
                 }
+                if let ImplKey::NativeRead(read) = &key
+                    && imp.reuse.is_none()
+                    && matches!(&imp.ty, Type::Apply(a) if a.kind.lookup())
+                {
+                    impls.insert(ImplKey::Lookup(read.clone()), ConditionalImpl::from(imp));
+                }
                 // A separate key keeps the write capability on its own cfg,
                 // independent of all implicit readers of the same type.
                 if imp.reserve
@@ -324,7 +341,8 @@ impl<'a> Types<'a> {
                         ConditionalImpl::from(imp),
                     );
                 }
-                let extension = key.inner().native_constructor().is_some()
+                let extension = key.inner().is_native_container()
+                    || key.inner().rust_container()
                     || matches!(key, ImplKey::VectorRead(_) | ImplKey::CxxOptional(_));
                 if let Some(prev) = impls.insert(key, ConditionalImpl::from(imp))
                     && extension

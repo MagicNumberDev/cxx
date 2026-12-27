@@ -442,6 +442,7 @@ mod function;
 mod hash;
 mod lossy;
 pub mod memory;
+mod native_container;
 mod native_ref;
 mod native_string;
 mod opaque;
@@ -472,6 +473,9 @@ pub use crate::cxx_vector::CxxVector;
 #[cfg_attr(docsrs, doc(cfg(feature = "alloc")))]
 pub use crate::exception::Exception;
 pub use crate::extern_type::{ExternType, kind};
+pub use crate::native_container::{
+    CxxArray, CxxMap, CxxPair, CxxSet, CxxTuple, CxxUnorderedMap, CxxUnorderedSet, CxxVariant,
+};
 pub use crate::native_ref::{CxxMut, CxxRef};
 pub use crate::native_string::*;
 pub use crate::shared_ptr::SharedPtr;
@@ -506,6 +510,9 @@ pub mod private {
     pub use crate::extern_type::{verify_extern_kind, verify_extern_type};
     pub use crate::function::FatFunction;
     pub use crate::hash::hash;
+    #[cfg(feature = "alloc")]
+    pub use crate::native_container::Lookup;
+    pub use crate::native_container::{NativeField, NativeRead, NativeVisit, RustRead};
     pub use crate::opaque::Opaque;
     #[cfg(feature = "alloc")]
     pub use crate::result::{Result, r#try};

@@ -11,9 +11,11 @@ pub mod ffi {
         fn store() -> UniquePtr<Store>;
         fn row_ref(s: &Store) -> CxxRef<Row>;
         fn writable(s: Pin<&mut Store>) -> CxxMut<Item>;
+        fn weights(s: &Store) -> &CxxMap<i32, i32>;
         fn entries(s: &Store) -> &CxxVector<CxxOptional<Row>>;
         fn item_of(row: &Row) -> &Item;
         fn numbers(s: &Store) -> &CxxVector<CxxOptional<i32>>;
         fn pointers(s: &Store) -> &CxxVector<SharedPtr<i32>>;
     }
+    impl CxxMap<i32, i32> {}
 }

@@ -14,6 +14,7 @@ fn main() {
         "src/optional.rs",
         "src/reuse.rs",
         "src/composition.rs",
+        "src/collections.rs",
         "src/mutation.rs",
         "src/window.rs",
         "src/text.rs",
@@ -46,5 +47,6 @@ fn main() {
     println!("cargo:rerun-if-changed=include/demo/text.hpp");
     println!("cargo:rerun-if-changed=include/demo/values.hpp");
     println!("cargo:rerun-if-changed=include/demo/references.hpp");
+    println!("cargo:rerun-if-changed=include/demo/collections.hpp");
     println!("cargo:rerun-if-changed=src");
 }

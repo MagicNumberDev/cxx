@@ -372,6 +372,7 @@ fn write_builtin<'a>(
         } else if let Some(rest) = line.strip_prefix("#include <") {
             let Includes {
                 custom: _,
+                native_headers: _,
                 algorithm,
                 array,
                 cassert,

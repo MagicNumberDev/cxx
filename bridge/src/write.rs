@@ -3,6 +3,7 @@ use crate::bridge::guard::Guard;
 use crate::bridge::nested::NamespaceEntries;
 use crate::bridge::out::{InfallibleWrite, OutFile};
 use crate::bridge::{Opt, builtin, include, pragma};
+use crate::syntax::application::Kind;
 use crate::syntax::atom::Atom::{self, *};
 use crate::syntax::atom::CharKind;
 use crate::syntax::discriminant::{Discriminant, Limits};
@@ -281,7 +282,11 @@ fn write_std_specializations(out: &mut OutFile, apis: &[Api]) {
 
 fn pick_includes_and_builtins(out: &mut OutFile, apis: &[Api]) {
     fn native_headers(out: &mut OutFile, ty: &crate::syntax::native_type::NativeType) {
-        match ty.name.join("::").as_str() {
+        let path = ty.name.join("::");
+        if let Some(header) = Kind::header(&path) {
+            out.include.native_headers.insert(header);
+        }
+        match path.as_str() {
             "std::vector" => out.include.vector = true,
             "std::optional" => out.include.optional = true,
             "std::shared_ptr" | "std::unique_ptr" | "std::weak_ptr" => out.include.memory = true,
@@ -333,7 +338,11 @@ fn pick_includes_and_builtins(out: &mut OutFile, apis: &[Api]) {
                 Some(Char(kind)) => out.include.code_unit(kind),
                 Some(Bool | F32 | F64) | None => {}
             },
-            Type::Apply(_) => {}
+            Type::Apply(a) => {
+                if let Some(header) = Kind::header(a.kind.cpp()) {
+                    out.include.native_headers.insert(header);
+                }
+            }
             Type::RustBox(_) => out.builtin.rust_box = true,
             Type::RustVec(_) => out.builtin.rust_vec = true,
             Type::UniquePtr(_) => out.include.memory = true,
@@ -1863,6 +1872,9 @@ fn write_type_to_generic_writer(out: &mut impl InfallibleWrite, ty: &Type, types
                 }
                 write_type_to_generic_writer(out, arg, types);
             }
+            if let Some(extent) = a.extent {
+                write!(out, ", {extent}");
+            }
             write!(out, ">");
         }
         Type::Ident(ident) => write_named_type_to_generic_writer(out, ident, types),
@@ -2049,6 +2061,11 @@ fn write_generic_instantiations(out: &mut OutFile) {
             ImplKey::UniquePtr(ident) => write_unique_ptr(out, ident),
             ImplKey::SharedPtr(ident) => write_shared_ptr(out, ident),
             ImplKey::WeakPtr(ident) => write_weak_ptr(out, ident),
+            ImplKey::NativeRead(key) | ImplKey::Lookup(key) if key.outer.rust_container() => {
+                write_rust_container(out, key, matches!(impl_key, ImplKey::Lookup(_)), true);
+            }
+            ImplKey::NativeRead(key) => write_native_read(out, key),
+            ImplKey::Lookup(key) => write_lookup(out, key),
             ImplKey::PointerRead(key) => write_pointer_read(out, key),
             ImplKey::CxxVector(ident) => write_cxx_vector(out, ident),
             ImplKey::VectorRead(key) => write_vector_read(out, key),
@@ -2064,6 +2081,11 @@ fn write_generic_instantiations(out: &mut OutFile) {
         match impl_key {
             ImplKey::RustBox(ident) => write_rust_box_impl(out, ident),
             ImplKey::RustVec(ident) => write_rust_vec_impl(out, ident),
+            ImplKey::NativeRead(key) | ImplKey::Lookup(key)
+                if key.outer.rust_container() && !out.types.imports.contains_key(key.outer) =>
+            {
+                write_rust_container(out, key, matches!(impl_key, ImplKey::Lookup(_)), false);
+            }
             _ => {}
         }
     }
@@ -2697,6 +2719,191 @@ fn write_vector_reserve(out: &mut OutFile, key: &NamedImplKey) {
     writeln!(out, "  }}");
     writeln!(out, "}}");
     writeln!(out, "#endif");
+}
+
+fn write_rust_container(out: &mut OutFile, key: &NamedImplKey, lookup: bool, declaration: bool) {
+    let ty = stringify_type(key.outer, out.types);
+    let ty = ty.strip_prefix("::rust::").unwrap();
+    let prefix = &key.symbol;
+    out.pragma.dollar_in_identifier = true;
+    if matches!(key.outer, Type::Apply(a) if a.kind == Kind::RustTuple) {
+        if declaration {
+            writeln!(
+                out,
+                "void const *{prefix}$field(void const *, ::std::size_t) noexcept;"
+            );
+        } else {
+            out.pragma.missing_declarations = true;
+            begin_function_definition(out);
+            writeln!(
+                out,
+                "void const *collection_field({ty} const *v, ::std::size_t i) noexcept {{"
+            );
+            writeln!(out, "  return {prefix}$field(v, i);");
+            writeln!(out, "}}");
+        }
+        return;
+    }
+    let callback = "void (*callback)(void *, void const *, void const *)";
+    if declaration {
+        if lookup {
+            writeln!(
+                out,
+                "void const *{prefix}$get(void const *, void const *) noexcept;"
+            );
+        } else {
+            writeln!(out, "::std::size_t {prefix}$len(void const *) noexcept;");
+            writeln!(
+                out,
+                "void {prefix}$visit(void const *, void *, {callback}) noexcept;"
+            );
+        }
+        return;
+    }
+    out.pragma.missing_declarations = true;
+    begin_function_definition(out);
+    if lookup {
+        writeln!(
+            out,
+            "void const *collection_get({ty} const *v, void const *key) noexcept {{"
+        );
+        writeln!(out, "  return {prefix}$get(v, key);");
+    } else {
+        writeln!(
+            out,
+            "::std::size_t collection_size({ty} const *v) noexcept {{"
+        );
+        writeln!(out, "  return {prefix}$len(v);");
+        writeln!(out, "}}");
+        begin_function_definition(out);
+        writeln!(
+            out,
+            "void collection_visit({ty} const *v, void *context, {callback}) noexcept {{"
+        );
+        writeln!(out, "  {prefix}$visit(v, context, callback);");
+    }
+    writeln!(out, "}}");
+}
+
+fn write_native_read(out: &mut OutFile, key: &NamedImplKey) {
+    let Type::Apply(a) = key.outer else {
+        unreachable!()
+    };
+    let ty = stringify_type(key.outer, out.types);
+    let prefix = &key.symbol;
+    out.include.memory = true;
+    out.include.cstddef = true;
+    out.pragma.dollar_in_identifier = true;
+    out.pragma.missing_declarations = true;
+    begin_function_definition(out);
+    writeln!(
+        out,
+        "::std::size_t {prefix}$measure({ty} const *v) noexcept {{"
+    );
+    match a.kind {
+        Kind::CxxVariant => writeln!(out, "  return v->index();"),
+        Kind::CxxPair | Kind::CxxTuple => writeln!(out, "  (void)v; return {};", a.args.len()),
+        _ => writeln!(out, "  return v->size();"),
+    }
+    writeln!(out, "}}");
+    begin_function_definition(out);
+    writeln!(
+        out,
+        "void const *{prefix}$project({ty} const *v, ::std::size_t index, ::std::size_t field) noexcept {{"
+    );
+    match a.kind {
+        Kind::CxxPair | Kind::CxxTuple | Kind::CxxVariant => {
+            writeln!(out, "  (void)index;");
+            writeln!(out, "  switch (field) {{");
+            for i in 0..a.args.len() {
+                if a.kind == Kind::CxxVariant {
+                    writeln!(out, "    case {i}: return ::std::get_if<{i}>(v);");
+                } else {
+                    writeln!(
+                        out,
+                        "    case {i}: return ::std::addressof(::std::get<{i}>(*v));"
+                    );
+                }
+            }
+            writeln!(out, "    default: return nullptr;");
+            writeln!(out, "  }}");
+        }
+        Kind::CxxArray => {
+            writeln!(out, "  (void)field;");
+            writeln!(
+                out,
+                "  return index < v->size() ? ::std::addressof((*v)[index]) : nullptr;"
+            );
+        }
+        _ => {
+            writeln!(out, "  if (index >= v->size()) return nullptr;");
+            writeln!(out, "  auto it = v->begin();");
+            writeln!(out, "  for (; index != 0; --index) ++it;");
+            if a.kind.set() {
+                writeln!(out, "  (void)field; return ::std::addressof(*it);");
+            } else {
+                writeln!(out, "  if (field == 0) return ::std::addressof(it->first);");
+                writeln!(out, "  return ::std::addressof(it->second);");
+            }
+        }
+    }
+    writeln!(out, "}}");
+    if !a.kind.lookup() {
+        return;
+    }
+    begin_function_definition(out);
+    writeln!(
+        out,
+        "void {prefix}$visit({ty} const *v, void *ctx, void (*callback)(void *, void const *, void const *)) noexcept {{"
+    );
+    writeln!(out, "  for (auto const &entry : *v) {{");
+    if a.kind.set() {
+        writeln!(
+            out,
+            "    callback(ctx, ::std::addressof(entry), ::std::addressof(entry));"
+        );
+    } else {
+        writeln!(
+            out,
+            "    callback(ctx, ::std::addressof(entry.first), ::std::addressof(entry.second));"
+        );
+    }
+    writeln!(out, "  }}");
+    writeln!(out, "}}");
+}
+
+fn write_lookup(out: &mut OutFile, key: &NamedImplKey) {
+    let Type::Apply(a) = key.outer else {
+        unreachable!()
+    };
+    let ty = stringify_type(key.outer, out.types);
+    let k = stringify_type(&a.args[0], out.types);
+    let prefix = &key.symbol;
+    out.builtin.ptr_len = true;
+    out.builtin.trycatch = true;
+    out.include.memory = true;
+    writeln!(
+        out,
+        "#if !defined(__cpp_exceptions) && !defined(__EXCEPTIONS) && !defined(_CPPUNWIND)"
+    );
+    writeln!(out, "#error \"native lookup requires C++ exceptions\"");
+    writeln!(out, "#endif");
+    begin_function_definition(out);
+    writeln!(
+        out,
+        "::rust::repr::PtrLen {prefix}$lookup({ty} const *v, {k} const *key, void const **result) noexcept {{"
+    );
+    writeln!(out, "  ::rust::repr::PtrLen error{{}};");
+    writeln!(out, "  ::rust::behavior::trycatch([&] {{");
+    writeln!(out, "    auto it = v->find(*key);");
+    let value = if a.kind.set() { "*it" } else { "it->second" };
+    writeln!(
+        out,
+        "    *result = it == v->end() ? nullptr : ::std::addressof({value});"
+    );
+    writeln!(out, "  }}, ::rust::detail::Fail(error));");
+    writeln!(out, "  return error;");
+    writeln!(out, "}}");
 }
 
 fn write_vector_read(out: &mut OutFile, key: &NamedImplKey) {

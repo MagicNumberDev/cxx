@@ -161,7 +161,7 @@ pub(crate) fn typename(t: &Type, types: &TypeNames) -> Option<Symbol> {
         Type::CxxOptional(t) if matches!(t.inner, Type::Ident(_)) => {
             typename(&t.inner, types).map(|s| optional(&s))
         }
-        _ if t.native_constructor().is_some() => Some(instance(&NativeType::resolve(t, types)?)),
+        _ if t.is_native_container() => Some(instance(&NativeType::resolve(t, types)?)),
         Type::RustBox(ty1) => typename(&ty1.inner, types).map(|s| join!("box", s)),
         _ => None,
     }
@@ -221,10 +221,16 @@ fn write_node(symbol: &mut Symbol, node: &NativeType) {
         symbol.push(&segments(arg));
         write_node(symbol, arg);
     }
+    if let Some(n) = node.extent {
+        symbol.push(&CXXBRIDGE);
+        symbol.push(&"extent");
+        symbol.push(&n);
+    }
 }
 
 fn segments(node: &NativeType) -> usize {
     2 * usize::from(node.reference.is_some())
+        + 3 * usize::from(node.extent.is_some())
         + node.name.len()
         + node.args.iter().map(|arg| 3 + segments(arg)).sum::<usize>()
 }

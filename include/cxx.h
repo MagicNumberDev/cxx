@@ -17,6 +17,7 @@
 #include <new>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -523,6 +524,87 @@ public:
   ~Opaque() = delete;
 };
 #endif // CXXBRIDGE1_RUST_OPAQUE
+
+// Borrowed Rust maps. Only the generated Rust implementation may inspect
+// their contents. A visitor runs synchronously and must not throw or mutate.
+// Block-scope declarations select overloads for the concrete Rust type.
+// Calling these methods from a user header before the generated definitions
+// are visible must not implicitly instantiate a later specialization.
+#define CXXBRIDGE1_COLLECTION_SIZE(Name)                                       \
+    std::size_t size() const noexcept {                                        \
+      extern std::size_t collection_size(const Name *) noexcept;               \
+      return collection_size(this);                                            \
+    }
+#define CXXBRIDGE1_COLLECTION_GET(Name, K, V)                                  \
+    const V *get(const K &key) const noexcept {                                \
+      extern const void *collection_get(const Name *, const void *) noexcept;  \
+      return static_cast<const V *>(collection_get(this, std::addressof(key)));\
+    }
+#define CXXBRIDGE1_COLLECTION_VISIT(Name)                                      \
+      extern void collection_visit(const Name *, void *,                       \
+          void (*)(void *, const void *, const void *)) noexcept;
+#define CXXBRIDGE1_RUST_MAP(Name)                                              \
+  template <typename K, typename V>                                            \
+  class Name final : public Opaque {                                           \
+  public:                                                                      \
+    ~Name() = delete;                                                          \
+    CXXBRIDGE1_COLLECTION_SIZE(Name)                                           \
+    CXXBRIDGE1_COLLECTION_GET(Name, K, V)                                      \
+    template <typename F>                                                      \
+    void for_each(F &&fn) const noexcept {                                     \
+      static_assert(noexcept(fn(std::declval<const K &>(),                     \
+                                std::declval<const V &>())),                   \
+                    "Rust map visitor must be noexcept");                      \
+      CXXBRIDGE1_COLLECTION_VISIT(Name)                                        \
+      auto call = [&](const K &key, const V &value) { fn(key, value); };       \
+      collection_visit(this, &call, [](void *p, const void *k, const void *v) {\
+        (*static_cast<decltype(call) *>(p))(*static_cast<const K *>(k),        \
+                                           *static_cast<const V *>(v));        \
+      });                                                                      \
+    }                                                                          \
+  };
+CXXBRIDGE1_RUST_MAP(BTreeMap)
+CXXBRIDGE1_RUST_MAP(HashMap)
+#undef CXXBRIDGE1_RUST_MAP
+#define CXXBRIDGE1_RUST_SET(Name)                                              \
+  template <typename T>                                                        \
+  class Name final : public Opaque {                                           \
+  public:                                                                      \
+    ~Name() = delete;                                                          \
+    CXXBRIDGE1_COLLECTION_SIZE(Name)                                           \
+    CXXBRIDGE1_COLLECTION_GET(Name, T, T)                                      \
+    template <typename F>                                                      \
+    void for_each(F &&fn) const noexcept {                                     \
+      static_assert(noexcept(fn(std::declval<const T &>())),                   \
+                    "Rust visitor must be noexcept");                          \
+      CXXBRIDGE1_COLLECTION_VISIT(Name)                                        \
+      auto call = [&](const T &value) { fn(value); };                          \
+      collection_visit(this, &call, [](void *p, const void *v, const void *) { \
+        (*static_cast<decltype(call) *>(p))(*static_cast<const T *>(v));       \
+      });                                                                      \
+    }                                                                          \
+  };
+CXXBRIDGE1_RUST_SET(BTreeSet)
+CXXBRIDGE1_RUST_SET(HashSet)
+#undef CXXBRIDGE1_RUST_SET
+#undef CXXBRIDGE1_COLLECTION_VISIT
+#undef CXXBRIDGE1_COLLECTION_GET
+#undef CXXBRIDGE1_COLLECTION_SIZE
+
+// std::tuple_element is used solely to select a type by index.
+template <typename... Fields>
+class Tuple final : public Opaque {
+  template <std::size_t I>
+  using Field = typename std::tuple_element<I, std::tuple<Fields...>>::type;
+
+public:
+  ~Tuple() = delete;
+  template <std::size_t I>
+  const Field<I> &get() const noexcept {
+    extern const void *collection_field(const Tuple *, std::size_t) noexcept;
+    return *static_cast<const Field<I> *>(collection_field(this, I));
+  }
+};
 
 template <typename T>
 std::size_t size_of();

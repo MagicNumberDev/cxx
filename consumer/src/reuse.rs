@@ -14,6 +14,8 @@ mod ffi {
         #[rust_name = "read_item"]
         fn read(self: CxxRef<Element>) -> i32;
         fn reset(self: CxxMut<Element>);
+        #[cxx_name = "weights"]
+        fn imported_weights(s: &Store) -> &CxxMap<i32, i32>;
         fn again(s: &Store) -> &CxxVector<CxxOptional<Record>>;
         fn more(s: &Store) -> &CxxVector<CxxOptional<i32>>;
         #[cxx_name = "pointers"]
@@ -22,6 +24,8 @@ mod ffi {
         fn element_of(row: &Record) -> &Element;
         fn value(row: &Record) -> i32;
     }
+    #[cxx_reuse(composition_owner::ffi)]
+    impl CxxMap<i32, i32> {}
     #[cxx_reuse(composition_owner::ffi)]
     impl CxxVector<CxxOptional<i32>> {}
     #[cxx_reuse(composition_owner::ffi)]
@@ -43,6 +47,10 @@ pub fn exercise() {
     };
     drop(other);
     assert_eq!(ffi::read_item(original), 17);
+    // SAFETY: the standard integer comparator has no side effects.
+    let weights = ffi::imported_weights(&s);
+    assert!(std::ptr::eq(weights, owner::weights(&s)));
+    assert_eq!(unsafe { weights.try_get(&7) }.unwrap(), Some(&91));
     let rows = ffi::again(&s);
     assert!(std::ptr::eq(rows, owner::entries(&s)));
     assert!(rows.get(0).unwrap().is_none());

@@ -1124,3 +1124,91 @@ fn downstream_template_is_both_container_and_element() {
         "{error}"
     );
 }
+
+#[test]
+fn map_capabilities_and_identity() {
+    let bridge = |items: &str| {
+        let src =
+            format!(r#"#[cxx::bridge] mod ffi {{ unsafe extern "C++" {{ type X; {items} }} }}"#);
+        generate_header_and_cc(src.parse().unwrap(), &Opt::default())
+    };
+    let code = bridge("fn view(v: CxxRef<CxxMap<i32, X>>);").unwrap();
+    let code = str::from_utf8(&code.implementation).unwrap();
+    assert!(code.contains("::std::map<::std::int32_t, ::X> const &"));
+    assert!(!code.contains("$measure("));
+    let code = bridge(
+        "fn read(x: &CxxMap<i32, X>, y: &CxxMap<X,i32>, z: &CxxMap<X,i32>, r: &BTreeMap<i32,i32>);",
+    )
+    .unwrap();
+    let code = str::from_utf8(&code.implementation).unwrap();
+    assert_eq!(code.matches("$measure(").count(), 2);
+    assert!(!code.contains("$lookup("));
+    assert!(!code.contains("$get("));
+    assert!(!code.contains("$drop("));
+    let imported = include_str!("../consumer/src/reuse.rs");
+    let code = generate_header_and_cc(imported.parse().unwrap(), &Opt::default()).unwrap();
+    let code = str::from_utf8(&code.implementation).unwrap();
+    assert!(!code.contains("$measure("));
+    assert!(!code.contains("$lookup("));
+    for (item, msg) in [
+        ("fn f(m: CxxMap<i32,i32>);", "by value"),
+        ("fn f(m: &mut HashMap<i32,i32>);", "shared borrow"),
+        ("fn f(m: &CxxMap<i32, CxxMut<X>>);", "addressable"),
+        ("fn f(m: &CxxMap<i32>);", "2 type argument"),
+        ("fn f(m: Option<CxxMap<i32,i32>>);", "owned bridge value"),
+        (
+            "type Y<'a>; fn f<'a>(m: &CxxMap<i32,CxxOptional<Y<'a>>>);",
+            "borrowed lifetime",
+        ),
+        (
+            r#"#[namespace = "std"] #[cxx_template] type map<A,B>;
+           #[cxx_instance(map<i32,i32>)] type Alias; fn f(m: &CxxMap<i32,i32>);"#,
+            "one spelling",
+        ),
+    ] {
+        let Err(error) = bridge(item) else {
+            panic!("accepted {item}")
+        };
+        assert!(error.to_string().contains(msg), "{item} -- {error}");
+    }
+}
+
+#[test]
+fn array_extents_and_variadic_arguments_have_distinct_identities() {
+    let generate = |items: &str| {
+        let src = format!(r#"#[cxx::bridge] mod ffi {{ unsafe extern "C++" {{ {items} }} }}"#);
+        generate_header_and_cc(src.parse().unwrap(), &Opt::default())
+    };
+    let code = generate("fn f(x: &CxxTuple<CxxArray<i32,0>, CxxArray<i32,2>, CxxArray<i32,0x2>, CxxVariant<i32,i32>>);").unwrap();
+    let code = str::from_utf8(&code.implementation).unwrap();
+    assert_eq!(code.matches("$measure(").count(), 4);
+    assert_eq!(code.matches("$extent$2$measure(").count(), 1);
+    assert!(code.contains("::std::get_if<1>(v)"));
+    assert!(!code.contains("$visit("));
+    let wrapped = generate(
+        "#[cxx_template] type Wrap<T>; #[cxx_instance(Wrap<CxxVariant<CxxSet<i32>,i32>>)] type X;",
+    )
+    .unwrap();
+    for output in [&wrapped.header, &wrapped.implementation] {
+        let output = str::from_utf8(output).unwrap();
+        assert!(output.contains("#include <variant>"));
+        assert!(output.contains("#include <set>"));
+        assert!(!output.contains("$measure("));
+    }
+    for (decl, err) in [
+        ("fn f(x: &CxxArray<i32, i32>);", "literal CxxArray extent"),
+        ("fn f(x: &CxxArray<i32, 1u8>);", "usize literal"),
+        ("fn f(x: &CxxVariant<>);", "1 type argument"),
+        ("fn f(x: &CxxTuple<i32, &i32>);", "addressable"),
+        ("fn f(x: &(i32, &i32));", "Rust object"),
+        (
+            "#[cxx_template] type Wrap<T>; #[cxx_instance(Wrap<CxxArray<i32, 2>>)] type A; #[cxx_instance(Wrap<CxxArray<i32, 0x2>>)] type B;",
+            "already named",
+        ),
+    ] {
+        let Err(error) = generate(decl) else {
+            panic!("accepted {decl}")
+        };
+        assert!(error.to_string().contains(err), "{decl} -- {error}");
+    }
+}

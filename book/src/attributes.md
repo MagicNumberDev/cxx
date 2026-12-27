@@ -705,3 +705,24 @@ of at least `202506L`. Their ABI uses nullable pointers to the borrowed target.
 Use `fn(CxxMut<Event>)` for a scoped function pointer and bind captured Rust
 handlers with `for<'a> Fn(CxxMut<'a, Event>)`. Every call gets a fresh borrow.
 See `consumer/src/native_events.rs` for reentry and exception cleanup.
+
+## Borrowing collections and records
+
+`&CxxMap<K, V>`, `&CxxUnorderedMap<K, V>`, `&CxxSet<T>` and
+`&CxxUnorderedSet<T>` preserve native iteration order. Prefer `for_each` for
+one pass. Indexed access visits a linear number of entries. An explicit
+`impl CxxMap<K, V> {}` (or the other associative types) enables `unsafe
+try_get`. Comparison, hashing, equality and reentrant code must preserve all
+borrows. Lookup exceptions use `cxx::Exception`.
+
+Pass Rust `&BTreeMap`, `&HashMap`, `&BTreeSet`, `&HashSet` and `&(T, U)`
+as opaque shared views. C++ calls `size()` and `for_each()` on collections,
+`get(key)` for explicitly requested lookups, and `get<I>()` on `rust::Tuple`.
+Visitors must finish synchronously, preserve the collection and never unwind.
+
+Use `first()` and `second()` on `CxxPair`, `get(i)` on `CxxArray<T, N>`,
+and `get::<I, _>()` on `CxxTuple` and `CxxVariant`. Write each alternative
+as a separate bridge argument, e.g. `CxxVariant<i32, i32, CxxString>`.
+Outside a bridge the Rust type uses one tuple of alternatives. `index()`
+returns `None` for a valueless variant. An inactive projection returns `None`.
+Only variants require C++17 among these native record types.

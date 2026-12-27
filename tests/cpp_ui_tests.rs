@@ -1273,3 +1273,52 @@ fn reserve_requires_nonthrowing_relocation_and_exceptions() {
             .expect_error_containing("#[cxx_reserve] requires nonthrowing element relocation");
     }
 }
+
+#[test]
+fn map_read_does_not_require_comparison_or_exceptions() {
+    cxx_optional_test(
+        quote! {
+            #[cxx::bridge] mod ffi {
+                unsafe extern "C++" {
+                    include!("include.h");
+                    type Key;
+                    fn inspect(v: &CxxMap<Key, i32>);
+                }
+            }
+        },
+        indoc! {"
+        #include <map>
+        #include <cstdint>
+        struct Key { Key(const Key &) = delete; };
+        void inspect(const std::map<Key, std::int32_t> &);
+    "},
+    )
+    .compile_without_exceptions()
+    .assert_success();
+    let test = cxx_optional_test(
+        quote! {
+            #[cxx::bridge] mod ffi {
+                impl CxxUnorderedMap<i32, i32> {}
+            }
+        },
+        "",
+    );
+    test.compile_without_exceptions()
+        .expect_error_containing("native lookup requires C++ exceptions");
+    test.compile_with_std("c++17").assert_success();
+}
+
+#[test]
+fn variants_require_cxx17_only_when_used() {
+    let test = cxx_optional_test(
+        quote! {
+            #[cxx::bridge] mod ffi {
+                impl CxxVariant<i32, i32, CxxPair<i32, CxxArray<u8, 2>>> {}
+            }
+        },
+        "",
+    );
+    test.compile_with_std("c++14")
+        .expect_error_containing("CxxVariant requires C++17 or later");
+    test.compile_with_std("c++17").assert_success();
+}

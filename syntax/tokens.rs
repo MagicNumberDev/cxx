@@ -114,7 +114,9 @@ impl Ty1 {
         }
         if self.pointer != PointerMode::Default {
             Token![,](span).to_tokens(tokens);
-            if self.inner.leaf().is_atom() {
+            if self.inner.leaf().native_application() {
+                tokens.extend(quote_spanned!(span=> cxxbridgeNativeOps));
+            } else if self.inner.leaf().is_atom() {
                 self.standard_marker().to_tokens(tokens);
             } else {
                 leaf.to_tokens(tokens);

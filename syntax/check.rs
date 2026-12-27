@@ -69,7 +69,13 @@ fn do_typecheck(cx: &mut Check) {
             cx.error(ty, "CxxSpan requires a by-value bridge boundary");
             continue;
         }
-        if inner.is_some_and(|t| matches!(t, Type::Apply(_))) {
+        if inner.is_some_and(Type::rust_container) && !matches!(ty, Type::Ref(r) if !r.mutable) {
+            cx.error(ty, "Rust containers require a shared borrow");
+            continue;
+        }
+        if inner.is_some_and(
+            |t| matches!(t, Type::Apply(a) if a.kind == crate::syntax::application::Kind::Option),
+        ) {
             cx.error(ty, "Rust value carriers require a by-value bridge boundary");
             continue;
         }
@@ -88,6 +94,31 @@ fn do_typecheck(cx: &mut Check) {
                 if cx.types.resolutions.contains_key(&a.name) {
                     cx.error(ty, format!("{} conflicts with a declared type", a.name));
                 }
+                if a.kind.rust_container() {
+                    for arg in &a.args {
+                        let supported = match arg {
+                            Type::Ident(i) => {
+                                !matches!(Atom::from(&i.rust), Some(CxxString(_) | StringView(_)))
+                                    && (!cx.types.cxx.contains(&i.rust)
+                                        || cx.types.structs.contains_key(&i.rust)
+                                        || cx.types.enums.contains_key(&i.rust))
+                                    && closed_target(cx.types, arg)
+                            }
+                            _ => arg.rust_container(),
+                        };
+                        if !supported {
+                            cx.error(arg, "expected a Rust object without a borrowed lifetime");
+                        }
+                    }
+                    if let Some(Err(message)) = NativeType::ordered(a, &cx.types.type_names()) {
+                        cx.error(ty, message);
+                    }
+                    continue;
+                }
+                if a.kind.native() {
+                    check_ordered_native(cx, ty, a);
+                    continue;
+                }
                 for arg in &a.args {
                     let supported = match arg {
                         Type::Ident(i) => {
@@ -96,8 +127,10 @@ fn do_typecheck(cx: &mut Check) {
                                 && arg.string_view().is_none()
                                 && i.generics.lifetimes.is_empty()
                         }
-                        Type::Apply(_)
-                        | Type::RustBox(_)
+                        Type::Apply(inner) => {
+                            inner.kind == crate::syntax::application::Kind::Option
+                        }
+                        Type::RustBox(_)
                         | Type::RustVec(_)
                         | Type::UniquePtr(_)
                         | Type::SharedPtr(_)
@@ -136,7 +169,7 @@ fn do_typecheck(cx: &mut Check) {
                 }
                 if !matches!(&r.inner, Type::Ident(i) if !cx.types.rust.contains(&i.rust)
                     && !matches!(Atom::from(&i.rust),Some(RustString|StringView(_))))
-                    && r.inner.native_constructor().is_none()
+                    && !r.inner.is_native_container()
                 {
                     cx.error(ty, "native reference requires a C++ object type");
                 }
@@ -272,7 +305,7 @@ fn check_type_rust_vec(cx: &mut Check, ty: &Ty1) {
 }
 
 fn check_pointer_target(cx: &mut Check, ptr: &Ty1, kind: &str) {
-    if ptr.inner.native_constructor().is_some() {
+    if ptr.inner.is_native_container() {
         return;
     }
     if let Type::Ident(ident) = &ptr.inner {
@@ -312,7 +345,7 @@ fn check_type_cxx_optional(cx: &mut Check, ptr: &Ty1) {
 // Each constructor is visited separately. Never enumerate its possible
 // parents. Only addressable native objects can be projected as Rust borrows.
 fn check_native_element(cx: &mut Check, ptr: &Ty1, kind: &str) {
-    if ptr.inner.native_constructor().is_some() {
+    if ptr.inner.is_native_container() {
         return;
     }
     if let Type::Ident(ident) = &ptr.inner {
@@ -351,6 +384,49 @@ fn check_native_identity(cx: &mut Check, t: &Ty1) {
     }
 }
 
+// A specialization has no lifetime in its linkage identity. Reject lifetimes
+// even if hidden under one or more intervening constructors or aliases.
+fn closed_target(types: &Types, ty: &Type) -> bool {
+    match ty {
+        Type::Ident(i) => {
+            i.generics.lifetimes.is_empty()
+                && types
+                    .try_resolve(i)
+                    .is_none_or(|r| r.generics.lifetimes.is_empty())
+        }
+        Type::Apply(a) => a.args.iter().all(|arg| closed_target(types, arg)),
+        _ => ty
+            .native_constructor()
+            .is_some_and(|t| closed_target(types, &t.inner)),
+    }
+}
+
+fn check_ordered_native(cx: &mut Check, ty: &Type, a: &crate::syntax::application::Application) {
+    for arg in &a.args {
+        let valid = match arg {
+            Type::Ident(i) => {
+                !cx.types.rust.contains(&i.rust)
+                    && !matches!(Atom::from(&i.rust), Some(RustString | StringView(_)))
+            }
+            _ => arg.is_native_container(),
+        };
+        if !valid || !closed_target(cx.types, arg) {
+            cx.error(
+                arg,
+                "expected an addressable C++ object without a borrowed lifetime",
+            );
+        }
+    }
+    match NativeType::ordered(a, &cx.types.type_names()) {
+        Some(Ok(node)) if cx.types.instances.contains(&node) => cx.error(
+            ty,
+            "named and built-in spelling of the same native type; use one spelling",
+        ),
+        Some(Err(message)) => cx.error(ty, message),
+        _ => {}
+    }
+}
+
 fn check_type_ref(cx: &mut Check, ty: &Ref) {
     if ty.mutable
         && !ty.pinned
@@ -364,6 +440,7 @@ fn check_type_ref(cx: &mut Check, ty: &Ref) {
             {
                 Some(ident.rust.to_string())
             }
+            Type::Apply(a) if a.kind.native() => Some(format!("{}<...>", a.name)),
             Type::CxxVector(_) => Some("CxxVector<...>".to_owned()),
             Type::CxxOptional(_) => Some("CxxOptional<...>".to_owned()),
             _ => None,
@@ -1103,7 +1180,7 @@ fn check_api_impl(cx: &mut Check, imp: &Impl) {
     match ty {
         Type::UniquePtr(ty)
             if ty.pointer == crate::syntax::PointerMode::Default
-                && ty.inner.native_constructor().is_some() =>
+                && ty.inner.is_native_container() =>
         {
             cx.error(
                 imp,
@@ -1124,6 +1201,7 @@ fn check_api_impl(cx: &mut Check, imp: &Impl) {
                 }
             }
         }
+        Type::Apply(a) if a.kind.native() || a.kind.rust_container() => {}
         // Reject `impl fn() -> &S {}`, `impl [S]`, etc.
         _ => cx.error(imp, "unsupported Self type of explicit impl"),
     }
@@ -1245,7 +1323,8 @@ fn is_unsized(types: &Types, ty: &Type) -> bool {
                         && types.required_trivial.contains_key(ident)))
                 || types.rust.contains(ident)
         }
-        Type::NativeRef(_) | Type::Apply(_) => false,
+        Type::Apply(a) => a.kind.native() || a.kind.rust_container(),
+        Type::NativeRef(_) => false,
         Type::Array(array) => is_unsized(types, &array.inner),
         Type::CxxVector(_) | Type::CxxOptional(_) | Type::Fn(_) | Type::Void(_) => true,
         Type::RustBox(_)

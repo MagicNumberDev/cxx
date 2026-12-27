@@ -23,6 +23,7 @@ pub struct Include {
 #[derive(Default, PartialEq)]
 pub(crate) struct Includes<'a> {
     pub custom: Vec<Include>,
+    pub native_headers: BTreeSet<&'static str>,
     pub algorithm: bool,
     pub array: bool,
     pub cassert: bool,
@@ -100,6 +101,7 @@ pub(super) fn write(out: &mut OutFile) {
 
     let Includes {
         custom: _,
+        ref native_headers,
         algorithm,
         array,
         cassert,
@@ -130,6 +132,17 @@ pub(super) fn write(out: &mut OutFile) {
         content: _,
     } = *include;
 
+    for header in native_headers {
+        if *header == "variant" {
+            writeln!(
+                out,
+                "#if (defined(_MSVC_LANG) && _MSVC_LANG < 201703L) || (!defined(_MSVC_LANG) && __cplusplus < 201703L)"
+            );
+            writeln!(out, "#error \"CxxVariant requires C++17 or later\"");
+            writeln!(out, "#endif");
+        }
+        writeln!(out, "#include <{header}>");
+    }
     if algorithm && !cxx_header {
         writeln!(out, "#include <algorithm>");
     }

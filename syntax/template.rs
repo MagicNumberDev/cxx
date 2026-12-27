@@ -43,6 +43,7 @@ pub(crate) enum TemplateArg {
     /// `Node`: the name of a C++ type or of another instance declared in the
     /// same bridge.
     Named(Ident),
+    Extent(syn::LitInt),
     /// `Other<Node>`
     Instance(Box<TemplateInstance>),
 }
@@ -84,6 +85,16 @@ impl Parse for TemplateInstance {
     }
 }
 
+pub(crate) fn extent(lit: &syn::LitInt) -> Result<usize> {
+    if !matches!(lit.suffix(), "" | "usize") {
+        return Err(Error::new_spanned(
+            lit,
+            "array extent must be a usize literal",
+        ));
+    }
+    lit.base10_parse()
+}
+
 // Parses `<Arg, Arg, ...>` up to and including its closing `>`. Unlike a
 // delimited group, this leaves the enclosing stream to continue afterwards, so
 // the arguments are read one at a time.
@@ -94,15 +105,19 @@ fn parse_args(input: ParseStream, depth: u32) -> Result<Vec<TemplateArg>> {
     input.parse::<Token![<]>()?;
     let mut args = Vec::new();
     while !input.peek(Token![>]) {
-        let name: Ident = input.parse()?;
-        args.push(if input.peek(Token![<]) {
-            TemplateArg::Instance(Box::new(TemplateInstance {
-                template: name,
-                args: parse_args(input, depth + 1)?,
-            }))
+        if input.peek(syn::LitInt) {
+            args.push(TemplateArg::Extent(input.parse()?));
         } else {
-            TemplateArg::Named(name)
-        });
+            let name: Ident = input.parse()?;
+            args.push(if input.peek(Token![<]) {
+                TemplateArg::Instance(Box::new(TemplateInstance {
+                    template: name,
+                    args: parse_args(input, depth + 1)?,
+                }))
+            } else {
+                TemplateArg::Named(name)
+            });
+        }
         if !input.peek(Token![>]) {
             input.parse::<Token![,]>()?;
         }
@@ -248,7 +263,9 @@ impl<'a, 'cx> Resolver<'a, 'cx> {
         } else if depth > 1
             && let Some(node) = NativeType::constructor(&ast.template)
         {
-            (node, 1)
+            let arity = crate::syntax::application::Kind::parse(&ast.template, ast.args.len())
+                .map_or(1, |(_, arity)| arity);
+            (node, arity)
         } else {
             let msg = format!(
                 "`{}` is not declared as a template; expected a `#[cxx_template] type {}<...>;` declaration",
@@ -279,7 +296,16 @@ impl<'a, 'cx> Resolver<'a, 'cx> {
         // The recursion guard above bounds forward references. A previously
         // resolved child costs no recursion, but still contributes its full
         // height and size to the type we are about to mangle.
-        for arg in &ast.args {
+        for (i, arg) in ast.args.iter().enumerate() {
+            if node.name == ["std", "array"] && i == 1 {
+                let TemplateArg::Extent(n) = arg else {
+                    self.cx
+                        .error(&ast.template, "expected a literal array extent");
+                    return Err(());
+                };
+                node.extent = Some(extent(n).map_err(|err| self.cx.push(err))?);
+                continue;
+            }
             let child = self.argument(arg, depth)?;
             node.push(child)
                 .map_err(|msg| self.cx.error(&ast.template, msg))?;
@@ -307,6 +333,11 @@ impl<'a, 'cx> Resolver<'a, 'cx> {
 
     fn argument(&mut self, arg: &'a TemplateArg, depth: u32) -> Resolved<NativeType> {
         match arg {
+            TemplateArg::Extent(n) => {
+                self.cx
+                    .error(n, "integer arguments require an array extent");
+                Err(())
+            }
             TemplateArg::Instance(ast) => self.instance(ast, depth + 1),
             TemplateArg::Named(ident) => {
                 if self.decls.contains_key(ident) {

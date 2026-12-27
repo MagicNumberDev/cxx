@@ -1379,6 +1379,14 @@ fn parse_type(ty: &RustType) -> Result<Type> {
         RustType::Array(ty) => parse_type_array(ty),
         RustType::FnPtr(ty) => parse_type_fn(ty),
         RustType::Tuple(ty) if ty.elems.is_empty() => Ok(Type::Void(ty.paren_token.span.join())),
+        RustType::Tuple(ty) => Ok(Type::Apply(Box::new(
+            crate::syntax::application::Application {
+                kind: crate::syntax::application::Kind::RustTuple,
+                name: Ident::new("Tuple", ty.paren_token.span.join()),
+                args: ty.elems.iter().map(parse_type).collect::<Result<_>>()?,
+                extent: None,
+            },
+        ))),
         _ => Err(Error::new_spanned(ty, "unsupported type")),
     }
 }
@@ -1453,16 +1461,31 @@ fn parse_type_path(ty: &TypePath) -> Result<Type> {
             PathArguments::None => return Ok(Type::Ident(NamedType::new(ident))),
             PathArguments::AngleBracketed(generic) => {
                 use crate::syntax::application::{Application, Kind};
-                if let Some((kind, arity)) = Kind::parse(&ident) {
+                if let Some((kind, arity)) = Kind::parse(&ident, generic.args.len()) {
                     if generic.args.len() != arity {
                         return Err(Error::new_spanned(
                             ty,
                             format!("expected {arity} type argument(s) for {ident}"),
                         ));
                     }
+                    let extent = if kind == Kind::CxxArray {
+                        let Some(GenericArgument::Const(Expr::Lit(n))) = generic.args.last() else {
+                            return Err(Error::new_spanned(
+                                ty,
+                                "expected a literal CxxArray extent",
+                            ));
+                        };
+                        let Lit::Int(n) = &n.lit else {
+                            return Err(Error::new_spanned(n, "expected an integer extent"));
+                        };
+                        Some(crate::syntax::template::extent(n)?)
+                    } else {
+                        None
+                    };
                     let mut args: Vec<Type> = generic
                         .args
                         .iter()
+                        .take(arity - usize::from(extent.is_some()))
                         .map(|arg| match arg {
                             GenericArgument::Type(arg) => parse_type(arg),
                             _ => Err(Error::new_spanned(arg, "expected a type argument")),
@@ -1484,6 +1507,7 @@ fn parse_type_path(ty: &TypePath) -> Result<Type> {
                         name: ident,
                         kind,
                         args,
+                        extent,
                     })));
                 }
                 if ident == "CxxRef" || ident == "CxxMut" {

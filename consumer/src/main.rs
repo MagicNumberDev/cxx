@@ -1,6 +1,7 @@
 //! Runs the same scenario through the handwritten bridge and through the
 //! extension, and checks that they behave alike.
 
+mod collections;
 mod composition;
 mod events;
 mod manual;
@@ -33,6 +34,7 @@ fn exercise<Handle: cxx::memory::UniquePtrTarget>(
 fn main() {
     reuse::exercise();
     composition::exercise();
+    collections::exercise();
     mutation::exercise();
     window::exercise();
     text::exercise();

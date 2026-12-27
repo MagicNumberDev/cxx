@@ -1,5 +1,6 @@
 #pragma once
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <optional>
 #include <vector>
@@ -25,6 +26,7 @@ using Entries = std::vector<std::optional<Entry<Item>>>;
 using Numbers = std::vector<std::optional<std::int32_t>>;
 using Pointers = std::vector<std::shared_ptr<std::int32_t>>;
 struct Store {
+  std::map<std::int32_t, std::int32_t> weights{{7, 91}};
   Entries rows{2};
   Numbers numbers{std::nullopt, 42};
   Pointers pointers{nullptr, std::make_shared<std::int32_t>(31)};
@@ -33,6 +35,9 @@ struct Store {
 inline std::unique_ptr<Store> store() { return std::make_unique<Store>(); }
 inline const Entry<Item> &row_ref(const Store &s) { return *s.rows[1]; }
 inline Item &writable(Store &s) { return s.rows[1]->item; }
+inline const std::map<std::int32_t, std::int32_t> &weights(const Store &s) {
+  return s.weights;
+}
 inline const Entries &entries(const Store &s) { return s.rows; }
 inline const Numbers &numbers(const Store &s) { return s.numbers; }
 inline const Pointers &pointers(const Store &s) { return s.pointers; }
