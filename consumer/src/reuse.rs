@@ -28,6 +28,9 @@ mod ffi {
         #[cxx_name = "item_of"]
         fn element_of(row: &Record) -> &Element;
         fn value(row: &Record) -> i32;
+        #[cxx_arg(name = "row", via = composition::HandleCodec<Record>)]
+        #[cxx_return(via = composition::HandleCodec<Element>)]
+        fn share_item(row: SharedPtr<Record>) -> Result<SharedPtr<Element>>;
         fn share_pairs(
             p: UniquePtr<CxxList<CxxPair<i32, CxxArray<u16, 3>>>>,
         ) -> Result<SharedPtr<CxxList<CxxPair<i32, CxxArray<u16, 3>>>>>;
@@ -166,4 +169,24 @@ pub fn exercise() {
     assert_eq!(array.get(2), Some(&513));
     assert!(array.get(3).is_none());
     assert!(pairs.get(2).is_none());
+
+    // Record and Element are the owner's Entry<Item> and Item. Only the item
+    // handle keeps the original row alive after the consuming call.
+    let row_address = std::ptr::from_ref(row);
+    let item_address = original.as_ptr();
+    let row: cxx::SharedPtr<ffi::Record> = owner::share_row(s).unwrap();
+    assert_eq!(row.as_ptr(), row_address);
+    let weak = row.downgrade();
+    let item: cxx::SharedPtr<owner::Item> = ffi::share_item(row).unwrap();
+    assert_eq!(item.as_ptr(), item_address);
+    let live_row = weak.upgrade();
+    assert_eq!(live_row.as_ptr(), row_address);
+    assert_eq!(ffi::value(&live_row), 17);
+    drop(live_row);
+    drop(item);
+    assert!(weak.upgrade().is_null());
+
+    let empty = owner::share_row(cxx::UniquePtr::null()).unwrap();
+    assert!(empty.is_null());
+    assert!(ffi::share_item(empty).unwrap().is_null());
 }

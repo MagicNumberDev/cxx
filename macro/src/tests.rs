@@ -747,3 +747,215 @@ fn reuse_checks_lookup_only_for_explicit_requests() {
         assert!(!rs.contains("pubtypecxxbridgeOpsNativeRead_"));
     }
 }
+
+#[test]
+fn codec_arguments_do_not_instantiate_rust_operations() {
+    let expand = |via: TokenStream| {
+        bridge(quote! {
+            mod ffi {
+                unsafe extern "C++" {
+                    #[cxx_template]
+                    type Wrapper<T>;
+                    #[cxx_instance(Wrapper<i32>)]
+                    type Named;
+                    #[cxx_arg(name = value, via = #via, scoped)]
+                    #[cxx_return(via = #via)]
+                    fn convert(value: String) -> Result<i32>;
+                }
+            }
+        })
+    };
+    let legacy = expand(quote!("vendor::Legacy"));
+    assert_eq!(legacy, expand(quote!(vendor::Legacy)));
+    assert_eq!(
+        legacy,
+        expand(quote! {
+            ::vendor::Adapter<vendor::Inner<Named>, CxxVector<CxxOptional<CxxString>>, SharedPtr<CxxList<i32>>>
+        })
+    );
+}
+
+#[test]
+fn codec_template_argument_borrows_follow_named_instances() {
+    for (named, via) in [
+        (quote!(), quote!(vendor::Wrap<demo::Codec<CxxList<Alias>>>)),
+        (
+            quote!(
+                #[cxx_instance(Holder<Alias>)]
+                type Named;
+            ),
+            quote!(vendor::Wrap<Named>),
+        ),
+    ] {
+        let err = bridge_error(quote! {
+            mod ffi {
+                unsafe extern "C++" {
+                    type Hidden = crate::Wrapper<&'static str>;
+                    type Alias = self::Hidden;
+                    #[cxx_template] type Holder<T>;
+                    #named
+                    #[cxx_return(via = #via)]
+                    fn convert() -> Result<i32>;
+                }
+            }
+        });
+        assert!(err.contains("cannot erase a borrowed lifetime"), "{err}");
+    }
+}
+
+#[test]
+fn codec_template_syntax_is_closed() {
+    for (via, expected) in [
+        (quote!(Wrap<i32>), "qualified codec name"),
+        (quote!(demo::Wrap<>), "expected a codec template argument"),
+        (quote!(demo::Wrap<Unknown>), "unsupported type: Unknown"),
+        (quote!(demo::Wrap<CxxPair<i32>>), "takes 2 type arguments"),
+        (
+            quote!(demo::Wrap<demo::Leaf<CxxStringView>>),
+            "cannot erase string view lifetimes",
+        ),
+        (
+            quote!(demo::Wrap<CxxVector<String>>),
+            "Rust String cannot be used",
+        ),
+        (
+            quote!(demo::Wrap<3>),
+            "integer arguments require an array extent",
+        ),
+        (quote!("demo::Wrap<int>"), "unexpected token"),
+        (quote!(demo::Wrap<&i32>), "expected identifier"),
+    ] {
+        let err = bridge_error(quote! {
+            mod ffi {
+                unsafe extern "C++" {
+                    #[cxx_arg(name = x, via = #via)]
+                    fn convert(x: i32) -> Result<()>;
+                }
+            }
+        });
+        assert!(err.contains(expected), "{via}: {err}");
+    }
+    let err = bridge_error(quote! {
+        mod ffi {
+            unsafe extern "C++" {
+                #[cxx_return(via = demo::Wrap<i32>)]
+                #[cxx_return(via = demo::Other)]
+                fn convert() -> Result<i32>;
+            }
+        }
+    });
+    assert!(err.contains("duplicate #[cxx_return]"), "{err}");
+}
+
+#[test]
+fn codec_and_native_templates_share_a_depth_budget() {
+    use crate::syntax::native_type::MAX_DEPTH;
+    let mut via = quote!(CxxVector<CxxOptional<i32>>);
+    for _ in 2..MAX_DEPTH {
+        via = quote!(demo::Wrap<#via>);
+    }
+    let module = |via: TokenStream| {
+        quote! {
+            mod ffi {
+                unsafe extern "C++" {
+                    #[cxx_return(via = #via)]
+                    fn convert() -> Result<i32>;
+                }
+            }
+        }
+    };
+    bridge(module(via.clone()));
+    assert!(bridge_error(module(quote!(demo::Outer<#via>))).contains("nested too deeply"));
+}
+
+#[test]
+fn codec_resolution_skips_only_provably_disabled_templates() {
+    let module = |cfg: TokenStream| {
+        quote! {
+            mod ffi {
+                unsafe extern "C++" {
+                    #[cfg(#cfg)]
+                    #[cxx_return(via = demo::Wrap<Missing>)]
+                    fn load() -> Result<i32>;
+                }
+            }
+        }
+    };
+    for disabled in [
+        quote!(any()),
+        quote!(not(all())),
+        quote!(all(feature = "x", any())),
+    ] {
+        bridge(module(disabled));
+    }
+    for active in [
+        quote!(all()),
+        quote!(feature = "x"),
+        quote!(not(feature = "x")),
+        quote!(any(feature = "x", all())),
+    ] {
+        let err = bridge_error(module(active));
+        assert!(err.contains("unsupported type: Missing"), "{err}");
+    }
+}
+
+#[test]
+fn codec_native_arguments_distinguish_const_generics_from_borrows() {
+    let module = |items: TokenStream| {
+        quote! {
+            mod ffi {
+                unsafe extern "C++" {
+                    type Fixed = crate::Fixed<4>;
+                    #[cxx_template] type Holder<T>;
+                    #[cxx_instance(Holder<Fixed>)] type Wrapped;
+                    #items
+                }
+            }
+        }
+    };
+    bridge(module(quote!()));
+    bridge(module(quote! {
+        #[cxx_return(via = demo::Wrap<Fixed, Wrapped>)]
+        fn load() -> Result<i32>;
+    }));
+    // A native template argument makes no promise about the ABI of a Repr.
+    let err = bridge_error(module(quote! {
+        #[cxx_return(via = demo::Wrap<i32>)]
+        fn load() -> Result<UniquePtr<Fixed>>;
+    }));
+    assert!(
+        err.contains("requires an owning or by-value return type"),
+        "{err}"
+    );
+}
+
+#[test]
+fn codec_native_constructors_respect_declarations() {
+    let module = |declaration: TokenStream, ty: TokenStream| {
+        quote! {
+            mod ffi {
+                unsafe extern "C++" {
+                    #declaration
+                    #[cxx_return(via = vendor::Wrap<#ty>)]
+                    fn load() -> Result<i32>;
+                }
+            }
+        }
+    };
+    let ordinary = quote!(
+        type CxxOptional;
+    );
+    bridge(module(ordinary.clone(), quote!(CxxOptional)));
+    let err = bridge_error(module(ordinary, quote!(CxxOptional<i32>)));
+    assert!(
+        err.contains("conflicts with a declared type named CxxOptional"),
+        "{err}"
+    );
+    bridge(module(
+        quote!(
+            #[cxx_template]
+            type CxxOptional<T>;
+        ),
+        quote!(CxxOptional<i32>),
+    ));
+}

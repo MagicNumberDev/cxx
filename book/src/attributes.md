@@ -277,288 +277,175 @@ mod other {
 
 ## cxx\_return
 
-A C++ function may return a native type that the bridge does not expose, as
-long as a codec turns it into a type the bridge can carry. `#[cxx_return]`
-names the codec and optionally the native return type. The Rust signature
-declares only the type the bridge carries.
+Use `#[cxx_return]` when the C++ return type differs from the value Rust
+receives. In `consumer/src/templates.rs`, `make_native_handle` returns a
+`demo::Handle<demo::Node>`. The generated shim calls `NodeCodec::lower` to
+produce the `std::shared_ptr<demo::Node>` that crosses the bridge.
 
-```rust,noplayground
-#[cxx::bridge(namespace = "demo")]
-mod ffi {
-    unsafe extern "C++" {
-        include!("demo/types.hpp");
+```rust,ignore
+#[cxx_template]
+type Handle<T>;
 
-        type Node;
+#[cxx_instance(Handle<Node>)]
+type NodeHandle;
 
-        #[cxx_template]
-        type Handle<T>;
-
-        #[cxx_instance(Handle<Node>)]
-        type NodeHandle;
-
-        #[cxx_return(native = NodeHandle, via = "demo::NodeCodec")]
-        fn lookup(id: u32) -> Result<SharedPtr<Node>>;
-    }
-}
+#[cxx_return(native = NodeHandle, via = "demo::NodeCodec")]
+fn make_native_handle(id: usize) -> Result<SharedPtr<Node>>;
 ```
 
-The C++ function keeps its own signature, `Handle<Node> lookup(u32)`, and the
-generated shim calls it through a pointer to that exact signature, so overloads
-are selected by the native types. It then calls the codec's `lower` to obtain
-the bridge's return type, `std::shared_ptr<Node>`. `native` and `via` are
-checked against the codec's `Native` and `Repr` and the signature of `lower` at
-compile time:
+Use an `unsafe extern "C++"` block in namespace `demo`. Include
+`"demo/types.hpp"` and declare `type Node;` there. The header declares a
+return-only codec in that namespace.
 
 ```cpp
 struct NodeCodec {
-    using Native = demo::Handle<demo::Node>;
-    using Repr = std::shared_ptr<demo::Node>;
-    static Repr lower(Native value);
+  using Native = Handle<Node>;
+  using Repr = std::shared_ptr<Node>;
+  static Repr lower(Native value);
 };
 ```
 
-`#[cxx_return]` is only allowed on functions declared in an `extern "C++"`
-block. With explicit `native`, the carrier must be `SharedPtr`, `UniquePtr`,
-`Box` or `Vec`. With only `via`, `Codec::Native` supplies the native type,
-and other by-value carriers such as a shared struct are accepted too. Direct
-references, raw pointers, slices, string views and function pointers are not
-carriers. Codecs must ensure that any data referenced inside a carrier stays
-valid; the bridge does not infer lifetimes from C++ definitions.
+Both codec attributes require an `extern "C++"` function, C++ exceptions
+and an outer [Result](binding/result.md). The shim selects the exact native
+overload and checks the codec's `Native`, `Repr` and conversion signature.
+The default handler maps `std::exception` to `Err`. Translate other exceptions
+in C++ before they reach the boundary.
 
-The native call and `lower` run in the bridge's
-exception handler, so the function must return `Result` and C++ exceptions must
-be enabled; the bridge does not compile without them. As with any other
-`Result`-returning function, the handler catches `std::exception` only, and an
-exception of another type terminates the program.
+For a template, write `via` without quotes. In `consumer/src/open_codec.rs`,
+`Item` is the bridge name for `open_codec::model::Parcel`.
+
+```rust,ignore
+#[cxx_return(via = rust::codec::OptionalOwned<Item>)]
+fn make_item(id: i32) -> Result<UniquePtr<Item>>;
+```
+
+Qualify the codec, including any nested codec. Use bridge names for native
+arguments. Plain and quoted paths still work for a non-template codec or
+C++ alias. See [Specifying a codec template](extension-codecs.md#specifying-a-codec-template).
 
 ## cxx\_arg
 
-The reverse of `#[cxx_return]`: a C++ function may take a native type that the
-bridge does not expose, with a codec that turns the bridge argument into it.
-`#[cxx_arg]` names the argument, the codec and optionally the native type;
-the Rust signature declares only the type the bridge carries.
+Use one `#[cxx_arg]` per converted argument. `name` identifies the Rust
+parameter and cannot select the receiver. In the same bridge, `NodeArgCodec`
+provides only `static Native lift(Repr)`. It turns the shared pointer into a
+`Handle<Node>` before the call. Use `Result<()>` for a `void` target.
 
-```rust,noplayground
-#[cxx::bridge(namespace = "demo")]
-mod ffi {
-    unsafe extern "C++" {
-        include!("demo/types.hpp");
-
-        type Node;
-
-        #[cxx_template]
-        type Handle<T>;
-
-        #[cxx_instance(Handle<Node>)]
-        type NodeHandle;
-
-        #[cxx_arg(name = "node", native = NodeHandle, via = "demo::NodeCodec")]
-        fn save(node: SharedPtr<Node>) -> Result<()>;
-    }
-}
+```rust,ignore
+#[cxx_arg(name = "handle", native = NodeHandle, via = "demo::NodeArgCodec")]
+fn save_native_handle(handle: SharedPtr<Node>) -> Result<()>;
 ```
 
-The C++ function keeps its own signature, `void save(Handle<Node>)`, and the
-generated shim calls it through a pointer to that exact signature, so overloads
-are selected by the native types. Before the call, the codec's `lift` turns the
-bridge argument into the native type:
-
-```cpp
-struct NodeCodec {
-    using Native = demo::Handle<demo::Node>;
-    using Repr = std::shared_ptr<demo::Node>;
-    static Native lift(Repr value);
-};
-```
-
-`name` must match one of the function's arguments; the receiver cannot be
-converted. `native` and `via` are checked against the codec's `Native` and
-`Repr` and the signature of `lift` at compile time. The attribute is only
-allowed on functions declared in an `extern "C++"` block returning `Result`
-with C++ exceptions enabled. The same carrier rules as `#[cxx_return]` apply:
-explicit `native` requires an owning pointer or `Vec`; omitting it also allows
-by-value carriers and selects `Codec::Native`. `Codec::Native` may be a value
-or an lvalue reference (`T&` or `const T&`) in either direction. The shim
-moves a value `Native` and passes an lvalue reference `Native` as an lvalue, so
-overloads taking `T&` or `const T&` are selected by the declared native type.
-Rvalue-reference `Native` (`T&&`) is rejected by a generated `static_assert`.
-A reference returned by `lift`, or received by `lower`, must refer to storage
-whose lifetime the codec guarantees for that call; it must never refer to a
-local or parameter inside the codec.
-
-Arguments that move out of Rust, including any `UniquePtr` or `Box` passed as a
-raw pointer and any `SharedPtr` or Rust container passed indirectly, are first
-taken over into named C++ owners. Only then are the `lift` conversions run, in
-argument declaration order, inside the exception handler. A `lift` that throws
-therefore leaves the target function uncalled and every taken-over argument
-released. A `SharedPtr` argument is moved into `lift` with its original control
-block; it is never rebuilt from the raw pointer. Different converters with the
-same `Repr` are not merged: each declaration calls the codec named in its own
-`#[cxx_arg]`, so they may apply different null policies.
+For either attribute, `native = NodeHandle` names a type in the bridge and
+requires `SharedPtr`, `UniquePtr`, `Box` or `Vec` as the outer representation.
+Omit `native` to use the codec's `Native` and allow other supported values
+such as scalars, `String`, owned shared structs and `Option<T>`. `Native` may
+be a value or an lvalue reference. A reference must remain valid for every
+use. The bridge rejects `T&&` and borrowed representations, including borrows
+visible through fields, aliases and nested containers. Each argument uses
+its own codec even when two share a `Repr`. Moving a `SharedPtr` into `lift`
+preserves the original control block.
 
 ### Callback arguments
 
-One use of the `via`-only form is a callback carried by `Box<T>` for an
-opaque `extern "Rust"` type `T`. The closure wrapper, not the attribute,
-provides the required lifetime and thread bounds. The shim takes over the box and calls
-`Codec::lift(Box<T>)` to produce the native value, such as a `std::function`
-that owns the Rust closure:
+In `consumer/src/templates.rs`, `Closure` is an opaque Rust type. The codec
+in `consumer/src/demo.cc` turns its box into an owning `std::function`.
 
-```rust,noplayground
-#[cxx::bridge(namespace = "demo")]
-mod ffi {
-    extern "Rust" {
-        type Transform;
-
-        fn call(transform: &Transform, n: i32) -> i32;
-    }
-
-    unsafe extern "C++" {
-        include!("demo/callback.hpp");
-
-        #[cxx_arg(name = "transform", via = "demo::TransformFn")]
-        fn install(transform: Box<Transform>) -> Result<()>;
-        fn invoke_saved(n: i32) -> i32;
-        fn clear();
-    }
-}
+```rust,ignore
+#[cxx_arg(name = "closure", via = "demo::ClosureFn")]
+fn install_closure(closure: Box<Closure>) -> Result<()>;
+fn invoke_closure(n: i32) -> Result<i32>;
+fn clear_closure();
 ```
-
-The codec's `lift` is defined in a C++ source file that includes the generated
-header, where `Transform` is complete and `call` is declared:
 
 ```cpp
-TransformFn::Native TransformFn::lift(TransformFn::Repr value) {
-    auto shared = std::make_shared<rust::Box<Transform>>(std::move(value));
-    return [shared](std::int32_t n) -> std::int32_t {
-        return call(**shared, n);
-    };
+ClosureFn::Native ClosureFn::lift(ClosureFn::Repr value) {
+  auto shared = std::make_shared<rust::Box<Closure>>(std::move(value));
+  return [shared](std::int32_t n) -> std::int32_t {
+    return call_closure(**shared, n);
+  };
 }
 ```
 
-Every copy of the resulting `std::function` shares the same `rust::Box` and
-its Rust closure; the closure is dropped exactly once, when the last copy is
-destroyed. A mutable callback slot must retain a local copy for the duration
-of a call. Synchronize access to the slot, then invoke the copy and destroy
-any replaced callback outside the lock: both `call` and `Drop` can reenter.
-The bridge does not allocate a global table or callback IDs. The
-shim checks `Codec::Repr` and that `lift` is callable as
-`Codec::Native(Repr)` at compile time, and otherwise applies the same argument
-takeover and exception rules as a native argument. A panic in the callback or
-in a captured destructor terminates the process rather than unwinding across
-the FFI boundary.
+`Closure::new` requires `Fn(i32) -> i32 + Send + Sync + 'static`. All copies
+share one box. Its last release drops the closure on the releasing thread.
+Copy the current callable under the slot's lock, then unlock before calling
+it or dropping a replaced target. Both operations can reenter. See
+[Choosing a callback lifetime](extension-codecs.md#choosing-a-callback-lifetime)
+for borrowed captures and retained `Arc` callbacks.
 
 ### Codec lifetime contract
 
-A by-value `lift(Repr)` argument is destroyed before the target function runs.
-A consuming codec is correct when ownership moves into the native value, such
-as moving a `std::unique_ptr` into an owning native object. It is not correct
-when `Native` holds a view into `Repr`:
+C++ `[expr.call]` makes the destruction time of a by-value `lift(Repr)`
+parameter implementation-defined. It is destroyed either when `lift` exits
+or at the end of the full-expression containing the call, and no later.
+Consider a codec that returns a view into storage owned solely by the
+parameter.
 
 ```cpp
 struct Observe {
     using Native = Ticket;                 // a view-like token
     using Repr = std::unique_ptr<Owner>;
     static Native lift(Repr owner) {
-        return Native{owner.get()};        // dangling once lift returns
+        return Native{owner.get()};        // dangling by the target call
     }
 };
 ```
 
-The parameter `owner` is destroyed when `lift` returns, so the pointer stored
-in the returned `Ticket` is already dangling when the C++ target is called.
-Keeping the `Native` local alive longer does not help: it is the view target,
-not the view object, that determines the lifetime. The same applies to
-`rust::String`, `rust::Vec`, `rust::Slice`, and string or span views into them,
-as well as to `lower` returning a view into a temporary native object.
+The generated shim initializes a local `Native` with `lift` in one statement
+and calls the target in a later statement. By then `owner` has released the
+object it alone owned. The `Ticket` still exists, but its pointer dangles.
+Moving ownership into `Native` instead keeps the object alive.
 
-For views, use an explicit C++ shim in the header and pass the owning carrier
-without `#[cxx_arg]`. Construct the storage at its final address first, create
-the view from that stable storage, call the original target, copy any result
-that must outlive the call, and only then release the storage. An RAII owner
-makes this exception-safe:
+The same risk applies to views into buffers owned solely by a `rust::String`
+or `rust::Vec` parameter. A `rust::Slice` only borrows its elements. Destroying
+the slice leaves their storage under the control of its original owner. Keep
+that storage alive and stable for every use of the view. The same lifetime
+rule applies when `lower` returns a view into a temporary native object.
 
-```cpp
-bool observe_safe(std::unique_ptr<Owner> owner) {
-    alignas(Owner) unsigned char storage[sizeof(Owner)];
-    Owner *stored = new (storage) Owner(std::move(*owner));
-    owner.reset();
-    struct Guard {
-        Owner *p;
-        ~Guard() { p->~Owner(); }
-    } guard{stored};
-    Ticket ticket{stored};          // stable for the whole call
-    return target(ticket);          // target sees live storage
-}
+For call-local views, add `scoped` after `via` on each borrowing argument.
+Only this flag selects `prepare` and `view`. It takes no value and cannot
+appear on `#[cxx_return]`. In `consumer/src/templates.rs`, `TextCodec` owns
+the backing string through the target call and copies the result in `lower`.
+
+```rust,ignore
+#[cxx_arg(name = "text", via = "demo::TextCodec", scoped)]
+#[cxx_return(via = "demo::TextCodec")]
+fn scoped_text(text: String) -> Result<String>;
 ```
 
-The same pattern covers strings and byte slices: build the `std::string` or
-`std::vector` in final storage, create the `std::string_view` or byte view,
-call the target, copy the result before the storage dies, and release storage
-once. Test short and long strings, empty strings, embedded NUL bytes and empty
-slices. If the target may retain the view beyond the call, a temporary is not
-enough: transfer or store the owner for the required lifetime, or do not
-expose a safe wrapper. A declaration alone cannot prove that a target does not
-retain its argument. Existing consuming `lift` codecs remain supported.
+The shim takes over all transferred inputs before any conversion. It runs
+`lift` or `prepare` in parameter order, builds views from the final storage,
+calls the target and converts the result before releasing storage. For a
+scoped call, the result returned to Rust must not borrow from call-local
+storage. The C++ target may return a reference if `lower` converts it to an
+owned value before that storage is released. A handwritten shim
+such as `observe_safe` must preserve the same lifetime. If the target retains
+a view, keep its owner alive and stable through the last use. If that is
+impossible, do not pass a temporary view. See
+[Keeping a view alive for one call](extension-codecs.md#keeping-a-view-alive-for-one-call).
 
 ## Optional values
 
-By-value conversion of `std::optional` uses the codec
-protocol of `#[cxx_arg]` and `#[cxx_return]`, using the form that omits
-`native` so that the codec's `Native` is the function's native type. The
-header that declares the codec includes `<optional>`; bridges that do not use
-optional values do not include it and keep compiling in earlier C++ standards.
-The bridge that uses it must be compiled as C++17 or later.
+For a C++17 function taking or returning `std::optional<T>` by value, choose
+how to represent absence in Rust. `rust::codec::Optional<C>` converts the
+payload through `C` and keeps an explicit `Option` layer. `OptionalOwned<T>`
+uses a null `UniquePtr<T>` for absence. `UniqueValue<std::optional<T>>`
+requires a non-null owner of the optional itself, even when it is empty.
+See [Choosing an optional representation](extension-codecs.md#choosing-an-optional-representation).
 
-A scalar travels in a shared struct with an explicit presence flag, whose
-`value` is initialized even when absent:
+A custom codec can use an owned shared struct. In `consumer/src/templates.rs`,
+`OptInt` carries a presence flag and an initialized `i32` even when absent.
 
-```rust,noplayground
-#[cxx::bridge(namespace = "demo")]
-mod ffi {
-    struct OptInt {
-        present: bool,
-        value: i32,
-    }
-
-    unsafe extern "C++" {
-        include!("demo/types.hpp");
-
-        #[cxx_return(via = "demo::OptIntCodec")]
-        #[cxx_arg(name = "value", via = "demo::OptIntCodec")]
-        fn roundtrip(value: OptInt) -> Result<OptInt>;
-    }
-}
+```rust,ignore
+#[cxx_return(via = "demo::OptIntCodec")]
+#[cxx_arg(name = "value", via = "demo::OptIntCodec")]
+fn roundtrip_opt_int(value: OptInt) -> Result<OptInt>;
 ```
 
-```cpp
-struct OptInt;
-
-struct OptIntCodec {
-    using Native = std::optional<std::int32_t>;
-    using Repr = OptInt;
-    static Native lift(Repr value);   // {present, value} -> optional<int32_t>
-    static Repr lower(Native value);  // optional<int32_t> -> {present, value}
-};
-```
-
-A move-only value travels in a `UniquePtr`, where a null pointer means
-absence; `lift` moves from the pointee and `lower` moves into a new allocation,
-so neither copy nor default construction is required:
-
-```rust
-#[cxx_return(via = "demo::MoveOnlyCodec")]
-#[cxx_arg(name = "value", via = "demo::MoveOnlyCodec")]
-fn roundtrip(value: UniquePtr<MoveOnly>) -> Result<UniquePtr<MoveOnly>>;
-```
-
-The shared struct's layout is not the layout of `std::optional<T>` and the two
-are never `transmute`d; only the codec converts between them. O1 has no built-in carrier for `std::optional<T&>`. A codec can still
-name a concrete native reference specialization. The generator cannot audit
-hidden borrows in arbitrary `Codec::Native` types. `std::optional<std::shared_ptr<T>>` must not be
-represented by a single nullable `SharedPtr`, because absence and a present but
-empty pointer are different states; that combination needs an explicit tag in a
-later version.
+Convert the value explicitly. Never assume `std::optional` shares a layout
+with the bridge representation. An absent `std::optional<std::shared_ptr<T>>`
+and a present null pointer need separate states. Use an explicit tag in your
+codec. For `std::optional<T&>`, see [Native C++ references](#native-c-references).
 
 ## Borrowing `std::optional<T>`
 
@@ -662,35 +549,47 @@ Rust slice validity and aliasing for the entire borrow, including during reentry
 Use `CxxRef<'a, T>` for a native `T const&` and `CxxMut<'a, T>` for a
 native `T&` that may alias other handles. Both are non-null, non-owning,
 copyable capabilities. Neither can be dereferenced in Rust or sent across
-threads. `handle.as_const()` drops write permission.
+threads. `handle.as_const()` drops write permission for that copy only.
+
+A const method returning independently writable storage requires `unsafe fn`
+on the method itself, even inside `unsafe extern "C++"`. The receiver and
+target must be distinct opaque C++ types. In `consumer/src/references.rs`,
+`getInventory() const` returns a reference to a stable `mutable` subobject.
 
 ```rust,ignore
 #[cxx::bridge(namespace = "access_test")]
 mod ffi {
     unsafe extern "C++" {
         include!("demo/references.hpp");
-        type Player;
         type Inventory;
+        type Player;
+        fn player() -> Result<UniquePtr<Player>>;
         #[cxx_name = "getInventory"]
-        fn inventory<'a>(self: &'a Player) -> CxxMut<'a, Inventory>;
-        fn clear(self: CxxMut<Inventory>);
-        fn size(self: CxxRef<Inventory>) -> i32;
+        unsafe fn inventory<'a>(self: &'a Player) -> CxxMut<'a, Inventory>;
+        fn clear(self: CxxMut<'_, Inventory>);
+        fn size(self: CxxRef<'_, Inventory>) -> i32;
     }
 }
-let a = player.inventory();
-let b = player.inventory();
-ffi::clear(a);
-assert_eq!(ffi::size(b.as_const()), 0);
 ```
 
-Native receivers lower to free functions on stable Rust. C++ selects the
-exact const or non-const overload and dispatches virtual methods normally.
-The unsafe declaration above requires stable inventory storage and permits
-aliases and repeated calls. Declare an operation `unsafe fn` whenever its
-caller must rule out reentry, invalidation or conflicting access. This includes
-writes through native credentials to built-in containers. A credential cannot
-supply a safe Rust element borrow. Existing `&T` and `Pin<&mut T>` bindings
-retain their Rust aliasing contracts.
+```rust,ignore
+let player = ffi::player().unwrap();
+// SAFETY: User keeps its writable storage alive and stable. Inventory
+// operations allow aliases and never replace the storage.
+let (a, b) = unsafe { (player.inventory(), player.inventory()) };
+ffi::clear(a);
+assert_eq!(ffi::size(b.into()), 0);
+```
+
+Native receivers become free functions in Rust. C++ selects the exact const
+or non-const overload and dispatches virtual methods normally. Check every
+alias and possible reentry for the full borrow. If independent write access
+cannot be justified, return `CxxRef` or require a writable receiver. This
+exception cannot upgrade the receiver itself or a read-only free-function
+argument. Native handles cannot justify a safe Rust borrow or view return.
+Declare operations requiring callers to exclude conflicts or invalidation
+as `unsafe fn`, including native writes to built-in containers. See
+[Native permissions and independent projections](native-capabilities.md#native-permissions-and-independent-projections).
 
 `UniquePtr` and `SharedPtr` provide unsafe `cxx_ref` and `cxx_mut` projections
 without cloning. Check target lifetime and external aliases, including aliasing

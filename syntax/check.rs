@@ -5,6 +5,7 @@ use crate::syntax::application::{Argument, Constructor};
 use crate::syntax::atom::Atom::{self, *};
 use crate::syntax::atom::CharKind;
 use crate::syntax::message::Message;
+use crate::syntax::native::{Codec, CodecArg};
 use crate::syntax::native_type::NativeType;
 use crate::syntax::report::Errors;
 use crate::syntax::set::UnorderedSet;
@@ -51,6 +52,9 @@ pub(crate) fn typecheck(cx: &mut Errors, apis: &[Api], types: &Types, generator:
 
 fn do_typecheck(cx: &mut Check) {
     ident::check_all(cx, cx.apis);
+    for codec in cx.types.codecs.keys() {
+        check_codec(cx, codec);
+    }
 
     for ty in cx.types {
         // A view's ABI carrier only exists at a call boundary. Forming a
@@ -427,27 +431,38 @@ fn check_instance_lifetimes(
     name: &Ident,
     generics: &Lifetimes,
 ) {
-    fn check_args(cx: &mut Check, instance: &TemplateInstance) {
-        for arg in &instance.args {
-            match arg {
-                TemplateArg::Instance(child) => check_args(cx, child),
-                TemplateArg::Named(id) if alias_has_lifetime(cx.types, id) => {
-                    cx.error(
-                        id,
-                        "template arguments cannot erase a borrowed lifetime through an alias",
-                    );
-                }
-                _ => {}
-            }
-        }
-    }
     if !generics.lifetimes.is_empty() || alias_has_lifetime(cx.types, name) {
         cx.error(
             name,
             "a named template instance cannot erase a borrowed lifetime",
         );
     }
-    check_args(cx, instance);
+    for arg in &instance.args {
+        check_template_arg(
+            cx,
+            arg,
+            "template arguments cannot erase a borrowed lifetime through an alias",
+        );
+    }
+}
+
+// Check source names before C++ spelling erases the distinction between a
+// local alias, a named specialization and an inline specialization. Each
+// named instance is checked at its declaration, including indirect aliases.
+fn check_template_arg(cx: &mut Check, arg: &TemplateArg, message: &str) {
+    match arg {
+        TemplateArg::Named(id) => {
+            if alias_has_lifetime(cx.types, id) || Borrows::in_template_argument(cx.types, id) {
+                cx.error(id, message);
+            }
+        }
+        TemplateArg::Instance(instance) => {
+            for child in &instance.args {
+                check_template_arg(cx, child, message);
+            }
+        }
+        TemplateArg::Extent(_) => {}
+    }
 }
 
 // A specialization has no lifetime in its linkage identity. Reject lifetimes
@@ -1121,6 +1136,19 @@ fn check_view_return(cx: &mut Check, efn: &ExternFn, ty: &Type) {
     );
 }
 
+fn check_codec(cx: &mut Check, codec: &Codec) {
+    for arg in &codec.args {
+        match arg {
+            CodecArg::Codec(child) => check_codec(cx, child),
+            CodecArg::Native(arg) => check_template_arg(
+                cx,
+                arg,
+                "codec template arguments cannot erase a borrowed lifetime",
+            ),
+        }
+    }
+}
+
 fn check_native_type(cx: &mut Check, ty: &NamedType, what: &str) {
     if check_not_template(cx, &ty.rust) {
         // Reported by check_not_template.
@@ -1140,7 +1168,7 @@ fn check_native_type(cx: &mut Check, ty: &NamedType, what: &str) {
 fn check_native_return(cx: &mut Check, efn: &ExternFn, native_return: &NativeReturn) {
     let span: TokenStream = match &native_return.native {
         Some(native) => native.to_token_stream(),
-        None => native_return.codec.rust.to_token_stream(),
+        None => native_return.codec.ident().to_token_stream(),
     };
     if efn.lang != Lang::Cxx {
         cx.error(

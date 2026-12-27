@@ -1071,6 +1071,287 @@ fn test_native_less_codec() {
     ));
 }
 
+const CODEC_VIA: &str = r#"
+    #[cxx::bridge(namespace = "api")]
+    mod ffi {
+        unsafe extern "C++" {
+            type Item;
+            type Node;
+            type Key;
+
+            #[cxx_return(via = rust::codec::OptionalOwned<Item>)]
+            fn get_item() -> Result<UniquePtr<Item>>;
+
+            #[cxx_arg(name = "item", via = rust::codec::OptionalOwned<Item>)]
+            fn set_item(item: UniquePtr<Item>) -> Result<()>;
+
+            #[cxx_return(via = rust::codec::UniqueValue<CxxOptional<Item>>)]
+            fn whole_optional() -> Result<UniquePtr<CxxOptional<Item>>>;
+
+            #[cxx_return(via = rust::codec::UniqueValue<CxxVector<CxxOptional<Item>>>)]
+            fn contents() -> Result<UniquePtr<CxxVector<CxxOptional<Item>>>>;
+
+            #[cxx_return(via = rust::codec::Optional<
+                rust::codec::Vector<rust::codec::Identity<i32>>
+            >)]
+            fn numbers() -> Result<Option<Vec<i32>>>;
+
+            #[cxx_return(via = demo::MyCodec<Node>)]
+            fn node() -> Result<SharedPtr<Node>>;
+
+            #[cxx_arg(name = "value", via = demo::MyScopedCodec<Key>, scoped)]
+            fn lookup(value: String) -> Result<i32>;
+
+            #[cxx_arg(name = values, via = rust::codec::Vector<demo::Scalar<i32>>)]
+            #[cxx_return(via = demo::MyContainerCodec<rust::codec::Identity<i32>>)]
+            fn convert(values: Vec<i32>) -> Result<Vec<i32>>;
+        }
+    }
+"#;
+
+#[test]
+fn codec_via_open_templates() {
+    let generate =
+        |src: &str| generate_header_and_cc(src.parse().unwrap(), &Opt::default()).unwrap();
+    let generated = generate(CODEC_VIA);
+    let cc = str::from_utf8(&generated.implementation).unwrap();
+    let compact = cc.replace("< ", "<");
+    for expected in [
+        "::rust::codec::OptionalOwned<::api::Item>::Repr, ::std::unique_ptr<::api::Item>>",
+        "::rust::codec::UniqueValue<::std::optional<::api::Item>>::Repr, ::std::unique_ptr<::std::optional<::api::Item>>>",
+        "::rust::codec::OptionalOwned<::api::Item>::lower(get_item$())",
+        "::rust::codec::OptionalOwned<::api::Item>::lift(::std::move(arg$item))",
+        "::rust::codec::UniqueValue<::std::vector<::std::optional<::api::Item>>>::lower(contents$())",
+        "::rust::codec::Optional<::rust::codec::Vector<::rust::codec::Identity<::std::int32_t>>>::lower(numbers$())",
+        "::demo::MyCodec<::api::Node>::lower(node$())",
+        "decltype(+::demo::MyCodec<::api::Node>::lower), ::std::shared_ptr<::api::Node> (*)(::demo::MyCodec<::api::Node>::Native)",
+        "::demo::MyScopedCodec<::api::Key>::prepare(::std::move(arg$value))",
+        "::demo::MyScopedCodec<::api::Key>::view(storage$value)",
+        "::rust::codec::Vector<::demo::Scalar<::std::int32_t>>::lift(::std::move(arg$values))",
+        "::demo::MyContainerCodec<::rust::codec::Identity<::std::int32_t>>::lower(convert$(",
+    ] {
+        assert!(compact.contains(expected), "{expected}");
+    }
+
+    assert!(!compact.contains("::demo::MyCodec<::api::Node>::lift"));
+    assert!(!compact.contains("::demo::Scalar<::std::int32_t>::lower"));
+
+    // Changing only the codec namespace must preserve the ABI, signature
+    // checks, exception guards and conversions in both directions.
+    let custom = generate(&CODEC_VIA.replace("rust::codec::", "vendor::"));
+    assert_eq!(generated.header, custom.header);
+    let include = "#include \"rust/cxx_codec.h\"\n";
+    assert_eq!(cc.matches(include).count(), 1);
+    assert!(
+        !str::from_utf8(&generated.header)
+            .unwrap()
+            .contains("cxx_codec.h")
+    );
+    assert_eq!(
+        cc.replace(include, "")
+            .replace("::rust::codec::", "::vendor::"),
+        str::from_utf8(&custom.implementation).unwrap(),
+    );
+}
+
+#[test]
+fn codec_via_bridge_names_without_extra_operations() {
+    fn symbols(code: &str) -> &str {
+        code.split_once("extern \"C\" {").unwrap().1
+    }
+
+    let items = r#"
+        #[namespace = "domain::v1"] #[cxx_name = "Record"] type Local;
+        #[namespace = "other"] #[rust_name = "Alias"] type Token = crate::Token;
+        #[namespace = "library"] #[cxx_name = "Boxed"]
+        #[cxx_template] type Wrapper<T>;
+        #[cxx_instance(Wrapper<Local>)] type Instance;
+
+        #[cxx_return(via = demo::Encode<Instance, Alias, CxxVector<CxxOptional<CxxString>>>)]
+        fn encode() -> Result<i32>;
+    "#;
+    let generated = generate_items(items).unwrap();
+    let cc = str::from_utf8(&generated.implementation)
+        .unwrap()
+        .replace("< ", "<");
+    let codec = "::demo::Encode<::library::Boxed<::domain::v1::Record>, ::other::Token, ::std::vector<::std::optional<::std::string>>>";
+    assert!(cc.contains(&format!("{codec}::lower(encode$())")));
+
+    // The implementation needs <optional>, but the ABI and all emitted
+    // operations must be identical to those with a plain codec alias.
+    assert!(cc.contains("#include <optional>"));
+    let legacy = generate_items(&items.replace(
+        "demo::Encode<Instance, Alias, CxxVector<CxxOptional<CxxString>>>",
+        "demo::Legacy",
+    ))
+    .unwrap();
+    assert_eq!(generated.header, legacy.header);
+    assert_eq!(
+        symbols(&cc).replace(codec, "::demo::Legacy"),
+        symbols(str::from_utf8(&legacy.implementation).unwrap()),
+    );
+}
+
+#[test]
+fn codec_via_nested_header() {
+    // The only built-in adapter here is an argument of a downstream codec.
+    let decl = "#[cxx_return(via = demo::Wrap<rust::codec::Identity<i32>>)] fn f() -> Result<i32>;";
+    for prefix in ["", r#"include!("rust/cxx_codec.h");"#] {
+        let generated = generate_items(&format!("{prefix} {decl}")).unwrap();
+        let cc = str::from_utf8(&generated.implementation).unwrap();
+        assert_eq!(cc.matches("#include \"rust/cxx_codec.h\"").count(), 1);
+    }
+}
+
+#[test]
+fn codec_via_legacy_paths() {
+    for (bridge, path) in [
+        (BRIDGE4, "demo::NodeCodec"),
+        (BRIDGE5, "demo::NodeCodec"),
+        (BRIDGE6, "demo::TransformFn"),
+        (BRIDGE7, "demo::OptCodec"),
+    ] {
+        let bare = bridge.replace(&format!("\"{path}\""), path);
+        assert_ne!(bare, bridge);
+        let quoted = generate_header_and_cc(bridge.parse().unwrap(), &Opt::default()).unwrap();
+        let unquoted = generate_header_and_cc(bare.parse().unwrap(), &Opt::default()).unwrap();
+        assert_eq!(quoted.header, unquoted.header);
+        assert_eq!(quoted.implementation, unquoted.implementation);
+    }
+
+    // An explicit native type still selects the overload. Only the converter
+    // changes when the old C++ alias is replaced by its template-id.
+    for bridge in [BRIDGE4, BRIDGE5] {
+        let src = bridge.replace(r#""demo::NodeCodec""#, "demo::Adapter<Node>");
+        let generated = generate_header_and_cc(src.parse().unwrap(), &Opt::default()).unwrap();
+        let cc = str::from_utf8(&generated.implementation)
+            .unwrap()
+            .replace("< ", "<");
+        assert!(cc.contains("::demo::Adapter<::demo::Node>::Native, ::demo::Handle<::demo::Node>"));
+    }
+}
+
+#[test]
+fn codec_via_scoped_storage_order() {
+    let generated = generate_items(
+        r"
+        type Key;
+        type Item;
+        #[cxx_arg(name = left, via = demo::View<Key>, scoped)]
+        #[cxx_arg(name = item, via = rust::codec::OptionalOwned<Item>)]
+        #[cxx_arg(name = right, via = demo::View<CxxString>, scoped)]
+        #[cxx_return(via = rust::codec::Identity<i32>)]
+        fn lookup(left: String, item: UniquePtr<Item>, right: String) -> Result<i32>;
+    ",
+    )
+    .unwrap();
+    let cc = str::from_utf8(&generated.implementation)
+        .unwrap()
+        .replace("< ", "<");
+    let mut rest = cc.as_str();
+    for step in [
+        "::rust::behavior::trycatch(",
+        "auto scoped$result = [&]()",
+        "arg$left(",
+        "arg$item(",
+        "arg$right(",
+        "::demo::View<::Key>::prepare(::std::move(arg$left))",
+        "::rust::codec::OptionalOwned<::Item>::lift(::std::move(arg$item))",
+        "::demo::View<::std::string>::prepare(::std::move(arg$right))",
+        "::demo::View<::Key>::view(storage$left)",
+        "::demo::View<::std::string>::view(storage$right)",
+        "::rust::codec::Identity<::std::int32_t>::lower(lookup$(",
+        "}();",
+        "::std::int32_t(::std::move(scoped$result));",
+    ] {
+        rest = rest
+            .split_once(step)
+            .unwrap_or_else(|| panic!("missing or out of order: {step}"))
+            .1;
+    }
+}
+
+#[test]
+fn codec_via_diagnostics_match_macro() {
+    for (source, snapshot) in [
+        (
+            include_str!("ui/codec_via_invalid.rs"),
+            include_str!("ui/codec_via_invalid.stderr"),
+        ),
+        (
+            include_str!("ui/codec_via_injection.rs"),
+            include_str!("ui/codec_via_injection.stderr"),
+        ),
+        (
+            include_str!("ui/codec_via_expansion.rs"),
+            include_str!("ui/codec_via_expansion.stderr"),
+        ),
+        (
+            include_str!("ui/codec_via_scoped_escape.rs"),
+            include_str!("ui/codec_via_scoped_escape.stderr"),
+        ),
+    ] {
+        let Err(errors) = generate_header_and_cc(source.parse().unwrap(), &Opt::default()) else {
+            panic!("accepted {source}");
+        };
+        let actual: Vec<_> = errors.into_iter().map(|e| e.to_string()).collect();
+        let expected: Vec<_> = snapshot
+            .lines()
+            .filter_map(|s| s.strip_prefix("error: "))
+            .collect();
+        assert_eq!(actual, expected, "{source}");
+    }
+}
+
+#[test]
+fn codec_via_expansion_limits() {
+    // D15 has depth 15. T11 expands to 4095 nodes. One more layer is legal
+    // for both, and the UI test checks the next layer in each direction.
+    let boundary = include_str!("ui/codec_via_expansion.rs")
+        .replace("demo::Outer<demo::Inner<D15>>", "demo::Inner<D15>")
+        .replace("demo::Outer<demo::Inner<T11>>", "demo::Inner<T11>");
+    generate_header_and_cc(boundary.parse().unwrap(), &Opt::default()).unwrap();
+
+    // Exercise the parser's own limits before resolving named instances.
+    let deep = format!("{}i32{}", "demo::Layer<".repeat(17), ">".repeat(17));
+    let wide = format!("demo::Many<{}>", "i32,".repeat(4096));
+    for (via, message) in [
+        (deep, "template instance is nested too deeply"),
+        (wide, "expanded template instance is too large"),
+    ] {
+        let decl = format!("#[cxx_return(via = {via})] fn f() -> Result<i32>;");
+        let Err(error) = generate_items(&decl) else {
+            panic!("expected {message}");
+        };
+        assert_eq!(error.to_string(), message);
+    }
+}
+
+#[test]
+fn codec_via_requires_closed_native_arguments() {
+    for (via, message) in [
+        ("demo::Empty<>", "expected a codec template argument"),
+        ("demo::Wrap<&i32>", "expected identifier"),
+        ("demo::Wrap<3>", "integer arguments require an array extent"),
+        (
+            "demo::Wrap<Unknown<i32>>",
+            "`Unknown` is not declared as a template",
+        ),
+        (
+            "demo::Wrap<demo::Inner<CxxVector<Alias>>>",
+            "codec template arguments cannot erase a borrowed lifetime",
+        ),
+    ] {
+        let decl = format!(
+            "type Alias = crate::Wrapper<&'static str>; #[cxx_return(via = {via})] fn f() -> Result<i32>;"
+        );
+        let Err(error) = generate_items(&decl) else {
+            panic!("accepted {via}");
+        };
+        assert!(error.to_string().contains(message), "{via}: {error}");
+    }
+}
+
 const BRIDGE_OPTIONAL: &str = r#"
     #[cxx::bridge(namespace = "demo")]
     mod ffi {

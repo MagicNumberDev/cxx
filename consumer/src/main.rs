@@ -11,6 +11,7 @@ mod manual;
 mod mixed;
 mod mutation;
 mod native_events;
+mod open_codec;
 mod optional;
 mod outcome;
 mod references;
@@ -133,6 +134,7 @@ fn main() {
     mixed::exercise();
     composition::exercise();
     container_codec::exercise();
+    open_codec::exercise();
     sequences::exercise();
     outcome::exercise();
     arc::exercise();

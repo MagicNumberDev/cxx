@@ -6,6 +6,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -255,6 +256,63 @@ const LivingOwner &scoped_pair(const LivingOwner &first, const LivingOwner &seco
 rust::String take_scoped_trace();
 void check_owner_moves();
 
+// This argument-only codec moves just the pointer. Even an immovable T
+// can be viewed at the address where the caller constructed it.
+template <typename T>
+struct ScopedOwner {
+  using Repr = std::unique_ptr<T>;
+  using Storage = Repr;
+  using Native = const T &;
+  static Storage prepare(Repr owner) {
+    if (!owner) {
+      throw std::invalid_argument("null scoped owner");
+    }
+    return owner;
+  }
+  static Native view(Storage &owner) noexcept { return *owner; }
+};
+
+// Exercise the same storage stack and failure injection as the non-template
+// bridge. This specialization moves the pointee into its final storage.
+template <>
+struct ScopedOwner<LivingOwner> {
+  using Repr = OwnerCodec::Repr;
+  using Storage = OwnerCodec::Storage;
+  using Native = OwnerCodec::Native;
+  static Storage prepare(Repr owner) {
+    return OwnerCodec::prepare(std::move(owner));
+  }
+  static Native view(Storage &storage) { return OwnerCodec::view(storage); }
+};
+
+// An ordinary argument-only adapter and a return-only projection. Neither
+// requires the reverse operation, even when used with multiple scoped inputs.
+template <typename C>
+struct Positive {
+  using Repr = typename C::Repr;
+  using Native = typename C::Native;
+  static Native lift(Repr input) {
+    Native value = C::lift(std::move(input));
+    if (value <= 0) {
+      throw std::invalid_argument("nonpositive key");
+    }
+    return value;
+  }
+};
+
+template <typename T>
+struct ReadId {
+  using Native = const T &;
+  using Repr = std::int32_t;
+  static Repr lower(Native node) {
+    const auto id = node.id();
+    if (id < 0) {
+      throw std::invalid_argument("negative node id");
+    }
+    return id;
+  }
+};
+
 struct FailingCounterCodec {
   using Native = std::int32_t;
   using Repr = std::uint32_t;
@@ -339,6 +397,10 @@ public:
 private:
   std::int32_t id_;
 };
+
+std::unique_ptr<StableNode> make_stable_node(std::int32_t id);
+const StableNode &select_stable(const MoveOnly &value, std::int32_t key,
+                                const Handle<Node> &handle, const StableNode &node);
 
 class OptionalStore {
 public:

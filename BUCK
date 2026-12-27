@@ -35,6 +35,7 @@ rust_binary(
     ]) + [
         "bridge/cmd/src/bridge",
         "bridge/cmd/src/syntax",
+        "include/cxx.h",
     ],
     edition = "2024",
     env = {
@@ -55,6 +56,8 @@ cxx_library(
     srcs = ["src/cxx.cc"],
     exported_headers = {
         "cxx.h": "include/cxx.h",
+        "cxx_codec.h": "include/cxx_codec.h",
+        "cxx_function.h": "include/cxx_function.h",
     },
     header_namespace = "rust",
     preferred_linkage = "static",
@@ -84,6 +87,7 @@ rust_library(
     srcs = glob([
         "bridge/build/src/**/*.rs",
         "bridge/src/builtin/*.h",
+        "include/*.h",
     ]) + [
         "bridge/build/src/bridge",
         "bridge/build/src/syntax",
@@ -112,6 +116,7 @@ rust_library(
     ]) + [
         "bridge/lib/src/bridge",
         "bridge/lib/src/syntax",
+        "include/cxx.h",
     ],
     edition = "2024",
     env = {

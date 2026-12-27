@@ -10,6 +10,8 @@ use crate::syntax::discriminant::{Discriminant, Limits};
 use crate::syntax::instantiate::{ImplKey, NamedImplKey};
 use crate::syntax::map::UnorderedMap as Map;
 use crate::syntax::namespace::Namespace;
+use crate::syntax::native::{Codec, CodecArg};
+use crate::syntax::native_type::NativeType;
 use crate::syntax::primitive::{self, PrimitiveKind};
 use crate::syntax::set::UnorderedSet;
 use crate::syntax::symbol::Symbol;
@@ -281,7 +283,7 @@ fn write_std_specializations(out: &mut OutFile, apis: &[Api]) {
 }
 
 fn pick_includes_and_builtins(out: &mut OutFile, apis: &[Api]) {
-    fn native_headers(out: &mut OutFile, ty: &crate::syntax::native_type::NativeType) {
+    fn native_headers(out: &mut OutFile, ty: &NativeType) {
         let path = ty.name.join("::");
         if let Some(header) = Kind::header(&path) {
             out.include.native_headers.insert(header);
@@ -316,6 +318,40 @@ fn pick_includes_and_builtins(out: &mut OutFile, apis: &[Api]) {
     for api in apis {
         if let Api::Include(include) = api {
             out.include.insert(include);
+        }
+    }
+
+    // Only the implementation mentions converters. The public header and
+    // third-party codecs must not acquire a dependency on C++17 adapters.
+    if !out.header {
+        fn codec_headers(out: &mut OutFile, codec: &Codec, resolved: &NativeType) -> bool {
+            let mut adapters = !codec.args.is_empty()
+                && matches!(codec.path.as_slice(), [rust, ns, _, ..] if rust == "rust" && ns == "codec");
+            // Preserve the argument's role even when a native type happens
+            // to have the same qualified name as a converter.
+            for (arg, ty) in codec.args.iter().zip(&resolved.args) {
+                match arg {
+                    CodecArg::Codec(child) => adapters |= codec_headers(out, child, ty),
+                    CodecArg::Native(_) => native_headers(out, ty),
+                }
+            }
+            adapters
+        }
+        let mut codec_header = false;
+        for (codec, resolved) in &out.types.codecs {
+            codec_header |= codec_headers(out, codec, resolved);
+        }
+        if codec_header
+            && !out
+                .include
+                .custom
+                .iter()
+                .any(|h| matches!(h.path.as_str(), "rust/cxx_codec.h" | "rust\\cxx_codec.h"))
+        {
+            out.include.insert(include::Include {
+                path: "rust/cxx_codec.h".to_owned(),
+                kind: crate::syntax::IncludeKind::Quoted,
+            });
         }
     }
 
@@ -1046,7 +1082,7 @@ fn write_cxx_function_shim<'a>(out: &mut OutFile<'a>, efn: &'a ExternFn) {
     writeln!(out, " {{");
     if let Some(native_return) = &efn.sig.native_return {
         out.include.type_traits = true;
-        let codec = native_return.codec.to_fully_qualified();
+        let codec = native_return.codec.to_fully_qualified(out.types);
         let repr = stringify_type(efn.ret.as_ref().unwrap(), out.types);
         if scoped {
             write_codec_destruction_check(out, &codec);
@@ -1091,7 +1127,7 @@ fn write_cxx_function_shim<'a>(out: &mut OutFile<'a>, efn: &'a ExternFn) {
             continue;
         };
         out.include.type_traits = true;
-        let codec = native_arg.codec.to_fully_qualified();
+        let codec = native_arg.codec.to_fully_qualified(out.types);
         let repr = stringify_type(&arg.ty, out.types);
         writeln!(
             out,
@@ -1141,7 +1177,11 @@ fn write_cxx_function_shim<'a>(out: &mut OutFile<'a>, efn: &'a ExternFn) {
         if let Some(native_type) = &native_return.native {
             write_named_type(out, native_type);
         } else {
-            write!(out, "{}::Native", native_return.codec.to_fully_qualified());
+            write!(
+                out,
+                "{}::Native",
+                native_return.codec.to_fully_qualified(out.types)
+            );
         }
         write!(out, " ");
     } else {
@@ -1163,7 +1203,11 @@ fn write_cxx_function_shim<'a>(out: &mut OutFile<'a>, efn: &'a ExternFn) {
             if let Some(native_type) = &native_arg.native {
                 write_named_type(out, native_type);
             } else {
-                write!(out, "{}::Native", native_arg.codec.to_fully_qualified());
+                write!(
+                    out,
+                    "{}::Native",
+                    native_arg.codec.to_fully_qualified(out.types)
+                );
             }
         } else {
             write_type(out, &arg.ty);
@@ -1241,7 +1285,11 @@ fn write_cxx_function_shim<'a>(out: &mut OutFile<'a>, efn: &'a ExternFn) {
         _ => {}
     }
     if let Some(native_return) = &efn.sig.native_return {
-        write!(out, "{}::lower(", native_return.codec.to_fully_qualified());
+        write!(
+            out,
+            "{}::lower(",
+            native_return.codec.to_fully_qualified(out.types)
+        );
     }
     match efn.receiver() {
         None => write!(out, "{}$(", efn.name.rust),
@@ -1271,7 +1319,7 @@ fn write_cxx_function_shim<'a>(out: &mut OutFile<'a>, efn: &'a ExternFn) {
                     // A value Codec::Native is moved; an lvalue reference
                     // Native is passed as an lvalue. Rvalue-reference Native
                     // is rejected by the static assertion above.
-                    let codec = native_arg.codec.to_fully_qualified();
+                    let codec = native_arg.codec.to_fully_qualified(out.types);
                     write!(
                         out,
                         "::std::forward<{}::Native>(native${})",
@@ -1394,7 +1442,7 @@ fn write_codec_arguments(out: &mut OutFile, efn: &ExternFn, scoped: bool, indent
             continue;
         };
         let name = &arg.name.cxx;
-        let codec = adapter.codec.to_fully_qualified();
+        let codec = adapter.codec.to_fully_qualified(out.types);
         let source = if arg_takeover_needed(&arg.ty, out.types) {
             format!("::std::move(arg${name})")
         } else {
@@ -1421,7 +1469,7 @@ fn write_codec_arguments(out: &mut OutFile, efn: &ExternFn, scoped: bool, indent
         for arg in &efn.args {
             if let Some(adapter) = native_arg_for(efn, arg).filter(|a| a.is_scoped_codec()) {
                 let name = &arg.name.cxx;
-                let codec = adapter.codec.to_fully_qualified();
+                let codec = adapter.codec.to_fully_qualified(out.types);
                 writeln!(
                     out,
                     "{indent}{codec}::Native native${name} = {codec}::view(storage${name});"
@@ -3058,4 +3106,138 @@ fn write_cxx_optional(out: &mut OutFile, key: &NamedImplKey) {
         "  return opt.has_value() ? ::std::addressof(*opt) : nullptr;",
     );
     writeln!(out, "}}");
+}
+
+#[cfg(test)]
+mod codec_tests {
+    use crate::bridge::{Opt, generate_from_string};
+
+    #[test]
+    fn equivalent_native_arguments_have_the_same_cpp_identity() {
+        let source = r#"#[cxx::bridge(namespace = "api")] mod ffi {
+            unsafe extern "C++" {
+                #[namespace = "model::v2"] #[cxx_name = "Row"] type Local;
+                #[namespace = "model"] #[cxx_name = "Handle"] #[cxx_template] type H<T>;
+                #[cxx_instance(H<Local>)] type Named;
+                #[namespace = "other"] #[cxx_name = "Value"] type Alias = crate::Value;
+                #[cxx_return(via = app::Decode<Named, Alias, CxxArray<CxxString, 3>>)]
+                fn read() -> Result<i32>;
+            }
+        }"#;
+        let inline = source.replace(
+            "Named, Alias, CxxArray<CxxString, 3>",
+            "H<Local>, Alias, CxxArray<CxxBasicString<c_char>, 0x3usize>",
+        );
+        let named = generate_from_string(source, &Opt::default()).unwrap();
+        let inline = generate_from_string(&inline, &Opt::default()).unwrap();
+        assert_eq!(named.header, inline.header);
+        assert_eq!(named.implementation, inline.implementation);
+        let cc = String::from_utf8(named.implementation).unwrap();
+        assert!(cc.contains("::app::Decode< ::model::Handle< ::model::v2::Row>, ::other::Value, ::std::array< ::std::string, 3>>::lower("));
+        assert!(!cc.contains("::lift("));
+        assert!(!cc.contains("cxx_codec.h"));
+    }
+
+    #[test]
+    fn codec_dependencies_are_private_to_the_active_shim() {
+        let source = r#"#[cxx::bridge] mod ffi {
+            unsafe extern "C++" {
+                #[cxx_arg(name = x, via = app::Wrap<rust::codec::Identity<i32>, CxxOptional<CxxList<i32>>>)]
+                fn put(x: i32) -> Result<()>;
+            }
+        }"#;
+        let opt = Opt::default();
+        let generated = generate_from_string(source, &opt).unwrap();
+        let header = String::from_utf8(generated.header).unwrap();
+        let cc = String::from_utf8(generated.implementation).unwrap();
+        let disabled = source.replace("#[cxx_arg", "#[cfg(any())] #[cxx_arg");
+        let disabled = generate_from_string(&disabled, &opt).unwrap();
+        let disabled = String::from_utf8(disabled.implementation).unwrap();
+        for include in [
+            r#"#include "rust/cxx_codec.h""#,
+            "#include <optional>",
+            "#include <list>",
+        ] {
+            assert_eq!(cc.matches(include).count(), 1, "{include}");
+            assert!(!header.contains(include));
+            assert!(!disabled.contains(include));
+        }
+        assert!(cc.contains("::lift(x)"));
+        assert!(!cc.contains("::lower("));
+    }
+
+    #[test]
+    fn only_converter_templates_request_the_adapter_header() {
+        for decl in [
+            r#"#[namespace = "rust"] #[cxx_name = "codec"] type Key;"#,
+            r#"#[namespace = "rust::codec"] type Key;"#,
+        ] {
+            let source = format!(
+                r#"#[cxx::bridge] mod ffi {{
+                unsafe extern "C++" {{
+                    {decl}
+                    #[namespace = "model"] #[cxx_template] type CxxOptional<T>;
+                    #[cxx_return(via = vendor::Wrap<Key, CxxOptional<i32>>)]
+                    fn read() -> Result<i32>;
+                }}
+            }}"#
+            );
+            let generated = generate_from_string(&source, &Opt::default()).unwrap();
+            let cc = String::from_utf8(generated.implementation).unwrap();
+            assert!(cc.contains("::model::CxxOptional< ::std::int32_t>"));
+            assert!(!cc.contains("#include <optional>"));
+            assert!(!cc.contains("cxx_codec.h"));
+        }
+    }
+
+    #[test]
+    fn legacy_paths_keep_their_attribute_grammar() {
+        let source = r#"#[cxx::bridge] mod ffi {
+            unsafe extern "C++" {
+                #[cxx_arg(name = x, via = vendor::In)]
+                #[cxx_return(via = "vendor::First")]
+                #[cxx_return(via = rust::codec::Last)]
+                fn apply(x: i32) -> Result<i32>;
+            }
+        }"#;
+        let opt = Opt::default();
+        let generated = generate_from_string(source, &opt).unwrap();
+        let cc = String::from_utf8(generated.implementation).unwrap();
+        assert!(cc.contains("::rust::codec::Last::lower("));
+        assert!(!cc.contains("::vendor::First"));
+        assert!(!cc.contains("cxx_codec.h"));
+        for name in ["In", "Last"] {
+            let comma = source.replace(&format!("{name})"), &format!("{name},)"));
+            assert!(generate_from_string(&comma, &opt).is_err());
+        }
+    }
+
+    #[test]
+    fn template_budget_counts_normalized_types() {
+        use crate::syntax::native_type::MAX_NODES;
+        let generate = |count, extra| {
+            let arrays = "CxxArray<CxxBasicString<c_char>, 1>,".repeat(count);
+            let source = format!(
+                r#"#[cxx::bridge] mod ffi {{
+                unsafe extern "C++" {{
+                    #[cxx_template] type Holder<T>;
+                    #[cxx_instance(Holder<CxxTuple<{arrays}{extra}>>)] type Wrapped;
+                    #[cxx_return(via = vendor::Wrap<CxxTuple<{arrays}{extra}>>)]
+                    fn load() -> Result<i32>;
+                }}
+            }}"#
+            );
+            generate_from_string(&source, &Opt::default())
+        };
+        // Root + tuple + two nodes per array, including the string element.
+        let count = (MAX_NODES - 2) / 2;
+        generate(count, "").unwrap();
+        let Err(err) = generate(count, "i32") else {
+            panic!("accepted a template beyond the expanded node limit");
+        };
+        assert!(
+            err.to_string()
+                .contains("expanded template instance is too large")
+        );
+    }
 }

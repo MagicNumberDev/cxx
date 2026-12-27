@@ -14,13 +14,44 @@ fn call_closure(closure: &Closure, n: i32) -> i32 {
     (closure.0)(n)
 }
 
-// Enter the same generated shim from inside its target. Both a normal
-// return and a failed lower must restore the outer pair of live owners.
+// The outer template call holds both views while the old bridge succeeds
+// and the template bridge fails in lower. Each must restore the outer pair.
 fn reenter_scoped_pair() -> bool {
-    use ffi::{make_owner, scoped_pair};
-    let call = |id| scoped_pair(make_owner(10), make_owner(id), make_owner(30));
-    call(20).is_ok_and(|p| p.as_ref().is_some_and(|owner| owner.id() == 20))
-        && call(-4).is_err_and(|err| err.what() == "lower failed")
+    use ffi::{legacy_scoped_pair, make_owner, scoped_pair};
+    legacy_scoped_pair(make_owner(10), make_owner(20), make_owner(30))
+        .is_ok_and(|p| p.as_ref().is_some_and(|owner| owner.id() == 20))
+        && scoped_pair(make_owner(10), make_owner(-4), make_owner(30))
+            .is_err_and(|err| err.what() == "lower failed")
+        && exercise_template_codecs()
+}
+
+// This runs inside each worker's reentrant call. The last, immovable node
+// must be released even if the first prepare or the intervening lift fails.
+fn exercise_template_codecs() -> bool {
+    use ffi::{make_instance_handle, make_move_only, make_stable_node, select_stable};
+    let live = ffi::stable_node_live();
+    for (value, key, id, expected) in [
+        (None, 0, 17, Err("null scoped owner")),
+        (Some(7), 0, 17, Err("nonpositive key")),
+        (Some(6), 7, 17, Err("key mismatch")),
+        (Some(7), 7, -1, Err("negative node id")),
+        (Some(7), 7, 17, Ok(17)),
+    ] {
+        let before = ffi::stable_node_constructions();
+        let result = select_stable(
+            value.map_or_else(cxx::UniquePtr::null, make_move_only),
+            key,
+            make_instance_handle(7),
+            make_stable_node(id),
+        );
+        if result.as_ref().copied().map_err(cxx::Exception::what) != expected
+            || ffi::stable_node_live() != live
+            || ffi::stable_node_constructions() != before + 1
+        {
+            return false;
+        }
+    }
+    true
 }
 
 #[cxx::bridge(namespace = "demo")]
@@ -58,6 +89,7 @@ pub mod ffi {
 
     unsafe extern "C++" {
         include!("demo/types.hpp");
+        include!("rust/cxx_codec.h");
 
         type Node;
 
@@ -176,14 +208,39 @@ pub mod ffi {
 
         // The C++ result borrows the second storage until lower copies it.
         // The unconverted third owner must survive a failure in either adapter.
-        #[cxx_return(via = "demo::OwnerCodec")]
-        #[cxx_arg(name = "second", via = "demo::OwnerCodec::CxxScoped", scoped)]
-        #[cxx_arg(name = "first", via = "demo::OwnerCodec::CxxScoped", scoped)]
+        #[cxx_return(via = demo::OwnerCodec)]
+        #[cxx_arg(name = second, via = demo::ScopedOwner<LivingOwner>, scoped)]
+        #[cxx_arg(name = first, via = demo::ScopedOwner<LivingOwner>, scoped)]
         fn scoped_pair(
             first: UniquePtr<LivingOwner>,
             second: UniquePtr<LivingOwner>,
             tail: UniquePtr<LivingOwner>,
         ) -> Result<UniquePtr<LivingOwner>>;
+
+        #[cxx_name = "scoped_pair"]
+        #[cxx_return(via = "demo::OwnerCodec")]
+        #[cxx_arg(name = "second", via = "demo::OwnerCodec::CxxScoped", scoped)]
+        #[cxx_arg(name = "first", via = "demo::OwnerCodec::CxxScoped", scoped)]
+        fn legacy_scoped_pair(
+            first: UniquePtr<LivingOwner>,
+            second: UniquePtr<LivingOwner>,
+            tail: UniquePtr<LivingOwner>,
+        ) -> Result<UniquePtr<LivingOwner>>;
+
+        // The native reference is copied to a scalar before the last owner dies.
+        fn make_stable_node(id: i32) -> UniquePtr<StableNode>;
+        #[cxx_arg(name = value, via = demo::ScopedOwner<MoveOnly>, scoped)]
+        #[cxx_arg(name = key, via = demo::Positive<rust::codec::Identity<i32>>)]
+        #[cxx_arg(name = handle, via = demo::ScopedOwner<NodeHandle>, scoped)]
+        #[cxx_arg(name = node, via = demo::ScopedOwner<StableNode>, scoped)]
+        #[cxx_return(via = demo::ReadId<StableNode>)]
+        fn select_stable(
+            value: UniquePtr<MoveOnly>,
+            key: i32,
+            handle: UniquePtr<NodeHandle>,
+            node: UniquePtr<StableNode>,
+        ) -> Result<i32>;
+
         fn take_scoped_trace() -> String;
         fn check_owner_moves() -> Result<()>;
 

@@ -1,0 +1,11 @@
+error: template instance is nested too deeply
+  --> tests/ui/codec_via_expansion.rs:37:34
+   |
+37 |         #[cxx_return(via = demo::Outer<demo::Inner<D15>>)]
+   |                                  ^^^^^
+
+error: expanded template instance is too large
+  --> tests/ui/codec_via_expansion.rs:40:41
+   |
+40 |         #[cxx_arg(name = x, via = demo::Outer<demo::Inner<T11>>)]
+   |                                         ^^^^^

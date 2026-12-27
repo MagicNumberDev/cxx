@@ -69,7 +69,11 @@ load("@rules_cc//cc:defs.bzl", "cc_library")
 cc_library(
     name = "cxx_cc",
     srcs = ["src/cxx.cc"],
-    hdrs = ["include/cxx.h"],
+    hdrs = [
+        "include/cxx.h",
+        "include/cxx_codec.h",
+        "include/cxx_function.h",
+    ],
     include_prefix = "rust",
     includes = ["include"],
     linkstatic = True,

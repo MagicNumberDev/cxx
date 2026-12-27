@@ -1,0 +1,11 @@
+error: unexpected token
+ --> tests/ui/codec_via_injection.rs:4:28
+  |
+4 |         #[cxx_return(via = "demo::Codec; using Extra = int;")]
+  |                            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: expected identifier
+ --> tests/ui/codec_via_injection.rs:7:47
+  |
+7 |         #[cxx_arg(name = x, via = demo::Codec<"int; using Extra = int;">)]
+  |                                               ^^^^^^^^^^^^^^^^^^^^^^^^^

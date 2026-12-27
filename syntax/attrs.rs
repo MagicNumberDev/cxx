@@ -211,7 +211,14 @@ pub(crate) fn parse(cx: &mut Errors, attrs: Vec<Attribute>, mut parser: Parser) 
             match NativeReturn::parse_attribute(&attr.meta) {
                 Ok(native_return) => {
                     if let Some(parser_native_return) = &mut parser.native_return {
-                        **parser_native_return = Some(native_return);
+                        // Legacy path-only attributes used the last declaration.
+                        if parser_native_return.as_ref().is_some_and(|prev| {
+                            !prev.codec.args.is_empty() || !native_return.codec.args.is_empty()
+                        }) {
+                            cx.error(attr, "duplicate #[cxx_return]");
+                        } else {
+                            **parser_native_return = Some(native_return);
+                        }
                         continue;
                     }
                 }

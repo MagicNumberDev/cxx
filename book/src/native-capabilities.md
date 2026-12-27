@@ -41,6 +41,13 @@ the last use of a Rust borrow. Exclude conflicting writes, reset, erasure,
 replacement and reallocation through all aliases, including during callbacks.
 Use an owned snapshot if storage may change before the borrow ends.
 
+Passing `UniquePtr<CxxOptional<T>>` directly moves a handle. Applying
+`UniqueValue<CxxOptional<T>>` moves the optional itself and requires a
+non-null owner. `OptionalOwned<T>` moves the element and uses a null
+`UniquePtr<T>` for absence. End all borrows before moving a value. For an
+immovable or pinned element, keep its storage in place and borrow it. See
+[Choosing an optional representation](extension-codecs.md#choosing-an-optional-representation).
+
 ## Writing and relocating elements
 
 For `T: VectorElement`, a pinned mutable vector provides `index_mut`, `iter_mut`
@@ -91,15 +98,15 @@ fn read(v: CxxRef<Inventory>) -> CxxRef<Inventory>;
 fn checked<'a>(v: CxxMut<'a, Inventory>, fail: bool) -> Result<CxxMut<'a, Inventory>>;
 ```
 
-For writable results, every matching input must permit writes. A read-only
+For a writable result, each matching input must permit writes. A read-only
 input or a nested borrow sharing the result lifetime blocks the conversion.
 Use separate lifetimes only when the implementation guarantees that the
 result comes from the writable source.
 
-A const method can expose **independently writable storage** of a distinct
-opaque C++ type. Inside `unsafe extern "C++"`, mark the method itself
-`unsafe fn`. In `consumer/include/demo/references.hpp`, the concrete `User`
-implementation of `Player` owns a stable `mutable Storage` subobject.
+The exception is a const method projecting **independently writable storage**.
+Receiver and target must be distinct opaque C++ types. Mark the method itself
+`unsafe fn` inside `unsafe extern "C++"`. In `consumer/include/demo/references.hpp`,
+`User` implements `Player` and owns a stable `mutable Storage` subobject.
 
 ```rust,ignore
 #[cxx_name = "getInventory"]
@@ -111,7 +118,8 @@ stays alive, writable and at a stable address for the receiver borrow. Check
 that every safe operation permits aliases, including two calls returning the
 same object. This exception cannot upgrade the receiver itself or a read-only
 free-function argument. If the contract fails, return `CxxRef` for reads or
-require a writable receiver for mutation.
+require a writable receiver for mutation. See the
+[bridge and call site](attributes.md#native-c-references).
 
 ## Borrowing across an inheritance hierarchy
 

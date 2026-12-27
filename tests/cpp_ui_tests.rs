@@ -1082,6 +1082,264 @@ fn scoped_codec_rejects_throwing_abi_transfers() {
     result.expect_error_containing("Scoped codec requires nonthrowing return transfer");
 }
 
+// Local and ItemHandle exist only on the Rust side. A codec argument must
+// resolve to model::Item or tests::Handle<model::Item>, respectively.
+fn template_codec_test(
+    declarations: &proc_macro2::TokenStream,
+    members: &str,
+) -> cpp_compile::Test {
+    let test = cpp_compile::Test::new(quote! {
+        #[cxx::bridge(namespace = "tests")]
+        mod ffi {
+            unsafe extern "C++" {
+                include!("include.h");
+                #[namespace = "model"]
+                #[cxx_name = "Item"]
+                type Local;
+                #[cxx_template]
+                type Handle<T>;
+                #[cxx_instance(Handle<Local>)]
+                type ItemHandle;
+                #declarations
+            }
+        }
+    });
+    test.write_file(
+        "include.h",
+        &format!(
+            indoc! {"
+                #pragma once
+                #include <cstdint>
+                #include <memory>
+                namespace model {{ struct Item {{}}; }}
+                namespace tests {{
+                template <typename T> struct Handle {{ std::shared_ptr<T> item; }};
+                template <typename T> struct Adapter {{
+                  {members}
+                }};
+                void take(Handle<model::Item>);
+                Handle<model::Item> make();
+                }} // namespace tests
+            "},
+            members = members,
+        ),
+    );
+    test
+}
+
+#[test]
+fn template_codec_checks_native_repr_and_direction() {
+    let arg = quote! {
+        #[cxx_arg(name = x, native = ItemHandle, via = tests::Adapter<Local>)]
+        fn take(x: SharedPtr<Local>) -> Result<()>;
+    };
+    let ret = quote! {
+        #[cxx_return(native = ItemHandle, via = tests::Adapter<Local>)]
+        fn make() -> Result<SharedPtr<Local>>;
+    };
+    // Keep the function signature correct when corrupting an alias so the
+    // diagnostic identifies that alias. Supply exactly one direction.
+    for (declaration, member, direction) in [
+        (
+            &arg,
+            "static Handle<T> lift(std::shared_ptr<T>);",
+            "argument",
+        ),
+        (
+            &ret,
+            "static std::shared_ptr<T> lower(Handle<T>);",
+            "return",
+        ),
+    ] {
+        let compile = |native: &str, repr: &str| {
+            template_codec_test(
+                declaration,
+                &format!("using Native = {native}; using Repr = {repr}; {member}"),
+            )
+            .compile()
+        };
+        compile("Handle<T>", "std::shared_ptr<T>").assert_success();
+        compile("T", "std::shared_ptr<T>").expect_error_containing(&format!(
+            "Codec::Native must be the native {direction} type"
+        ));
+        compile("Handle<T>", "T")
+            .expect_error_containing(&format!("Codec::Repr must be the bridge {direction} type"));
+    }
+    // Check both an absent method and a callable but inexact signature.
+    for (declaration, member, diagnostic) in [
+        (&arg, "static Repr lower(Native);", "lift"),
+        (&ret, "static Native lift(Repr);", "lower"),
+        (
+            &arg,
+            "static Native lift(const Repr &);",
+            "Codec::lift must be Native(Repr)",
+        ),
+        (
+            &ret,
+            "static Repr lower(const Native &);",
+            "Codec::lower must be Repr(Native)",
+        ),
+    ] {
+        template_codec_test(
+            declaration,
+            &format!("using Native = Handle<T>; using Repr = std::shared_ptr<T>; {member}"),
+        )
+        .compile()
+        .expect_error_containing(diagnostic);
+    }
+}
+
+#[test]
+fn template_codec_checks_scoped_storage_prepare_and_view() {
+    let scoped = quote! {
+        #[cxx_arg(name = x, native = ItemHandle, via = tests::Adapter<Local>, scoped)]
+        fn take(x: SharedPtr<Local>) -> Result<()>;
+    };
+    let valid = indoc! {"
+        using Native = Handle<T>;
+        using Repr = std::shared_ptr<T>;
+        using Storage = T;
+        static Storage prepare(Repr);
+        static Native view(Storage &);
+    "};
+    template_codec_test(&scoped, valid)
+        .compile()
+        .assert_success();
+    for (from, to, diagnostic) in [
+        (
+            "using Storage = T;",
+            "using Storage = T &;",
+            "Scoped codec Storage must be an object with nonthrowing destruction",
+        ),
+        (
+            "using Storage = T;",
+            "struct Storage { ~Storage() noexcept(false); };",
+            "Scoped codec Storage must be an object with nonthrowing destruction",
+        ),
+        (
+            "prepare(Repr)",
+            "prepare(const Repr &)",
+            "Scoped codec prepare must be Storage(Repr)",
+        ),
+        (
+            "view(Storage &)",
+            "view(const Storage &)",
+            "Scoped codec view must be Native(Storage &)",
+        ),
+    ] {
+        template_codec_test(&scoped, &valid.replace(from, to))
+            .compile()
+            .expect_error_containing(diagnostic);
+    }
+}
+
+// The nested native type stays entirely in C++. The other parameter
+// crosses by value, so its ordinary ABI checks must still be enforced.
+#[test]
+fn template_codec_keeps_trivial_repr_checks() {
+    let test = cpp_compile::Test::new(quote! {
+        #[cxx::bridge(namespace = "tests")]
+        mod ffi {
+            unsafe extern "C++" {
+                include!("include.h");
+                type Payload = crate::Payload;
+                #[cxx_arg(name = p, via = tests::Input<Payload, Payload>, scoped)]
+                #[cxx_arg(name = n, via = tests::Input<CxxVector<CxxOptional<CxxString>>, u32>, scoped)]
+                fn inspect(p: Payload, n: u32) -> Result<()>;
+            }
+        }
+    });
+    let header = indoc! {"
+        #pragma once
+        #include <cstdint>
+        #include <optional>
+        #include <string>
+        #include <vector>
+        namespace tests {
+        struct Payload { std::int32_t value; };
+        template <typename T, typename R> struct Input {
+          using Repr = R;
+          using Storage = T;
+          using Native = const T &;
+          static Storage prepare(Repr);
+          static Native view(Storage &);
+        };
+        void inspect(const Payload &, const std::vector<std::optional<std::string>> &);
+        } // namespace tests
+    "};
+    test.write_file("include.h", header);
+    test.compile_with_std("c++17").assert_success();
+    test.write_file("include.h", &header.replace("value;", "value; ~Payload();"));
+    test.compile_with_std("c++17")
+        .expect_error_containing("trivially relocatable and trivially destructible");
+}
+
+#[test]
+fn template_codec_mixes_scoped_and_legacy_cxx11() {
+    let test = cpp_compile::Test::new(quote! {
+        #[cxx::bridge(namespace = "tests")]
+        mod ffi {
+            unsafe extern "C++" {
+                include!("include.h");
+                type Fixed;
+                type Movable;
+                #[cxx_arg(name = x, via = tests::Borrow<Fixed>, scoped)]
+                #[cxx_arg(name = y, via = tests::CxxScoped<i32>)]
+                #[cxx_arg(name = z, via = tests::Borrow<Movable>, scoped)]
+                #[cxx_return(via = tests::Project<Fixed>)]
+                fn select_item(x: UniquePtr<Fixed>, y: i32, z: UniquePtr<Movable>) -> Result<i32>;
+            }
+        }
+    });
+    test.write_file(
+        "include.h",
+        indoc! {"
+            #pragma once
+            #include <cstdint>
+            #include <memory>
+            namespace tests {
+            struct Fixed {
+              explicit Fixed(int);
+              Fixed(const Fixed &) = delete;
+              Fixed(Fixed &&) = delete;
+            };
+            struct Movable {
+              explicit Movable(int);
+              Movable(const Movable &) = delete;
+              Movable(Movable &&) noexcept;
+            };
+            template <typename T> struct Borrow {
+              using Repr = std::unique_ptr<T>;
+              using Storage = Repr;
+              using Native = const T &;
+              static Storage prepare(Repr);
+              static Native view(Storage &);
+            };
+            template <typename T> struct CxxScoped {
+              using Repr = T;
+              using Native = T;
+              static Native lift(Repr);
+            };
+            template <typename T> struct Project {
+              using Native = const T &;
+              using Repr = std::int32_t;
+              static Repr lower(Native);
+            };
+            const Fixed &select_item(const Fixed &, std::int32_t, const Movable &);
+            } // namespace tests
+        "},
+    );
+    test.compile_with_std(if cfg!(target_env = "msvc") {
+        "c++14"
+    } else {
+        "c++11"
+    })
+    .assert_success();
+    test.compile_without_exceptions().expect_error_containing(
+        "#[cxx_return] and #[cxx_arg] require C++ exceptions to be enabled",
+    );
+}
+
 fn native_arg_ref_test(native: &str, parameter: &str) -> cpp_compile::Test {
     let test = cpp_compile::Test::new(quote! {
         #[cxx::bridge(namespace = "tests")]

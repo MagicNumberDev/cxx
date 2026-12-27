@@ -27,6 +27,19 @@ struct Entry {
   T item;
 };
 
+template <typename T>
+struct Handle {
+  std::shared_ptr<T> ptr;
+};
+
+template <typename T>
+struct HandleCodec {
+  using Native = Handle<T>;
+  using Repr = std::shared_ptr<T>;
+  static Native lift(Repr ptr) noexcept { return {std::move(ptr)}; }
+  static Repr lower(Native handle) noexcept { return std::move(handle.ptr); }
+};
+
 using Entries = std::vector<std::optional<Entry<Item>>>;
 using Numbers = std::vector<std::optional<std::int32_t>>;
 using Pointers = std::vector<std::shared_ptr<std::int32_t>>;
@@ -74,6 +87,24 @@ struct Store {
   }
 };
 inline std::unique_ptr<Store> store() { return std::make_unique<Store>(); }
+
+// Both projections keep the original Store alive through its control block.
+inline Handle<Entry<Item>> share_row(std::unique_ptr<Store> s) {
+  if (!s) {
+    return {};
+  }
+  std::shared_ptr<Store> owner(std::move(s));
+  auto &row = owner->rows.at(1).value();
+  return {std::shared_ptr<Entry<Item>>(owner, std::addressof(row))};
+}
+
+inline Handle<Item> share_item(Handle<Entry<Item>> row) noexcept {
+  if (!row.ptr) {
+    return {};
+  }
+  return {std::shared_ptr<Item>(row.ptr, std::addressof(row.ptr->item))};
+}
+
 inline const Entry<Item> &row_ref(const Store &s) { return *s.rows[1]; }
 inline Item &writable(Store &s) { return s.rows[1]->item; }
 inline const std::map<std::int32_t, std::int32_t> &weights(const Store &s) {

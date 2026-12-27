@@ -38,6 +38,7 @@ fn main() {
         "src/composition.rs",
         "src/collections.rs",
         "src/container_codec.rs",
+        "src/open_codec.rs",
         "src/mutation.rs",
         "src/window.rs",
         "src/text.rs",
@@ -49,6 +50,7 @@ fn main() {
         .include("owner/include")
         .file("src/demo.cc")
         .file("src/native_events.cc")
+        .file("src/open_codec.cc")
         .file("src/mutation.cc")
         .std(if cfg!(feature = "unicode20") {
             "c++20"
@@ -72,6 +74,7 @@ fn main() {
     println!("cargo:rerun-if-changed=include/demo/references.hpp");
     println!("cargo:rerun-if-changed=include/demo/collections.hpp");
     println!("cargo:rerun-if-changed=include/demo/container_codec.hpp");
+    println!("cargo:rerun-if-changed=include/demo/open_codec.hpp");
     println!("cargo:rerun-if-changed=include/demo/sequences.hpp");
     println!("cargo:rerun-if-changed=include/demo/outcome.hpp");
     println!("cargo:rerun-if-changed=include/demo/arc.hpp");

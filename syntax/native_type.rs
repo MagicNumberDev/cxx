@@ -39,19 +39,16 @@ impl NativeType {
             .map(ToString::to_string)
             .chain([pair.cxx.to_string()])
             .collect();
-        Self {
-            name,
-            reference: None,
-            args: Vec::new(),
-            extent: None,
-            depth: 0,
-            nodes: 1,
-        }
+        Self::qualified(name)
     }
 
     fn builtin(path: &str) -> Self {
+        Self::qualified(path.split("::").map(str::to_owned).collect())
+    }
+
+    pub(super) fn qualified(name: Vec<String>) -> Self {
         Self {
-            name: path.split("::").map(str::to_owned).collect(),
+            name,
             reference: None,
             args: Vec::new(),
             extent: None,

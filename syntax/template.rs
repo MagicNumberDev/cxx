@@ -13,8 +13,9 @@
 // name for it.
 
 use crate::syntax::atom::Atom;
-use crate::syntax::map::{Entry, UnorderedMap};
-use crate::syntax::native_type::{MAX_DEPTH, NativeType};
+use crate::syntax::map::{Entry, OrderedMap, UnorderedMap};
+use crate::syntax::native::{Codec, CodecArg};
+use crate::syntax::native_type::{MAX_DEPTH, MAX_NODES, NativeType};
 use crate::syntax::report::Errors;
 use crate::syntax::resolve::Resolution;
 use crate::syntax::set::UnorderedSet;
@@ -34,16 +35,18 @@ pub(crate) struct Template {
 }
 
 /// `Handle<Node, Other>` as written inside `#[cxx_instance(...)]`.
+#[derive(Eq, PartialEq, Hash)]
 pub(crate) struct TemplateInstance {
     pub template: Ident,
     pub args: Vec<TemplateArg>,
 }
 
+#[derive(Eq, PartialEq, Hash)]
 pub(crate) enum TemplateArg {
     /// `Node`: the name of a C++ type or of another instance declared in the
     /// same bridge.
     Named(Ident),
-    Extent(syn::LitInt),
+    Extent(usize),
     /// `Other<Node>`
     Instance(Box<TemplateInstance>),
 }
@@ -80,7 +83,8 @@ impl Parse for TemplateInstance {
         if !input.peek(Token![<]) {
             return Err(input.error("expected template arguments, like `Handle<Node>`"));
         }
-        let args = parse_args(input, 1)?;
+        let mut remaining = MAX_PARSE_ARGS;
+        let args = parse_args(input, 1, &mut remaining, parse_arg)?;
         Ok(TemplateInstance { template, args })
     }
 }
@@ -95,35 +99,71 @@ pub(crate) fn extent(lit: &syn::LitInt) -> Result<usize> {
     lit.base10_parse()
 }
 
+// Bound allocation before resolution without tightening NativeType::push's
+// normalized node budget. Each native node can account for one extra argument:
+// an array extent or the code unit of a canonicalized basic_string.
+pub(super) const MAX_PARSE_ARGS: usize = 2 * MAX_NODES - 1;
+
 // Parses `<Arg, Arg, ...>` up to and including its closing `>`. Unlike a
 // delimited group, this leaves the enclosing stream to continue afterwards, so
 // the arguments are read one at a time.
-fn parse_args(input: ParseStream, depth: u32) -> Result<Vec<TemplateArg>> {
+pub(super) fn parse_args<T>(
+    input: ParseStream,
+    depth: u32,
+    remaining: &mut usize,
+    parse: impl Fn(ParseStream, u32, &mut usize) -> Result<T>,
+) -> Result<Vec<T>> {
     if depth > MAX_DEPTH {
         return Err(input.error("template instance is nested too deeply"));
     }
     input.parse::<Token![<]>()?;
     let mut args = Vec::new();
     while !input.peek(Token![>]) {
-        if input.peek(syn::LitInt) {
-            args.push(TemplateArg::Extent(input.parse()?));
-        } else {
-            let name: Ident = input.parse()?;
-            args.push(if input.peek(Token![<]) {
-                TemplateArg::Instance(Box::new(TemplateInstance {
-                    template: name,
-                    args: parse_args(input, depth + 1)?,
-                }))
-            } else {
-                TemplateArg::Named(name)
-            });
+        if *remaining == 0 {
+            return Err(input.error("expanded template instance is too large"));
         }
+        *remaining -= 1;
+        args.push(parse(input, depth + 1, remaining)?);
         if !input.peek(Token![>]) {
             input.parse::<Token![,]>()?;
         }
     }
     input.parse::<Token![>]>()?;
     Ok(args)
+}
+
+pub(super) fn parse_arg(
+    input: ParseStream,
+    depth: u32,
+    remaining: &mut usize,
+) -> Result<TemplateArg> {
+    if input.peek(syn::LitInt) {
+        return Ok(TemplateArg::Extent(extent(&input.parse()?)?));
+    }
+    let name: Ident = input.parse()?;
+    if input.peek(Token![<]) {
+        Ok(TemplateArg::Instance(Box::new(TemplateInstance {
+            template: name,
+            args: parse_args(input, depth, remaining, parse_arg)?,
+        })))
+    } else {
+        Ok(TemplateArg::Named(name))
+    }
+}
+
+// The macro cannot evaluate target or feature predicates. Only discard a
+// converter if the function is disabled for every value of those predicates.
+fn cfg_is_known(expr: &crate::syntax::cfg::CfgExpr, value: bool) -> bool {
+    use crate::syntax::cfg::CfgExpr;
+    match expr {
+        CfgExpr::Unconditional => value,
+        CfgExpr::Eq(..) => false,
+        CfgExpr::Not(inner) => cfg_is_known(inner, !value),
+        CfgExpr::All(parts) if value => parts.iter().all(|e| cfg_is_known(e, true)),
+        CfgExpr::All(parts) => parts.iter().any(|e| cfg_is_known(e, false)),
+        CfgExpr::Any(parts) if value => parts.iter().any(|e| cfg_is_known(e, true)),
+        CfgExpr::Any(parts) => parts.iter().all(|e| cfg_is_known(e, false)),
+    }
 }
 
 /// Resolves every `#[cxx_instance(...)]` declaration to the instance it names.
@@ -138,6 +178,7 @@ pub(crate) fn resolve_instances<'a>(
     templates: &UnorderedMap<&'a Ident, &'a ExternType>,
     resolutions: &UnorderedMap<&'a Ident, Resolution<'a>>,
     rust: &UnorderedSet<&'a Ident>,
+    codecs: &mut OrderedMap<&'a Codec, NativeType>,
 ) -> (Vec<NativeType>, UnorderedMap<&'a Ident, usize>) {
     let decls: Vec<Declaration<'a>> = apis
         .iter()
@@ -176,6 +217,25 @@ pub(crate) fn resolve_instances<'a>(
     }
     for decl in &decls {
         resolver.declare(decl.name, 1);
+    }
+
+    // A converter has no Rust name, operation set or ABI identity of its
+    // own. Resolve it only after all named instances, including aliases.
+    for api in apis {
+        if let Api::CxxFunction(efn) | Api::RustFunction(efn) = api {
+            let ret = efn.native_return.iter().map(|ret| &ret.codec);
+            let args = efn.native_args.iter().map(|arg| &arg.codec);
+            for codec in ret.chain(args) {
+                if !codec.args.is_empty() && cfg_is_known(&efn.cfg, false) {
+                    continue;
+                }
+                if !codecs.contains_key(codec)
+                    && let Ok(node) = resolver.codec(codec, 1)
+                {
+                    codecs.insert(codec, node);
+                }
+            }
+        }
     }
 
     (resolver.instances, resolver.index)
@@ -248,6 +308,19 @@ impl<'a, 'cx> Resolver<'a, 'cx> {
         Some(index)
     }
 
+    fn codec(&mut self, codec: &'a Codec, depth: u32) -> Resolved<NativeType> {
+        let mut node = NativeType::qualified(codec.path.iter().map(ToString::to_string).collect());
+        for arg in &codec.args {
+            let child = match arg {
+                CodecArg::Codec(nested) => self.codec(nested, depth + 1)?,
+                CodecArg::Native(native) => self.argument(native, depth, codec.ident())?,
+            };
+            node.push(child)
+                .map_err(|msg| self.cx.error(codec.ident(), msg))?;
+        }
+        Ok(node)
+    }
+
     fn instance(&mut self, ast: &'a TemplateInstance, depth: u32) -> Resolved<NativeType> {
         if depth > MAX_DEPTH {
             self.cx
@@ -263,6 +336,14 @@ impl<'a, 'cx> Resolver<'a, 'cx> {
         } else if depth > 1
             && let Some(node) = NativeType::constructor(&ast.template)
         {
+            if self.resolutions.contains_key(&ast.template) {
+                let name = &ast.template;
+                self.cx.error(
+                    name,
+                    format!("{name}<T> conflicts with a declared type named {name}"),
+                );
+                return Err(());
+            }
             let arity = crate::syntax::application::Kind::parse(&ast.template, ast.args.len())
                 .map_or(1, |(_, arity)| arity);
             (node, arity)
@@ -303,10 +384,10 @@ impl<'a, 'cx> Resolver<'a, 'cx> {
                         .error(&ast.template, "expected a literal array extent");
                     return Err(());
                 };
-                node.extent = Some(extent(n).map_err(|err| self.cx.push(err))?);
+                node.extent = Some(*n);
                 continue;
             }
-            let child = self.argument(arg, depth)?;
+            let child = self.argument(arg, depth, &ast.template)?;
             node.push(child)
                 .map_err(|msg| self.cx.error(&ast.template, msg))?;
         }
@@ -331,11 +412,16 @@ impl<'a, 'cx> Resolver<'a, 'cx> {
         Ok(node)
     }
 
-    fn argument(&mut self, arg: &'a TemplateArg, depth: u32) -> Resolved<NativeType> {
+    fn argument(
+        &mut self,
+        arg: &'a TemplateArg,
+        depth: u32,
+        parent: &Ident,
+    ) -> Resolved<NativeType> {
         match arg {
-            TemplateArg::Extent(n) => {
+            TemplateArg::Extent(_) => {
                 self.cx
-                    .error(n, "integer arguments require an array extent");
+                    .error(parent, "integer arguments require an array extent");
                 Err(())
             }
             TemplateArg::Instance(ast) => self.instance(ast, depth + 1),

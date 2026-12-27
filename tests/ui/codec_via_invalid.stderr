@@ -1,0 +1,17 @@
+error: unsupported type: Missing
+ --> tests/ui/codec_via_invalid.rs:7:62
+  |
+7 |         #[cxx_return(via = demo::Outer<demo::Inner<CxxVector<Missing>>>)]
+  |                                                              ^^^^^^^
+
+error: template `Pair` takes 2 type arguments but 1 were supplied
+  --> tests/ui/codec_via_invalid.rs:10:48
+   |
+10 |         #[cxx_arg(name = x, via = demo::Encode<Pair<i32>>)]
+   |                                                ^^^^
+
+error: template arguments cannot erase string view lifetimes
+  --> tests/ui/codec_via_invalid.rs:13:50
+   |
+13 |         #[cxx_return(via = rust::codec::Identity<CxxStringView>)]
+   |                                                  ^^^^^^^^^^^^^

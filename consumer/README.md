@@ -11,10 +11,11 @@ consumer, including `/EHsc` on MSVC.
 cargo run --locked --manifest-path consumer/Cargo.toml --target-dir target/consumer
 ```
 
-See [Native access and C++ inheritance](../book/src/native-capabilities.md)
-for borrow sources, migration of `unsafe fn inventory` and operation reuse.
-[Codecs and callbacks](../book/src/extension-codecs.md) explains conversion
-failures and how to choose a callback lifetime.
+[Native access and C++ inheritance](../book/src/native-capabilities.md) covers
+borrow sources, `unsafe fn inventory` and operation reuse. See
+[Attributes](../book/src/attributes.md#cxx_return) for bridge declarations and
+[Codecs and callbacks](../book/src/extension-codecs.md) for the five built-in
+codecs, supported combinations and callback lifetimes.
 
 `cxx-build` exposes the optional headers alongside `rust/cxx.h`. Include
 `"rust/cxx_codec.h"` for [standard container codecs](include/demo/container_codec.hpp)
@@ -27,6 +28,7 @@ fails, check the include root and use headers from the same revision.
 | Path | What it shows |
 | --- | --- |
 | [src/references.rs](src/references.rs) | An independent writable projection from a const method, virtual dispatch and aliasing shared pointers. |
+| [src/open_codec.rs](src/open_codec.rs), [open_codec.hpp](include/demo/open_codec.hpp), [open_codec.cc](src/open_codec.cc) | User codecs, recursive `via`, optional ownership, allocation failure and cleanup. |
 | [src/container_codec.rs](src/container_codec.rs) | By-value `Vec<bool>`, optional vectors, `UniqueValue` and cleanup after conversion failures. |
 | [src/native_events.rs](src/native_events.rs), [src/native_events.cc](src/native_events.cc) | Borrowed and retained Rust closures and explicit copying of native functions. |
 | [src/manual.rs](src/manual.rs) | A handwritten template alias, `unique_ptr` handles and a `Box<Transform>` callback. |
@@ -52,12 +54,39 @@ with `#[cxx_instance(optional<StableNode>)]`. `get_node` borrows the original
 immovable element from `OptionalStore`. Reset requires exclusive access after
 the borrow ends. The by-value examples use a codec instead.
 
+Start with `open_codec::exercise()` in [main.rs](src/main.rs). The
+[bridge](src/open_codec.rs) uses `Item` for `open_codec::model::Parcel`.
+`pack` takes a nullable element owner and returns an owner of the optional.
+
+```rust,ignore
+#[cxx_arg(name = "item", via = rust::codec::OptionalOwned<Item>)]
+#[cxx_return(via = rust::codec::UniqueValue<CxxOptional<Item>>)]
+fn pack(item: UniquePtr<Item>) -> Result<UniquePtr<CxxOptional<Item>>>;
+```
+
+`pack(UniquePtr::null())` produces an owned empty optional. Passing null to
+`unpack` fails before the call. `nested` distinguishes outer absence from a
+present empty optional. `exercise_owned` checks that absence allocates nothing
+and a failed allocation returns `Err`. Obtain a new input before retrying.
+
+In [open_codec.hpp](include/demo/open_codec.hpp), `Checked` works alone and
+inside `Vector`. `Wrap` delegates to built-in codecs. `flags` uses only
+`Decode<u16>` for input and `Encode<u8>` for output through both `Optional`
+and `Vector`. `Share` transfers shared handles to an immovable key or a
+string. In
+[reuse.rs](src/reuse.rs), `share_item` uses [HandleCodec](owner/include/composition.hpp)
+with two types imported from the provider crate. Qualify nested codec paths
+and use local bridge names for native arguments.
+
 For a borrowed conversion, follow `exercise_scoped_codecs` in [main.rs](src/main.rs)
 through `scoped_pair` to [the C++ implementation](src/demo.cc). Add `scoped`
 after `via` for each argument that needs temporary storage. Even a codec named
 `CxxScoped` uses `lift` without the flag. The example checks cleanup after
 failures in `prepare`, `view`, the target and `lower`. `exercise_scoped_threads`
-runs independent calls on several threads, including nested calls.
+runs independent calls on several threads, including nested calls. In
+[templates.rs](src/templates.rs), `select_stable` mixes `ScopedOwner<T>` with
+an ordinary argument codec. `ReadId` copies the ID while the owner is live.
+The target must never retain a view or use it asynchronously.
 
 For a nested value, follow `exercise_nested` in [container_codec.rs](src/container_codec.rs)
 to `NestedValue` in [container_codec.hpp](include/demo/container_codec.hpp).
@@ -162,7 +191,7 @@ and `cargo tree -i cxx` show duplicate or conflicting sources, and the
 the runtime.
 
 On upgrade, update the macro, runtime, build helper, generator, CLI and
-`rust/cxx.h` together. Regenerate all bridge headers and implementations,
+`rust/cxx.h` together with any optional headers you use. Regenerate all bridges,
 then rebuild the Rust and C++ artifacts from scratch, including any cached
 native libraries containing bridge code.
 

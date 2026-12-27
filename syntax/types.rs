@@ -3,6 +3,7 @@ use crate::syntax::cfg::ComputedCfg;
 use crate::syntax::improper::ImproperCtype;
 use crate::syntax::instantiate::ImplKey;
 use crate::syntax::map::{OrderedMap, UnorderedMap};
+use crate::syntax::native::Codec;
 use crate::syntax::native_type::NativeType;
 use crate::syntax::query::TypeQuery;
 use crate::syntax::report::Errors;
@@ -39,6 +40,8 @@ pub(crate) struct Types<'a> {
     pub toposorted_structs: Vec<&'a Struct>,
     /// `#[cxx_template]` declarations by the Rust name of the template.
     pub templates: UnorderedMap<&'a Ident, &'a ExternType>,
+    /// C++-only conversions never participate in bridge operation collection.
+    pub codecs: OrderedMap<&'a Codec, NativeType>,
     /// Resolved `#[cxx_instance(...)]` template expressions.
     pub instances: Vec<NativeType>,
     /// Index into `instances` for each `#[cxx_instance(...)]` declaration, by
@@ -305,8 +308,9 @@ impl<'a> Types<'a> {
             }
         }
 
+        let mut codecs = OrderedMap::new();
         let (instances, instance_index) =
-            template::resolve_instances(cx, apis, &templates, &resolutions, &rust);
+            template::resolve_instances(cx, apis, &templates, &resolutions, &rust, &mut codecs);
         let type_names = TypeNames {
             resolutions: &resolutions,
             instances: &instances,
@@ -416,6 +420,7 @@ impl<'a> Types<'a> {
             struct_improper_ctypes,
             toposorted_structs,
             templates,
+            codecs,
             instances,
             instance_index,
         };

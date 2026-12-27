@@ -1,0 +1,11 @@
+error: a scoped codec cannot return a borrow, view or native reference
+  --> tests/ui/codec_via_scoped_escape.rs:15:69
+   |
+15 |         unsafe fn leak<'a>(value: String, other: &'a Key) -> Result<Batch<'a>>;
+   |                                                                     ^^^^^^^^^
+
+error: #[cxx_return] requires an owning or by-value return type such as SharedPtr or UniquePtr, not Vec
+  --> tests/ui/codec_via_scoped_escape.rs:19:63
+   |
+19 |         fn lower<'a>(other: &'a Key, value: String) -> Result<Vec<View<'a>>>;
+   |                                                               ^^^^^^^^^^^^^

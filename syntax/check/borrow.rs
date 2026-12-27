@@ -20,14 +20,16 @@ pub(super) struct Borrows {
 
 impl Borrows {
     pub fn of(types: &Types, ty: &Type) -> Self {
-        let mut scan = Scan {
-            types,
-            facts: Self::default(),
-            bindings: Vec::new(),
-            visited: UnorderedSet::new(),
-        };
+        let mut scan = Scan::new(types);
         scan.visit_type(ty);
         scan.facts
+    }
+
+    pub fn in_template_argument(types: &Types, id: &Ident) -> bool {
+        let mut scan = Scan::new(types);
+        scan.template_argument = true;
+        scan.named(id, Vec::new());
+        scan.facts.any()
     }
 
     pub fn any(&self) -> bool {
@@ -44,12 +46,23 @@ impl Borrows {
 struct Scan<'a> {
     types: &'a Types<'a>,
     facts: Borrows,
+    template_argument: bool,
     bindings: Vec<(Lifetime, Option<Lifetime>)>,
     // A declaration may occur more than once with different lifetime arguments.
     visited: UnorderedSet<(Ident, Vec<Option<Lifetime>>)>,
 }
 
-impl Scan<'_> {
+impl<'a> Scan<'a> {
+    fn new(types: &'a Types<'a>) -> Self {
+        Self {
+            types,
+            facts: Borrows::default(),
+            template_argument: false,
+            bindings: Vec::new(),
+            visited: UnorderedSet::new(),
+        }
+    }
+
     fn resolve(&self, lt: &Lifetime) -> Option<Lifetime> {
         self.bindings
             .iter()
@@ -120,6 +133,9 @@ impl Scan<'_> {
                             match arg {
                                 GenericArgument::Lifetime(lt) => args.push(self.resolve(lt)),
                                 GenericArgument::Type(inner) => self.alias(inner),
+                                // A const argument carries no lifetime in a native
+                                // specialization. Keep ABI ownership checks conservative.
+                                GenericArgument::Const(_) if self.template_argument => {}
                                 _ => self.record(None),
                             }
                         }

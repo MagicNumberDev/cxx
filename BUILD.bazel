@@ -46,7 +46,11 @@ rust_binary(
 
 cc_library(
     name = "core",
-    hdrs = ["include/cxx.h"],
+    hdrs = [
+        "include/cxx.h",
+        "include/cxx_codec.h",
+        "include/cxx_function.h",
+    ],
     include_prefix = "rust",
     strip_include_prefix = "include",
     visibility = ["//visibility:public"],

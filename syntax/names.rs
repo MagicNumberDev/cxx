@@ -22,6 +22,7 @@ impl Pair {
         Symbol::from_idents(segments)
     }
 
+    #[cfg(not(proc_macro))]
     pub(crate) fn to_fully_qualified(&self) -> String {
         let mut fully_qualified = String::new();
         for segment in &self.namespace {

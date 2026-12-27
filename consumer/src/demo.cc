@@ -495,10 +495,11 @@ SliceReport safe_vec_observe(rust::Vec<std::uint8_t> value) {
 }
 
 namespace {
-std::size_t stable_constructions = 0;
-std::size_t stable_copies = 0;
-std::size_t stable_moves = 0;
-std::size_t stable_live = 0;
+// The reentrant codec exercise constructs its own nodes on each worker.
+thread_local std::size_t stable_constructions = 0;
+thread_local std::size_t stable_copies = 0;
+thread_local std::size_t stable_moves = 0;
+thread_local std::size_t stable_live = 0;
 } // namespace
 
 StableNode::StableNode(std::int32_t id) : id_(id) {
@@ -512,6 +513,18 @@ std::size_t StableNode::constructions() { return stable_constructions; }
 std::size_t StableNode::copies() { return stable_copies; }
 std::size_t StableNode::moves() { return stable_moves; }
 std::size_t StableNode::live() { return stable_live; }
+
+std::unique_ptr<StableNode> make_stable_node(std::int32_t id) {
+  return std::make_unique<StableNode>(id);
+}
+
+const StableNode &select_stable(const MoveOnly &value, std::int32_t key,
+                                const Handle<Node> &handle, const StableNode &node) {
+  if (key != value.value() || static_cast<std::size_t>(key) != handle.get().id()) {
+    throw std::invalid_argument("key mismatch");
+  }
+  return node; // ReadId must run before the unique_ptr releases this node.
+}
 
 std::unique_ptr<OptionalStore> make_optional_store(bool present,
                                                    std::int32_t id) {

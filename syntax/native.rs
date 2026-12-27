@@ -14,39 +14,38 @@
 // instead of lift. Neither the Rust side nor the ABI gets to see the native
 // type; only the C++ side of the bridge does.
 
-use crate::syntax::namespace::Namespace;
+use crate::syntax::NamedType;
 use crate::syntax::qualified::QualifiedName;
-use crate::syntax::{ForeignName, NamedType, Pair};
+use crate::syntax::template::{self, TemplateArg};
 use proc_macro2::Ident;
-use std::hash::{Hash, Hasher};
 use syn::parse::{Parse, ParseStream, Result};
 use syn::{Error, LitStr, Meta, Token};
 
+// Only qualified paths name codecs. Native arguments are bridge names and
+// use exactly the grammar and resolver of a named template instance.
+#[derive(Eq, PartialEq, Hash)]
+pub(crate) struct Codec {
+    pub path: Vec<Ident>,
+    pub args: Vec<CodecArg>,
+}
+
+#[derive(Eq, PartialEq, Hash)]
+pub(crate) enum CodecArg {
+    Codec(Codec),
+    Native(TemplateArg),
+}
+
+#[derive(Eq, PartialEq, Hash)]
 pub(crate) struct NativeReturn {
     /// The type that the C++ function returns, by its name in the bridge.
     /// Absent when the native type is only named by `Codec::Native`.
     pub native: Option<NamedType>,
     /// The codec that turns that value into the bridge's return type, by its
     /// C++ name. It provides `Native`, `Repr` and `static Repr lower(Native)`.
-    pub codec: Pair,
+    pub codec: Codec,
 }
 
-impl PartialEq for NativeReturn {
-    fn eq(&self, other: &Self) -> bool {
-        self.native == other.native
-            && self.codec.to_fully_qualified() == other.codec.to_fully_qualified()
-    }
-}
-
-impl Eq for NativeReturn {}
-
-impl Hash for NativeReturn {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.native.hash(state);
-        self.codec.to_fully_qualified().hash(state);
-    }
-}
-
+#[derive(Eq, PartialEq, Hash)]
 pub(crate) struct NativeArg {
     /// The Rust name of the argument being converted.
     pub name: Ident,
@@ -55,28 +54,8 @@ pub(crate) struct NativeArg {
     pub native: Option<NamedType>,
     /// The codec that turns the bridge argument into that type, by its C++
     /// name. Ordinary codecs provide `lift`; scoped ones use `prepare` and `view`.
-    pub codec: Pair,
+    pub codec: Codec,
     scoped: bool,
-}
-
-impl PartialEq for NativeArg {
-    fn eq(&self, other: &Self) -> bool {
-        self.name == other.name
-            && self.scoped == other.scoped
-            && self.native == other.native
-            && self.codec.to_fully_qualified() == other.codec.to_fully_qualified()
-    }
-}
-
-impl Eq for NativeArg {}
-
-impl Hash for NativeArg {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.name.hash(state);
-        self.scoped.hash(state);
-        self.native.hash(state);
-        self.codec.to_fully_qualified().hash(state);
-    }
 }
 
 mod kw {
@@ -112,10 +91,13 @@ impl Parse for NativeReturn {
         };
         input.parse::<kw::via>()?;
         input.parse::<Token![=]>()?;
-        let codec = parse_codec(input)?;
+        let codec: Codec = input.parse()?;
         if input.peek(Token![,]) && input.peek2(kw::scoped) {
             input.parse::<Token![,]>()?;
             return Err(input.error("`scoped` is only supported on #[cxx_arg]"));
+        }
+        if !codec.args.is_empty() {
+            input.parse::<Option<Token![,]>>()?;
         }
         Ok(NativeReturn { native, codec })
     }
@@ -172,9 +154,10 @@ impl Parse for NativeArg {
         };
         input.parse::<kw::via>()?;
         input.parse::<Token![=]>()?;
-        let codec = parse_codec(input)?;
-        let scoped = if input.peek(Token![,]) {
-            input.parse::<Token![,]>()?;
+        let codec: Codec = input.parse()?;
+        let scoped = if input.parse::<Option<Token![,]>>()?.is_some()
+            && (codec.args.is_empty() || !input.is_empty())
+        {
             input.parse::<kw::scoped>()?;
             if input.peek(Token![=]) {
                 return Err(input.error("`scoped` is a flag and takes no value"));
@@ -198,25 +181,61 @@ impl Parse for NativeArg {
     }
 }
 
-// Only a name is taken, so that no C++ beyond the call of `lower` or `lift`
-// can be smuggled in through the attribute.
-fn parse_codec(input: ParseStream) -> Result<Pair> {
-    let path = QualifiedName::parse_quoted_or_unquoted(input)?;
-    let (codec, namespace) = path
-        .segments
-        .split_last()
-        .ok_or_else(|| input.error("expected the name of a codec, like \"demo::NodeCodec\""))?;
-    if namespace.is_empty() {
-        return Err(Error::new_spanned(
-            codec,
-            "expected a qualified codec name, like \"demo::NodeCodec\"",
-        ));
+impl Parse for Codec {
+    fn parse(input: ParseStream) -> Result<Self> {
+        // Quoted names retain the old, path-only grammar. Never interpolate
+        // literal contents or arbitrary Rust expressions into the shim.
+        let quoted = input.peek(LitStr);
+        let path = QualifiedName::parse_quoted_or_unquoted(input)?;
+        let mut remaining = template::MAX_PARSE_ARGS;
+        Self::parse_path(input, path, quoted, 1, &mut remaining)
     }
-    let namespace = Namespace::from_iter(namespace);
-    let cxx = ForeignName::parse(&codec.to_string(), codec.span())?;
-    Ok(Pair {
-        namespace,
-        cxx,
-        rust: codec.clone(),
-    })
+}
+
+impl Codec {
+    pub fn ident(&self) -> &Ident {
+        self.path.last().unwrap()
+    }
+
+    #[cfg(not(proc_macro))]
+    pub fn to_fully_qualified(&self, types: &crate::syntax::Types) -> String {
+        types.codecs.get(self).unwrap().to_fully_qualified()
+    }
+
+    fn parse_path(
+        input: ParseStream,
+        path: QualifiedName,
+        quoted: bool,
+        depth: u32,
+        remaining: &mut usize,
+    ) -> Result<Self> {
+        let path = path.segments;
+        let Some(name) = path.last() else {
+            return Err(input.error(r#"expected the name of a codec, like "demo::NodeCodec""#));
+        };
+        if path.len() < 2 {
+            return Err(Error::new_spanned(
+                name,
+                r#"expected a qualified codec name, like "demo::NodeCodec""#,
+            ));
+        }
+        let mut args = Vec::new();
+        if !quoted && input.peek(Token![<]) {
+            args = template::parse_args(input, depth, remaining, |input, depth, remaining| {
+                if input.peek(Token![::]) || input.peek2(Token![::]) {
+                    let path = QualifiedName::parse_unquoted(input)?;
+                    Self::parse_path(input, path, false, depth, remaining).map(CodecArg::Codec)
+                } else {
+                    template::parse_arg(input, depth, remaining).map(CodecArg::Native)
+                }
+            })?;
+            if args.is_empty() {
+                return Err(Error::new_spanned(
+                    name,
+                    "expected a codec template argument",
+                ));
+            }
+        }
+        Ok(Codec { path, args })
+    }
 }

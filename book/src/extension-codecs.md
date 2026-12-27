@@ -1,150 +1,279 @@
 # Codecs and callbacks
 
-Use a codec when a C++ function takes or returns a different type from the
-one Rust passes across the bridge. For direct access to existing storage,
-see [Native access and C++ inheritance](native-capabilities.md).
+A codec converts between the exact C++ target type (`Native`) and the C++
+type of a supported bridge value (`Repr`). To borrow an object in place, see
+[Native access and C++ inheritance](native-capabilities.md).
 
 ## Converting an owned value
 
-Declare the binding in an `extern "C++"` block. Both `#[cxx_arg]` and
-`#[cxx_return]` require an outer [Result](binding/result.md) and C++ exceptions.
-Use `Result<()>` for `void`. In `consumer/src/templates.rs`, Rust passes a
-`SharedPtr<Node>` to a C++ function taking a `Handle<Node>` by value.
+Put the codec in a C++ header visible through `include!`. In an `extern "C++"`
+block, use `#[cxx_arg]` for an input and `#[cxx_return]` for the result.
+Both require C++ exceptions and an outer [Result](binding/result.md). Use
+`Result<()>` for a `void` target. User and built-in codecs follow the same
+compile-time protocol. No base class, registry or CXX changes are needed.
 
-```rust,ignore
-#[cxx_arg(name = "handle", native = NodeHandle, via = "demo::NodeArgCodec")]
-fn save_native_handle(handle: SharedPtr<Node>) -> Result<()>;
-```
+| Direction | Required static member | When it runs |
+| --- | --- | --- |
+| Rust to C++ | `static Native lift(Repr)` | Before calling the target |
+| C++ to Rust | `static Repr lower(Native)` | After the target returns |
+| Temporary input view | `static Storage prepare(Repr)` and `static Native view(Storage&)` | In two stages, selected by `scoped` |
 
-The codec declares `Repr` for the exact bridge representation and `Native`
-for the C++ signature. Provide `static Native lift(Repr)` for an argument and
-`static Repr lower(Native)` for a `#[cxx_return]` conversion. A value passed
-to `lift` can be destroyed before the target runs. Any references in its
-result must remain valid independently. `Native` cannot be an rvalue reference.
-
-* With `native = NodeHandle`, the bridge checks the named type against
-  `Native`. This form requires `UniquePtr`, `SharedPtr`, `Box` or `Vec` as
-  the outer representation.
-* With just `via`, the codec supplies `Native`. Other supported by-value
-  representations include scalars, `String`, owned shared structs and
-  `Option<T>`.
-
-Use an owned representation throughout. The bridge checks for borrows in
-fields, aliases and containers. Raw pointers and function pointers also fail
-this check. For a callback with captures, pass an owned context such as the
-`Box<Closure>` in `install_closure`. For borrowed data, use a direct binding
-or copy it into owned storage.
-
-## Keeping a view alive for one call
-
-Add `scoped` to each argument whose native value borrows temporary storage.
-In `consumer/src/templates.rs`, `demo::TextCodec` keeps a `std::string` alive
-while C++ reads a `TextView`. The codec copies the result into a Rust string.
-
-```rust,ignore
-#[cxx_arg(name = "text", via = "demo::TextCodec", scoped)]
-#[cxx_return(via = "demo::TextCodec")]
-fn scoped_text(text: String) -> Result<String>;
-```
-
-`scoped_text_kind` uses the unquoted spelling
-`#[cxx_arg(name = text, via = demo::TextCodec, scoped)]`. Only the trailing
-flag selects `prepare` and `view`. Even a name ending in `CxxScoped` selects
-`lift` without it. If the compiler reports a missing `lift` for a codec that
-provides `prepare` and `view`, append `, scoped` after `via`. The flag takes
-no value and applies only to named arguments. Receivers and `#[cxx_return]`
-cannot use it.
-
-1. The shim takes ownership of transferred inputs, then runs ordinary `lift`
-   and scoped `static Storage prepare(Repr)` in parameter order.
-2. Once all storage is in place, `static Native view(Storage &)` creates each
-   view or lvalue reference. Borrow from the final storage only. Keep each
-   call's storage separate through reentry. The target must never retain,
-   invalidate or asynchronously capture the view.
-3. If a return codec is present, `lower` must produce an independent result
-   before storage is destroyed. Even with another long-lived input, a scoped
-   call cannot return a Rust borrow, view, `CxxRef` or `CxxMut`.
-
-The default bridge catches `std::exception`. Translate other exceptions in
-C++ first. Transferring inputs into the shim, transferring the final result
-and destroying temporaries must be nonthrowing. On failure, constructed
-storage unwinds in reverse order. A failure in `prepare` or `view` skips the
-target. A failed `lower` leaves target side effects in place. Check those
-before retrying. Use an owned value if the target retains the input.
-
-## Converting standard containers
-
-Include `"rust/cxx_codec.h"` in the header named by `include!` and compile as
-C++17 or later. In `consumer/include/demo/container_codec.hpp`, the following
-aliases live in `namespace container_codec`.
+Implement only the directions you use. In `consumer/include/demo/open_codec.hpp`,
+`Decode` treats any nonzero unsigned value as true. `Encode` emits zero or one.
 
 ```cpp
 template <typename T>
-using List = rust::codec::Vector<rust::codec::Identity<T>>;
-using Numbers =
-    rust::codec::Optional<rust::codec::Optional<List<std::int32_t>>>;
+struct Decode {
+  static_assert(std::is_unsigned_v<T>);
+  using Native = bool;
+  using Repr = T;
+  static Native lift(Repr code) noexcept { return code != 0; }
+};
+template <typename T>
+struct Encode {
+  static_assert(std::is_unsigned_v<T>);
+  using Native = bool;
+  using Repr = T;
+  static Repr lower(Native flag) noexcept { return static_cast<Repr>(flag); }
+};
 ```
+
+`Optional` and `Vector` check each element direction on use. In
+`consumer/src/open_codec.rs`, `flags` takes and returns a native
+`std::optional<std::vector<bool>>`. Rust sends `u16` and receives `u8`.
 
 ```rust,ignore
-#[cxx_arg(name = "values", via = "container_codec::Numbers")]
-#[cxx_return(via = "container_codec::Numbers")]
-fn reverse_numbers(values: Option<Option<Vec<i32>>>) -> Result<Option<Option<Vec<i32>>>>;
+#[cxx_arg(
+    name = "values",
+    via = rust::codec::Optional<rust::codec::Vector<open_codec::Decode<u16>>>
+)]
+#[cxx_return(via = rust::codec::Optional<rust::codec::Vector<open_codec::Encode<u8>>>)]
+fn flags(values: Option<Vec<u16>>) -> Result<Option<Vec<u8>>>;
 ```
 
-The two `Optional` layers preserve `None`, `Some(None)` and `Some(Some(vec![]))`
-separately. `Identity` passes a leaf through unchanged, so `rust::String`
-remains `rust::String`. For a different native type, provide both `lift` and
-`lower`, as `Text` does for `Tracked` in the same header.
+`Repr` must be an owned bridge value. The checker follows fields, aliases and
+nested types for borrows, views, native references, raw pointers and function
+pointers. Audit hidden C++ state yourself. `Native` may be a value or an
+lvalue reference, never `T&&`. Storage owned solely by a `lift` parameter is
+gone by the target call. Move ownership into `Native` or use `scoped`.
+See [Attributes](attributes.md#cxx_return) for the optional `native` check.
 
-`rust::codec::Vector` converts each element, including `std::vector<bool>`
-by value. Its Rust `Vec` elements must be supported leaves such as `bool`,
-`i32`, `f64` or `String`. The helper cannot produce `Vec<Option<T>>`,
-`Vec<Vec<T>>` or `Vec<Box<T>>`. Keep optionality outside the vector only
-when it describes the whole collection. For per-element optionality, borrow
-the native container or move the whole value as shown below.
+## Specifying a codec template
+
+Use an unquoted, qualified path for a codec template in `via`. Qualify nested
+codecs too. Both `via = "demo::NodeCodec"` and `via = demo::NodeCodec` work
+for a plain name or alias. Quoted paths cannot contain template arguments.
+
+Use bridge names for native arguments. `i32` becomes `std::int32_t`,
+`CxxString` becomes `std::string` and `CxxVector<T>` becomes `std::vector`
+of the resolved `T`. Rust `String` can be a representation but cannot name a
+native template argument. Template arguments cannot erase borrowed lifetimes.
+
+In `consumer/owner/include/composition.hpp`, this codec moves a shared pointer
+into and out of an application-defined `Handle<T>`.
+
+```cpp
+template <typename T>
+struct HandleCodec {
+  using Native = Handle<T>;
+  using Repr = std::shared_ptr<T>;
+  static Native lift(Repr ptr) noexcept { return {std::move(ptr)}; }
+  static Repr lower(Native handle) noexcept { return std::move(handle.ptr); }
+};
+```
+
+In `consumer/src/reuse.rs`, `Element` names `composition::Item` from another
+crate. `Record` names `composition::Entry<composition::Item>`.
+
+```rust,ignore
+#[cxx_arg(name = "row", via = composition::HandleCodec<Record>)]
+#[cxx_return(via = composition::HandleCodec<Element>)]
+fn share_item(row: SharedPtr<Record>) -> Result<SharedPtr<Element>>;
+```
+
+A qualified argument is parsed as a codec path. For example, pass `Element`
+for the native type above. Putting `composition::Item` there bypasses bridge
+name resolution. Use `#[cxx_instance(...)]` to name a downstream specialization
+in a signature. A codec used only in `via` needs no Rust declaration. Expansion
+allows 16 template levels and 4096 nodes. For larger expressions, use a C++
+codec alias in the header.
+
+A composition can delegate to another codec. `open_codec::Wrap` keeps the
+inner representation and wraps the native value in an `Envelope`.
+
+```cpp
+template <typename C>
+struct Wrap {
+  using Native = Envelope<typename C::Native>;
+  using Repr = typename C::Repr;
+  static Native lift(Repr value) { return {C::lift(std::move(value))}; }
+  static Repr lower(Native item) { return C::lower(std::move(item.value)); }
+};
+```
+
+`reverse_numbers` wraps the built-in codecs in both directions. In the same
+bridge, `batch` uses `rust::codec::Vector<open_codec::Checked>` to convert
+each `i32` to or from a move-only parcel.
+
+```rust,ignore
+#[cxx_arg(name = "numbers", via = open_codec::Wrap<
+    rust::codec::Optional<rust::codec::Vector<rust::codec::Identity<i32>>>>)]
+#[cxx_return(via = open_codec::Wrap<
+    rust::codec::Optional<rust::codec::Vector<rust::codec::Identity<i32>>>>)]
+fn reverse_numbers(numbers: Option<Vec<i32>>) -> Result<Option<Vec<i32>>>;
+```
+
+## Converting standard containers
+
+The five built-in codecs live in `rust::codec` and require C++17 or later.
+Using one directly in `via`, even nested, adds `"rust/cxx_codec.h"` to the
+generated implementation. Include it in any header that names a built-in
+codec or specializes `IsOwnedNative`. Other codecs can use their own headers.
+
+| Codec | `Native` | `Repr` |
+| --- | --- | --- |
+| `Identity<T>` | `T` | `T` |
+| `Optional<C>` | `std::optional<C::Native>` | `rust::Option<C::Repr>` |
+| `Vector<C>` | `std::vector<C::Native>` | `rust::Vec<C::Repr>` |
+| `UniqueValue<T>` | `T` | `std::unique_ptr<T>` |
+| `OptionalOwned<T>` | `std::optional<T>` | `std::unique_ptr<T>` |
+
+`Identity` and the `Repr` of a `Vector` element accept only `bool`, C++
+`char`, bridge integers, `f32`, `f64` and `rust::String`. `Identity` keeps
+`rust::String` unchanged. Define encoding and validation in your own codec
+for `std::string` or arbitrary bytes. `Vector` handles `std::vector<bool>`
+by value. `Optional` accepts these leaves, vectors of leaves and further
+supported `Option` layers. In `consumer/src/container_codec.rs`,
+`Option<Option<Vec<i32>>>` distinguishes `None`, `Some(None)` and
+`Some(Some(vec![]))`.
+
+## Choosing an optional representation
+
+In `consumer/src/open_codec.rs`, `pack` takes and returns `std::optional<Parcel>`
+in C++. Rust sends an element owner and receives an owner of the optional.
+
+```rust,ignore
+#[namespace = "open_codec::model"]
+#[cxx_name = "Parcel"]
+type Item;
+
+#[cxx_arg(name = "item", via = rust::codec::OptionalOwned<Item>)]
+#[cxx_return(via = rust::codec::UniqueValue<CxxOptional<Item>>)]
+fn pack(item: UniquePtr<Item>) -> Result<UniquePtr<CxxOptional<Item>>>;
+```
+
+* `OptionalOwned<T>` maps a null owner to `std::nullopt` and back without
+  allocating. A present input moves out of its owner. A present result moves
+  into a new owner. `T` needs neither a copy nor a default constructor.
+* `UniqueValue<std::optional<T>>` moves the entire optional. `lift` rejects
+  a null input before the call. `lower` allocates a new owner even for an
+  empty optional. Thus `pack` maps null to an owned empty optional, and
+  `unpack` reverses the conversion.
+
+`OptionalOwned<CxxOptional<Item>>` adds a second optional layer. A null pointer
+means outer absence, a non-null empty optional means `Some(None)`, and an
+engaged inner optional means `Some(Some(item))`. Choose the conversion
+explicitly. Allocation failure raises `std::bad_alloc` and reaches Rust as
+`Err`. It must never be reported as absence.
 
 ## Moving a nested native value
 
-Use `rust::codec::UniqueValue<T>` when C++ takes or returns `T` by value
-and the bridge supports `UniquePtr` for that exact type. Apply this codec
-to the whole argument or result. Its `std::unique_ptr<T>` representation
-cannot be an element of `rust::codec::Vector` or `rust::codec::Optional`.
-The example in `consumer/include/demo/container_codec.hpp` keeps move-only
-elements in C++.
-
-```cpp
-using Nested = std::vector<std::optional<std::vector<Tracked>>>;
-using NestedValue = rust::codec::UniqueValue<Nested>;
-```
-
-In `consumer/src/container_codec.rs`, Rust passes the owner by value.
+When the bridge supports ownership of the exact native type, move it as a
+whole without requiring a Rust layout for each element.
 
 ```rust,ignore
-#[cxx_arg(name = "rows", via = "container_codec::NestedValue")]
-#[cxx_return(via = "container_codec::NestedValue")]
-fn edit_nested(
-    rows: UniquePtr<CxxVector<CxxOptional<CxxVector<Tracked>>>>,
-    fail: bool,
-) -> Result<UniquePtr<CxxVector<CxxOptional<CxxVector<Tracked>>>>>;
+#[cxx_return(via = rust::codec::UniqueValue<CxxVector<CxxOptional<Item>>>)]
+fn make_rows(empty: bool) -> Result<UniquePtr<CxxVector<CxxOptional<Item>>>>;
 ```
 
-`lift` moves the object out of its owner. `lower` allocates a new owner for
-the result. End all borrows first and exclude aliases, pins and invariants
-that depend on the old address. The header checks `std::vector` and
-`std::optional` recursively. Every level must own its data and support
-nonthrowing moves and destruction. For a custom leaf, specialize
-`IsOwnedNative` at global scope before using the codec, only after verifying
-that the moved value survives destruction of its source. Never opt in views
-or borrowed pointers.
+End all borrows before moving a value. Exclude aliases, pins and invariants
+that depend on its address. The adapters check native ownership, nonthrowing
+move construction and destruction at every level of `std::vector` and
+`std::optional`. The element `Repr` must also support nonthrowing moves and
+destruction. In `consumer/include/demo/open_codec.hpp`, the opt-in for the
+native leaf appears at global scope before the first instantiation.
 
 ```cpp
 template <>
-struct rust::codec::IsOwnedNative<container_codec::Tracked> : std::true_type {};
+struct rust::codec::IsOwnedNative<open_codec::model::Parcel> : std::true_type {
+};
 ```
 
-A null owner returns `Err` before the target runs. For an empty vector, use
-`ffi::make_nested(true)` and handle the `Result`. A target exception or failed
-result allocation also consumes the input. Obtain a fresh owner before retrying.
+Only specialize `IsOwnedNative` if the leaf owns its data, the moved-from
+source can be destroyed safely and the destination stays valid afterwards.
+Never opt in views, borrowed pointers or pinned objects. This promise cannot
+extend the Rust ABI or generate `UniquePtr` operations. The bridge must
+already support the exact representation. The following restrictions apply
+to the built-in adapters, even when a type is available elsewhere in a bridge.
+
+| Unsupported composition | Reason and alternative |
+| --- | --- |
+| `Identity<T>` for a custom native class | Native ownership cannot supply a Rust layout. Write a codec with a supported `Repr`. |
+| `Optional<UniqueValue<T>>` or `Optional<OptionalOwned<T>>` | The adapter excludes `unique_ptr` as an element representation. Use `OptionalOwned<T>` for outer absence or own the whole nested optional. |
+| `Vector<Optional<Identity<T>>>` or `Vector<Vector<Identity<T>>>` | `Vec<Option<T>>` and `Vec<Vec<T>>` lack the required element ABI. Borrow the native container or use `UniqueValue` for the whole value. |
+| `Vector<UniqueValue<T>>` or `Vector<OptionalOwned<T>>` | `unique_ptr` is outside the supported `Vec` leaves. Transfer the entire native vector or convert to a supported leaf. |
+| `Vector<C>` producing `Vec<Box<T>>` | Rust must be able to drop every moved-from slot. A nonthrowing move alone cannot guarantee this. Choose a supported leaf. |
+
+## Keeping a view alive for one call
+
+Append `, scoped` after `via` on each argument that needs temporary storage.
+Only this flag selects `prepare` and `view`. Without it even a name ending in
+`CxxScoped` selects `lift`. If `lift` is missing, check the flag first. It
+cannot appear on receivers or `#[cxx_return]`.
+
+In `consumer/include/demo/types.hpp`, the primary `ScopedOwner` template moves
+only the pointer. Even an immovable object can stay at its original address.
+
+```cpp
+template <typename T>
+struct ScopedOwner {
+  using Repr = std::unique_ptr<T>;
+  using Storage = Repr;
+  using Native = const T &;
+  static Storage prepare(Repr owner) {
+    if (!owner) {
+      throw std::invalid_argument("null scoped owner");
+    }
+    return owner;
+  }
+  static Native view(Storage &owner) noexcept { return *owner; }
+};
+```
+
+`consumer/src/templates.rs` mixes three such arguments with an ordinary codec.
+`ReadId` copies the returned reference's ID while its owner is still alive.
+
+```rust,ignore
+#[cxx_arg(name = value, via = demo::ScopedOwner<MoveOnly>, scoped)]
+#[cxx_arg(name = key, via = demo::Positive<rust::codec::Identity<i32>>)]
+#[cxx_arg(name = handle, via = demo::ScopedOwner<NodeHandle>, scoped)]
+#[cxx_arg(name = node, via = demo::ScopedOwner<StableNode>, scoped)]
+#[cxx_return(via = demo::ReadId<StableNode>)]
+fn select_stable(
+    value: UniquePtr<MoveOnly>,
+    key: i32,
+    handle: UniquePtr<NodeHandle>,
+    node: UniquePtr<StableNode>,
+) -> Result<i32>;
+```
+
+1. Take ownership of all transferred inputs, including unconverted arguments.
+2. Run `lift` or `prepare` in parameter order, regardless of attribute order.
+3. Construct views from the final `Storage` objects in parameter order. Keep
+   them at stable addresses. Never borrow from a `prepare` parameter.
+4. Invoke the target. Verify that it never retains, invalidates or captures
+   the view for later use. CXX cannot infer this from a C++ declaration.
+   Each reentrant call has its own storage.
+5. Run `lower` if requested. The Rust result must be independent of the call.
+   A scoped call cannot return a borrow, view, `CxxRef` or `CxxMut`, even
+   through a shared struct, alias or container.
+6. Destroy the views before the storage. On success or exception, each
+   constructed local is destroyed once in reverse construction order.
+
+Input takeover, final transfer and destruction must be nonthrowing. The default
+handler converts `std::exception` to `Err`. Translate other exceptions in C++.
+An input conversion failure skips the target. A target or `lower` failure can
+leave side effects. Check those and obtain new inputs before retrying.
 
 ## Choosing a callback lifetime
 
