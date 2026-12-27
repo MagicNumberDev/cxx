@@ -26,6 +26,9 @@ use syn::{Error, Meta, Token};
 // Limits on how deeply instances may be nested, so that a bridge cannot make
 // the compiler recurse without bound while expanding an identity.
 const MAX_INSTANCE_DEPTH: u32 = 16;
+// A shallow graph can still expand exponentially, e.g. Pair<Prev, Prev>.
+// Count each occurrence in the expanded type, not just distinct declarations.
+const MAX_INSTANCE_NODES: usize = 4096;
 
 // `Err(())` after the error has already been reported.
 type Resolved<T> = std::result::Result<T, ()>;
@@ -56,6 +59,8 @@ pub(crate) struct Instance<'a> {
     /// Namespace and C++ name of the template.
     pub template: &'a Pair,
     pub args: Vec<InstanceArg<'a>>,
+    depth: u32,
+    nodes: usize,
     /// Identity of this instance, shared by the link symbols of the generic
     /// instantiations pertaining to it. See `mangle::instance`.
     pub symbol: Symbol,
@@ -100,7 +105,7 @@ impl Parse for TemplateInstance {
         if !input.peek(Token![<]) {
             return Err(input.error("expected template arguments, like `Handle<Node>`"));
         }
-        let args = parse_args(input)?;
+        let args = parse_args(input, 1)?;
         Ok(TemplateInstance { template, args })
     }
 }
@@ -108,32 +113,28 @@ impl Parse for TemplateInstance {
 // Parses `<Arg, Arg, ...>` up to and including its closing `>`. Unlike a
 // delimited group, this leaves the enclosing stream to continue afterwards, so
 // the arguments are read one at a time.
-fn parse_args(input: ParseStream) -> Result<Vec<TemplateArg>> {
+fn parse_args(input: ParseStream, depth: u32) -> Result<Vec<TemplateArg>> {
+    if depth > MAX_INSTANCE_DEPTH {
+        return Err(input.error("template instance is nested too deeply"));
+    }
     input.parse::<Token![<]>()?;
     let mut args = Vec::new();
     while !input.peek(Token![>]) {
-        args.push(input.parse::<TemplateArg>()?);
+        let name: Ident = input.parse()?;
+        args.push(if input.peek(Token![<]) {
+            TemplateArg::Instance(Box::new(TemplateInstance {
+                template: name,
+                args: parse_args(input, depth + 1)?,
+            }))
+        } else {
+            TemplateArg::Named(name)
+        });
         if !input.peek(Token![>]) {
             input.parse::<Token![,]>()?;
         }
     }
     input.parse::<Token![>]>()?;
     Ok(args)
-}
-
-impl Parse for TemplateArg {
-    fn parse(input: ParseStream) -> Result<Self> {
-        let template: Ident = input.parse()?;
-        if input.peek(Token![<]) {
-            let args = parse_args(input)?;
-            Ok(TemplateArg::Instance(Box::new(TemplateInstance {
-                template,
-                args,
-            })))
-        } else {
-            Ok(TemplateArg::Named(template))
-        }
-    }
 }
 
 impl Instance<'_> {
@@ -212,7 +213,7 @@ pub(crate) fn resolve_instances<'a>(
         resolver.decls.insert(decl.name, *decl);
     }
     for decl in &decls {
-        resolver.declare(decl.name);
+        resolver.declare(decl.name, 1);
     }
 
     (resolver.instances, resolver.index)
@@ -246,7 +247,7 @@ struct Resolver<'a, 'cx> {
 impl<'a, 'cx> Resolver<'a, 'cx> {
     /// Resolves the instance declared under `name`, unless that has happened
     /// already, and returns its index.
-    fn declare(&mut self, name: &'a Ident) -> Option<usize> {
+    fn declare(&mut self, name: &'a Ident, depth: u32) -> Option<usize> {
         if let Some(&index) = self.index.get(name) {
             return Some(index);
         }
@@ -254,7 +255,7 @@ impl<'a, 'cx> Resolver<'a, 'cx> {
             return None; // Reported where the cycle is detected.
         }
         let decl = self.decls[name];
-        let instance = self.instance(decl.instance, 1);
+        let instance = self.instance(decl.instance, depth);
         self.resolving.remove(name);
         let Ok(instance) = instance else {
             return None;
@@ -321,14 +322,40 @@ impl<'a, 'cx> Resolver<'a, 'cx> {
             return Err(());
         }
 
+        // The recursion guard above bounds forward references. A previously
+        // resolved child costs no recursion, but still contributes its full
+        // height and size to the type we are about to mangle.
+        let mut height = 1;
+        let mut nodes = 1;
         let mut args = Vec::with_capacity(ast.args.len());
         for arg in &ast.args {
-            args.push(self.argument(arg, depth)?);
+            let arg = self.argument(arg, depth)?;
+            match &arg {
+                InstanceArg::Type(_) => nodes += 1,
+                InstanceArg::Instance(index) => {
+                    let child = &self.instances[*index];
+                    height = height.max(1 + child.depth);
+                    nodes += child.nodes;
+                }
+            }
+            if height > MAX_INSTANCE_DEPTH {
+                self.cx
+                    .error(&ast.template, "template instance is nested too deeply");
+                return Err(());
+            }
+            if nodes > MAX_INSTANCE_NODES {
+                self.cx
+                    .error(&ast.template, "expanded template instance is too large");
+                return Err(());
+            }
+            args.push(arg);
         }
 
         Ok(Instance {
             template: &decl.name,
             symbol: mangle::instance(&decl.name, &args, &self.instances),
+            depth: height,
+            nodes,
             args,
         })
     }
@@ -351,7 +378,7 @@ impl<'a, 'cx> Resolver<'a, 'cx> {
                         self.cx.error(ident, msg);
                         return Err(());
                     }
-                    return match self.declare(ident) {
+                    return match self.declare(ident, depth + 1) {
                         Some(index) => Ok(InstanceArg::Instance(index)),
                         None => Err(()),
                     };

@@ -16,6 +16,11 @@ fn call_closure(closure: &Closure, n: i32) -> i32 {
 
 #[cxx::bridge(namespace = "demo")]
 pub mod ffi {
+    struct OptInt {
+        present: bool,
+        value: i32,
+    }
+
     extern "Rust" {
         type Closure;
 
@@ -59,12 +64,30 @@ pub mod ffi {
         // lifts Box<Closure> into it.
         #[cxx_arg(name = "closure", via = "demo::ClosureFn")]
         fn install_closure(closure: Box<Closure>) -> Result<()>;
-        fn invoke_closure(n: i32) -> i32;
+        fn invoke_closure(n: i32) -> Result<i32>;
         fn clear_closure();
 
         // A C++-created owning function, called explicitly from Rust.
         type CxxFunction;
         fn make_cxx_function(offset: i32) -> UniquePtr<CxxFunction>;
         fn call_cxx_function(function: &CxxFunction, n: i32) -> i32;
+
+        // std::optional via codecs; the shared struct is defined in the header
+        // and checked against this layout by the generated code.
+        type MoveOnly;
+        fn value(self: &MoveOnly) -> i32;
+        fn make_move_only(value: i32) -> UniquePtr<MoveOnly>;
+
+        #[cxx_return(via = "demo::OptIntCodec")]
+        #[cxx_arg(name = "value", via = "demo::OptIntCodec")]
+        fn roundtrip_opt_int(value: OptInt) -> Result<OptInt>;
+
+        #[cxx_return(via = "demo::MoveOnlyCodec")]
+        #[cxx_arg(name = "value", via = "demo::MoveOnlyCodec")]
+        fn roundtrip_opt_move(value: UniquePtr<MoveOnly>) -> Result<UniquePtr<MoveOnly>>;
+
+        #[cxx_return(via = "demo::FailingMoveCodec")]
+        #[cxx_arg(name = "value", via = "demo::FailingMoveCodec")]
+        fn failing_opt_move(value: UniquePtr<MoveOnly>) -> Result<UniquePtr<MoveOnly>>;
     }
 }

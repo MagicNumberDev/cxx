@@ -24,6 +24,7 @@ pub(super) fn generate(apis: &[Api], types: &Types, opt: &Opt, header: bool) -> 
     pick_includes_and_builtins(out, apis);
     out.include.extend(&opt.include);
 
+    write_extension_guard(out, apis, types);
     write_macros(out, apis);
     write_forward_declarations(out, apis);
     write_data_structures(out, apis);
@@ -35,6 +36,39 @@ pub(super) fn generate(apis: &[Api], types: &Types, opt: &Opt, header: bool) -> 
     include::write(out);
 
     out_file.content()
+}
+
+// A bridge that uses extension features requires the matching runtime header.
+// Upstream rust/cxx.h does not define CXXBRIDGE1_EXTENSIONS_VERSION, so mixing
+// it with extension-generated C++ fails here instead of at link time.
+fn write_extension_guard(out: &mut OutFile, apis: &[Api], types: &Types) {
+    let uses_extensions = !types.instances.is_empty()
+        || apis.iter().any(|api| match api {
+            Api::CxxFunction(efn) | Api::RustFunction(efn) => {
+                efn.sig.native_return.is_some() || !efn.sig.native_args.is_empty()
+            }
+            _ => false,
+        });
+    if !uses_extensions {
+        return;
+    }
+    // The user's SDK header need not know about CXX. Register the include
+    // before builtin selection so the header and implementation agree.
+    if !out.include.has_cxx_header() {
+        out.include.insert(include::Include {
+            path: "rust/cxx.h".to_owned(),
+            kind: crate::syntax::IncludeKind::Quoted,
+        });
+    }
+    out.next_section();
+    writeln!(out, "#if !defined(CXXBRIDGE1_EXTENSIONS_VERSION)");
+    writeln!(
+        out,
+        "#error \"this bridge uses cxx extensions and requires the matching rust/cxx.h\"",
+    );
+    writeln!(out, "#elif CXXBRIDGE1_EXTENSIONS_VERSION != 1");
+    writeln!(out, "#error \"cxx extensions protocol version mismatch\"");
+    writeln!(out, "#endif");
 }
 
 fn write_macros(out: &mut OutFile, apis: &[Api]) {
@@ -562,6 +596,9 @@ fn check_trivial_extern_type(out: &mut OutFile, alias: &TypeAlias, reasons: &[Tr
     // the relocatability of C++ types is challenging, particularly if the type
     // definition were to change over time, so for now we add this check.
     //
+    // CXXBRIDGE1_STRICT_RELOCATABILITY optionally tightens this check on
+    // supported compilers. See rust::IsRelocatable in include/cxx.h.
+    //
     // There may be legitimate reasons to opt out of this assertion for support
     // of types that the programmer knows are soundly Rust-movable despite not
     // being recognized as such by the C++ type system due to a move constructor
@@ -633,7 +670,10 @@ fn check_trivial_extern_type(out: &mut OutFile, alias: &TypeAlias, reasons: &[Tr
     }
     writeln!(
         out,
-        "    \"type {} should be trivially move constructible and trivially destructible in C++ to be used as {} in Rust\");",
+        concat!(
+            "    \"type {} should be trivially relocatable and trivially destructible ",
+            "in C++ to be used as {} in Rust; see rust::IsRelocatable to opt out\");",
+        ),
         id.trim_start_matches("::"),
         trivial::as_what(&alias.name, reasons),
     );
@@ -928,23 +968,36 @@ fn write_cxx_function_shim<'a>(out: &mut OutFile<'a>, efn: &'a ExternFn) {
     if let Some(native_return) = &efn.sig.native_return {
         out.include.type_traits = true;
         let codec = native_return.codec.to_fully_qualified();
-        let native = stringify_named_type(&native_return.native, out.types);
         let repr = stringify_type(efn.ret.as_ref().unwrap(), out.types);
-        writeln!(
-            out,
-            "  static_assert(::std::is_same<{}::Native, {}>::value, \"Codec::Native must be the native return type\");",
-            codec, native,
-        );
-        writeln!(
-            out,
-            "  static_assert(::std::is_same<{}::Repr, {}>::value, \"Codec::Repr must be the bridge return type\");",
-            codec, repr,
-        );
-        writeln!(
-            out,
-            "  static_assert(::std::is_convertible<decltype(+{}::lower), {} (*)({})>::value, \"Codec::lower must be Repr(Native)\");",
-            codec, repr, native,
-        );
+        if let Some(native_type) = &native_return.native {
+            let native = stringify_named_type(native_type, out.types);
+            writeln!(
+                out,
+                "  static_assert(::std::is_same<{}::Native, {}>::value, \"Codec::Native must be the native return type\");",
+                codec, native,
+            );
+            writeln!(
+                out,
+                "  static_assert(::std::is_same<{}::Repr, {}>::value, \"Codec::Repr must be the bridge return type\");",
+                codec, repr,
+            );
+            writeln!(
+                out,
+                "  static_assert(::std::is_convertible<decltype(+{}::lower), {} (*)({})>::value, \"Codec::lower must be Repr(Native)\");",
+                codec, repr, native,
+            );
+        } else {
+            writeln!(
+                out,
+                "  static_assert(::std::is_same<{}::Repr, {}>::value, \"Codec::Repr must be the bridge return type\");",
+                codec, repr,
+            );
+            writeln!(
+                out,
+                "  static_assert(::std::is_convertible<decltype(+{}::lower), {} (*)({}::Native)>::value, \"Codec::lower must be Repr(Native)\");",
+                codec, repr, codec,
+            );
+        }
     }
     for arg in &efn.args {
         let Some(native_arg) = native_arg_for(efn, arg) else {
@@ -985,7 +1038,11 @@ fn write_cxx_function_shim<'a>(out: &mut OutFile<'a>, efn: &'a ExternFn) {
     }
     write!(out, "  ");
     if let Some(native_return) = &efn.sig.native_return {
-        write_named_type(out, &native_return.native);
+        if let Some(native_type) = &native_return.native {
+            write_named_type(out, native_type);
+        } else {
+            write!(out, "{}::Native", native_return.codec.to_fully_qualified());
+        }
         write!(out, " ");
     } else {
         write_return_type(out, &efn.ret);
@@ -1055,12 +1112,17 @@ fn write_cxx_function_shim<'a>(out: &mut OutFile<'a>, efn: &'a ExternFn) {
                 } else {
                     write!(out, "{}::Native", native_arg.codec.to_fully_qualified());
                 }
+                let source = if arg_takeover_needed(&arg.ty, out.types) {
+                    format!("::std::move(arg${})", arg.name.cxx)
+                } else {
+                    arg.name.cxx.to_string()
+                };
                 writeln!(
                     out,
-                    " native${} = {}::lift(::std::move(arg${}));",
+                    " native${} = {}::lift({});",
                     arg.name.cxx,
                     native_arg.codec.to_fully_qualified(),
-                    arg.name.cxx,
+                    source,
                 );
             }
         }

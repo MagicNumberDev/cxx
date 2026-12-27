@@ -1,0 +1,5 @@
+error: #[cxx_arg] requires an owning or by-value argument type such as SharedPtr or UniquePtr, not reference
+ --> tests/ui/native_arg_borrowed_via.rs:7:23
+  |
+7 |         fn take(node: &'static Node) -> Result<()>;
+  |                       ^^^^^^^^^^^^^

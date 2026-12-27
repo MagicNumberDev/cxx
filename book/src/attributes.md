@@ -138,7 +138,18 @@ and owned through `UniquePtr`. Instances may be arguments of other instances,
 as in `#[cxx_instance(Handle<Handle<Node>>)]`. Only types can be template
 arguments, and only instances can cross the bridge: an instance cannot be
 passed by value, have member functions called on it, or be held in a
-`SharedPtr`, `WeakPtr` or `CxxVector`.
+`SharedPtr`, `WeakPtr` or `CxxVector`. A shared struct or enum cannot also
+name a template instance. The fully expanded type is limited to 16 template
+levels and 4096 nodes, counting repeated uses of a named argument separately.
+
+Bridges using an instance or a codec automatically include `rust/cxx.h` in
+both generated files and check its extension protocol version. Put the
+matching header on the include path; SDK headers need not include it.
+
+For non-template types passed by value, `rust::IsRelocatable` keeps the
+upstream default of trivial move construction and destruction. Defining
+`CXXBRIDGE1_STRICT_RELOCATABILITY` consistently across all translation units
+also checks `__builtin_is_cpp_trivially_relocatable` on Clang where available.
 
 An instance is identified by the C++ names of its template and its arguments,
 not by the local names, so another bridge module can refer to it under names
@@ -168,8 +179,8 @@ mod other {
 
 A C++ function may return a native type that the bridge does not expose, as
 long as a codec turns it into a type the bridge can carry. `#[cxx_return]`
-names both the native return type and the codec; the Rust signature declares
-only the type the bridge carries.
+names the codec and optionally the native return type. The Rust signature
+declares only the type the bridge carries.
 
 ```rust,noplayground
 #[cxx::bridge(namespace = "demo")]
@@ -207,8 +218,14 @@ struct NodeCodec {
 ```
 
 `#[cxx_return]` is only allowed on functions declared in an `extern "C++"`
-block. The function must return `Result` of an owning type: `SharedPtr`,
-`UniquePtr`, `Box` or `Vec`. The native call and `lower` run in the bridge's
+block. With explicit `native`, the carrier must be `SharedPtr`, `UniquePtr`,
+`Box` or `Vec`. With only `via`, `Codec::Native` supplies the native type,
+and other by-value carriers such as a shared struct are accepted too. Direct
+references, raw pointers, slices, string views and function pointers are not
+carriers. Codecs must ensure that any data referenced inside a carrier stays
+valid; the bridge does not infer lifetimes from C++ definitions.
+
+The native call and `lower` run in the bridge's
 exception handler, so the function must return `Result` and C++ exceptions must
 be enabled; the bridge does not compile without them. As with any other
 `Result`-returning function, the handler catches `std::exception` only, and an
@@ -218,8 +235,8 @@ exception of another type terminates the program.
 
 The reverse of `#[cxx_return]`: a C++ function may take a native type that the
 bridge does not expose, with a codec that turns the bridge argument into it.
-`#[cxx_arg]` names the argument, the native type and the codec; the Rust
-signature declares only the type the bridge carries.
+`#[cxx_arg]` names the argument, the codec and optionally the native type;
+the Rust signature declares only the type the bridge carries.
 
 ```rust,noplayground
 #[cxx::bridge(namespace = "demo")]
@@ -257,9 +274,10 @@ struct NodeCodec {
 `name` must match one of the function's arguments; the receiver cannot be
 converted. `native` and `via` are checked against the codec's `Native` and
 `Repr` and the signature of `lift` at compile time. The attribute is only
-allowed on functions declared in an `extern "C++"` block, the argument must be
-an owning type (`SharedPtr`, `UniquePtr`, `Box` or `Vec`), and the function
-must return `Result` with C++ exceptions enabled, like `#[cxx_return]`.
+allowed on functions declared in an `extern "C++"` block returning `Result`
+with C++ exceptions enabled. The same carrier rules as `#[cxx_return]` apply:
+explicit `native` requires an owning pointer or `Vec`; omitting it also allows
+by-value carriers and selects `Codec::Native`.
 
 Arguments that move out of Rust, including any `UniquePtr` or `Box` passed as a
 raw pointer and any `SharedPtr` or Rust container passed indirectly, are first
@@ -273,9 +291,9 @@ same `Repr` are not merged: each declaration calls the codec named in its own
 
 ### Callback arguments
 
-Omitting `native` declares a callback argument: the argument must be
-`Box<T>` for an opaque `extern "Rust"` type `T`, and the codec's `Native` is
-used directly as the C++ parameter type. The shim takes over the box and calls
+One use of the `via`-only form is a callback carried by `Box<T>` for an
+opaque `extern "Rust"` type `T`. The closure wrapper, not the attribute,
+provides the required lifetime and thread bounds. The shim takes over the box and calls
 `Codec::lift(Box<T>)` to produce the native value, such as a `std::function`
 that owns the Rust closure:
 
@@ -313,9 +331,70 @@ TransformFn::Native TransformFn::lift(TransformFn::Repr value) {
 
 Every copy of the resulting `std::function` shares the same `rust::Box` and
 its Rust closure; the closure is dropped exactly once, when the last copy is
-destroyed. The bridge does not allocate a global table or callback IDs. The
+destroyed. A mutable callback slot must retain a local copy for the duration
+of a call. Synchronize access to the slot, then invoke the copy and destroy
+any replaced callback outside the lock: both `call` and `Drop` can reenter.
+The bridge does not allocate a global table or callback IDs. The
 shim checks `Codec::Repr` and that `lift` is callable as
 `Codec::Native(Repr)` at compile time, and otherwise applies the same argument
 takeover and exception rules as a native argument. A panic in the callback or
 in a captured destructor terminates the process rather than unwinding across
 the FFI boundary.
+
+## Optional values
+
+`std::optional` is not built into the bridge. It is expressed with the codec
+protocol of `#[cxx_arg]` and `#[cxx_return]`, using the form that omits
+`native` so that the codec's `Native` is the function's native type. The
+header that declares the codec includes `<optional>`; bridges that do not use
+optional values do not include it and keep compiling in earlier C++ standards.
+The bridge that uses it must be compiled as C++17 or later.
+
+A scalar travels in a shared struct with an explicit presence flag, whose
+`value` is initialized even when absent:
+
+```rust,noplayground
+#[cxx::bridge(namespace = "demo")]
+mod ffi {
+    struct OptInt {
+        present: bool,
+        value: i32,
+    }
+
+    unsafe extern "C++" {
+        include!("demo/types.hpp");
+
+        #[cxx_return(via = "demo::OptIntCodec")]
+        #[cxx_arg(name = "value", via = "demo::OptIntCodec")]
+        fn roundtrip(value: OptInt) -> Result<OptInt>;
+    }
+}
+```
+
+```cpp
+struct OptInt;
+
+struct OptIntCodec {
+    using Native = std::optional<std::int32_t>;
+    using Repr = OptInt;
+    static Native lift(Repr value);   // {present, value} -> optional<int32_t>
+    static Repr lower(Native value);  // optional<int32_t> -> {present, value}
+};
+```
+
+A move-only value travels in a `UniquePtr`, where a null pointer means
+absence; `lift` moves from the pointee and `lower` moves into a new allocation,
+so neither copy nor default construction is required:
+
+```rust
+#[cxx_return(via = "demo::MoveOnlyCodec")]
+#[cxx_arg(name = "value", via = "demo::MoveOnlyCodec")]
+fn roundtrip(value: UniquePtr<MoveOnly>) -> Result<UniquePtr<MoveOnly>>;
+```
+
+The shared struct's layout is not the layout of `std::optional<T>` and the two
+are never `transmute`d; only the codec converts between them. `std::optional<T&>`
+has no supported carrier. `std::optional<std::shared_ptr<T>>` must not be
+represented by a single nullable `SharedPtr`, because absence and a present but
+empty pointer are different states; that combination needs an explicit tag in a
+later version.

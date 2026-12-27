@@ -246,11 +246,9 @@ fn test_template_instance() {
 
     // The same holds for the link symbols of generic instantiations. Instances
     // that differ only in the order of their arguments stay distinct.
-    let handle = "cxxbridge1$unique_ptr$Handle$cxxbridge1$n$1$Node$";
-    let entry =
-        "cxxbridge1$unique_ptr$Pair$cxxbridge1$n$1$Node$cxxbridge1$t$5$Handle$cxxbridge1$n$1$Node$";
-    let reverse =
-        "cxxbridge1$unique_ptr$Pair$cxxbridge1$t$5$Handle$cxxbridge1$n$1$Node$cxxbridge1$n$1$Node$";
+    let handle = "cxxbridge1$unique_ptr$cxxbridge1$ext$1$Handle$cxxbridge1$n$1$Node$";
+    let entry = "cxxbridge1$unique_ptr$cxxbridge1$ext$1$Pair$cxxbridge1$n$1$Node$cxxbridge1$t$5$Handle$cxxbridge1$n$1$Node$";
+    let reverse = "cxxbridge1$unique_ptr$cxxbridge1$ext$1$Pair$cxxbridge1$t$5$Handle$cxxbridge1$n$1$Node$cxxbridge1$n$1$Node$";
     for symbol in [handle, entry, reverse] {
         for operation in ["null", "raw", "get", "release", "drop"] {
             assert!(
@@ -375,9 +373,10 @@ fn test_template_instance_namespaces() {
     }
 
     // The same holds for the link symbols of the generic instantiations.
-    let handle = "cxxbridge1$unique_ptr$a$Handle$cxxbridge1$n$2$a$Node$";
-    let handle_of_other_node = "cxxbridge1$unique_ptr$a$Handle$cxxbridge1$n$2$b$Node$";
-    let other_handle = "cxxbridge1$unique_ptr$b$Handle$cxxbridge1$n$2$b$Node$";
+    let handle = "cxxbridge1$unique_ptr$cxxbridge1$ext$1$a$Handle$cxxbridge1$n$2$a$Node$";
+    let handle_of_other_node =
+        "cxxbridge1$unique_ptr$cxxbridge1$ext$1$a$Handle$cxxbridge1$n$2$b$Node$";
+    let other_handle = "cxxbridge1$unique_ptr$cxxbridge1$ext$1$b$Handle$cxxbridge1$n$2$b$Node$";
     for symbol in [handle, handle_of_other_node, other_handle] {
         for operation in ["null", "raw", "get", "release", "drop"] {
             assert!(

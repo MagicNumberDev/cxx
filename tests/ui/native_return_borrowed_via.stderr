@@ -1,0 +1,5 @@
+error: #[cxx_return] requires an owning or by-value return type such as SharedPtr or UniquePtr, not reference
+ --> tests/ui/native_return_borrowed_via.rs:7:33
+  |
+7 |         fn borrowed() -> Result<&'static Node>;
+  |                                 ^^^^^^^^^^^^^

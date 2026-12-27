@@ -1,4 +1,10 @@
 #pragma once
+// Protocol version of this fork's bridge extensions. Generated C++ for a
+// bridge that uses #[cxx_template]/#[cxx_instance], #[cxx_return] or
+// #[cxx_arg] checks this definition and refuses to compile against a header
+// that does not provide it, such as upstream cxx.h.
+#define CXXBRIDGE1_EXTENSIONS_VERSION 1
+
 #include <algorithm>
 #include <array>
 #include <cassert>
@@ -466,6 +472,11 @@ std::size_t align_of();
 
 // IsRelocatable<T> is used in assertions that a C++ type passed by value
 // between Rust and C++ is soundly relocatable by Rust.
+//
+// By default use upstream's trivial move construction and destruction check.
+// Define CXXBRIDGE1_STRICT_RELOCATABILITY consistently across translation
+// units to additionally require Clang's C++26 relocatability builtin where
+// available. This can reject types with a user-defined assignment operator.
 //
 // There may be legitimate reasons to opt out of the check for support of types
 // that the programmer knows are soundly Rust-movable despite not being
@@ -1124,6 +1135,22 @@ using detect_IsRelocatable = typename T::IsRelocatable;
 template <typename T>
 struct get_IsRelocatable
     : std::is_same<typename T::IsRelocatable, std::true_type> {};
+
+// Incomplete types are never relocatable, and the traits below are ill-formed
+// for them.
+template <typename T, typename = void>
+struct is_relocatable_by_default : std::false_type {};
+
+template <typename T>
+struct is_relocatable_by_default<T, void_t<decltype(sizeof(T))>>
+    : std::integral_constant<
+          bool, std::is_trivially_move_constructible<T>::value &&
+#if defined(CXXBRIDGE1_STRICT_RELOCATABILITY) && defined(__clang__)
+#if __has_builtin(__builtin_is_cpp_trivially_relocatable)
+                    __builtin_is_cpp_trivially_relocatable(T) &&
+#endif
+#endif
+                    std::is_trivially_destructible<T>::value> {};
 } // namespace detail
 
 template <typename T>
@@ -1131,9 +1158,7 @@ struct IsRelocatable
     : std::conditional<
           detail::is_detected<detail::detect_IsRelocatable, T>::value,
           detail::get_IsRelocatable<T>,
-          std::integral_constant<
-              bool, std::is_trivially_move_constructible<T>::value &&
-                        std::is_trivially_destructible<T>::value>>::type {};
+          detail::is_relocatable_by_default<T>>::type {};
 #endif // CXXBRIDGE1_RELOCATABLE
 
 } // namespace cxxbridge1

@@ -1,0 +1,23 @@
+error: a shared type cannot also name a C++ template instance
+ --> tests/ui/template_shared_collision.rs:3:12
+  |
+3 |     struct Before { x: u32 }
+  |            ^^^^^^
+
+error: a shared type cannot also name a C++ template instance
+ --> tests/ui/template_shared_collision.rs:4:10
+  |
+4 |     enum KindBefore { A }
+  |          ^^^^^^^^^^
+
+error: a shared type cannot also name a C++ template instance
+  --> tests/ui/template_shared_collision.rs:20:12
+   |
+20 |     struct After { x: u32 }
+   |            ^^^^^
+
+error: a shared type cannot also name a C++ template instance
+  --> tests/ui/template_shared_collision.rs:21:10
+   |
+21 |     enum KindAfter { A }
+   |          ^^^^^^^^^

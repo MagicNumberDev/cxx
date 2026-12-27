@@ -2,6 +2,7 @@
 #include "tests/ffi/lib.rs.h"
 #include "tests/ffi/module.rs.h"
 #include <array>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <iterator>
@@ -882,6 +883,8 @@ NativeBox<Node> c_native_make_shared_lower_throws(uint32_t id) {
 
 NativeBox<Node> c_native_make_shared_non_std_throws(uint32_t id) {
   if (id == 0) {
+    std::fputs("CXX_TEST_NON_STD_THROW\n", stderr);
+    std::fflush(stderr);
     throw 42;
   }
   return NativeBox<Node>(Node(id));
@@ -1091,8 +1094,13 @@ void c_callback_install_throws(Callback transform) {
 }
 
 void c_callback_copy_saved() {
-  std::lock_guard<std::mutex> lock(callback_mutex());
-  callback_copy() = callback_slot();
+  Callback replacement;
+  {
+    std::lock_guard<std::mutex> lock(callback_mutex());
+    replacement = callback_slot();
+    replacement.swap(callback_copy());
+  }
+  // The previous copy may own the last reference to a reentrant Rust Drop.
 }
 
 std::int32_t c_callback_invoke(std::int32_t n) {

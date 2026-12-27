@@ -52,13 +52,14 @@
 //             - last symbol is `0` (C half) or `1` (Rust half) which are not legal identifiers on their own
 //
 //   (h) Named instance of a template.
-//          pattern:  {NAMESPACE...} $ {TEMPLATE} $ {ARGUMENT...}
+//          pattern:  {CXXBRIDGE} $ {EXTENSIONS_PROTOCOL} $ {EXTENSIONS_VERSION} $ {NAMESPACE...} $ {TEMPLATE} $ {ARGUMENT...}
 //          examples:
-//             - demo$Handle$cxxbridge1$n$2$demo$Node
-//             - a$Pair$cxxbridge1$t$7$demo$Handle$cxxbridge1$n$2$demo$Node$cxxbridge1$n$1$a$Node
+//             - cxxbridge1$ext$1$demo$Handle$cxxbridge1$n$2$demo$Node
+//             - cxxbridge1$ext$1$a$Pair$cxxbridge1$t$7$demo$Handle$cxxbridge1$n$2$demo$Node$cxxbridge1$n$1$a$Node
 //          defining characteristics:
-//             - the first segment beginning with `cxxbridge` ends the template's own name, and
-//               every argument after it is a fragment carrying a category and a segment count
+//             - begins with the extension protocol version, so extension-only symbols cannot
+//               collide with upstream symbols or with another protocol version; every argument
+//               after the template's own name is a fragment carrying a category and a segment count
 //
 //
 // Mangled preprocessor variable arrangements:
@@ -84,6 +85,8 @@ use crate::syntax::{ExternFn, Pair, Type, Types};
 
 const CXXBRIDGE: &str = "cxxbridge1";
 const CXXVERSION: &str = env!("CARGO_PKG_VERSION_PATCH");
+const EXTENSIONS_PROTOCOL: &str = "ext";
+const EXTENSIONS_VERSION: &str = "1";
 
 macro_rules! join {
     ($($segment:expr),+ $(,)?) => {
@@ -157,7 +160,10 @@ pub(crate) fn typename(t: &Type, types: &TypeNames) -> Option<Symbol> {
 }
 
 /// Mangles a template instance (e.g. `demo::Handle<demo::Node>`) into a symbol
-/// fragment (`demo$Handle$cxxbridge1$n$2$demo$Node`).
+/// fragment (`cxxbridge1$ext$1$demo$Handle$cxxbridge1$n$2$demo$Node`). The
+/// leading `cxxbridge1$ext$1` is the extension protocol version, so these
+/// extension-only symbols never collide with upstream symbols or with another
+/// version of the protocol.
 ///
 /// Each argument is written as a fragment consisting of a reserved category
 /// marker, the number of segments that follow it, and those segments. A named
@@ -167,7 +173,8 @@ pub(crate) fn typename(t: &Type, types: &TypeNames) -> Option<Symbol> {
 /// back unambiguously and instances with the same template but different
 /// arguments never share a symbol.
 pub(crate) fn instance(template: &Pair, args: &[InstanceArg], instances: &[Instance]) -> Symbol {
-    let mut symbol = template.to_symbol();
+    let mut symbol = symbol::join(&[&CXXBRIDGE, &EXTENSIONS_PROTOCOL, &EXTENSIONS_VERSION]);
+    template.write(&mut symbol);
     write_args(&mut symbol, args, instances);
     symbol
 }

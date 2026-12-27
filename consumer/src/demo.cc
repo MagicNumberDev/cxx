@@ -4,6 +4,7 @@
 #include "cxx-extension-consumer/src/manual.rs.h"
 #include "cxx-extension-consumer/src/templates.rs.h"
 
+#include <mutex>
 #include <utility>
 
 namespace demo {
@@ -58,22 +59,41 @@ ClosureFn::Native ClosureFn::lift(ClosureFn::Repr value) {
 }
 
 namespace {
-std::function<std::int32_t(std::int32_t)> &closure_slot() {
-  static std::function<std::int32_t(std::int32_t)> &slot =
-      *new std::function<std::int32_t(std::int32_t)>();
-  return slot;
-}
+using Callback = std::function<std::int32_t(std::int32_t)>;
+
+class CallbackSlot {
+public:
+  void replace(Callback next) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    saved_.swap(next); // The old closure drops after the lock guard.
+  }
+
+  std::int32_t invoke(std::int32_t n) {
+    Callback current;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      current = saved_;
+    }
+    // The callback can clear its own slot without invalidating this call.
+    return current ? current(n) : -1;
+  }
+
+private:
+  std::mutex mutex_;
+  Callback saved_;
+};
+
+CallbackSlot closure_slot;
+CallbackSlot transform_slot;
 } // namespace
 
 void install_closure(std::function<std::int32_t(std::int32_t)> closure) {
-  closure_slot() = std::move(closure);
+  closure_slot.replace(std::move(closure));
 }
 
-std::int32_t invoke_closure(std::int32_t n) {
-  return closure_slot() ? closure_slot()(n) : -1;
-}
+std::int32_t invoke_closure(std::int32_t n) { return closure_slot.invoke(n); }
 
-void clear_closure() { closure_slot() = nullptr; }
+void clear_closure() { closure_slot.replace(nullptr); }
 
 std::unique_ptr<CxxFunction> make_cxx_function(std::int32_t offset) {
   return std::unique_ptr<CxxFunction>(new CxxFunction(
@@ -84,13 +104,68 @@ std::int32_t call_cxx_function(const CxxFunction &function, std::int32_t n) {
   return function.get()(n);
 }
 
-std::function<std::int32_t(std::int32_t)> &transform_slot() {
-  static std::function<std::int32_t(std::int32_t)> transform;
-  return transform;
+OptIntCodec::Native OptIntCodec::lift(OptIntCodec::Repr value) {
+  if (!value.present) {
+    return std::nullopt;
+  }
+  return value.value;
 }
 
-std::int32_t invoke_saved(std::int32_t n) { return transform_slot()(n); }
+OptIntCodec::Repr OptIntCodec::lower(OptIntCodec::Native value) {
+  if (!value) {
+    return OptInt{false, 0};
+  }
+  return OptInt{true, *value};
+}
 
-void clear() { transform_slot() = nullptr; }
+MoveOnlyCodec::Native MoveOnlyCodec::lift(MoveOnlyCodec::Repr value) {
+  if (!value) {
+    return std::nullopt;
+  }
+  return std::optional<MoveOnly>(std::move(*value));
+}
+
+MoveOnlyCodec::Repr MoveOnlyCodec::lower(MoveOnlyCodec::Native value) {
+  if (!value) {
+    return nullptr;
+  }
+  return std::unique_ptr<MoveOnly>(new MoveOnly(std::move(*value)));
+}
+
+FailingMoveCodec::Native FailingMoveCodec::lift(FailingMoveCodec::Repr value) {
+  if (!value) {
+    return std::nullopt;
+  }
+  throw std::runtime_error("move failed");
+}
+
+FailingMoveCodec::Repr FailingMoveCodec::lower(FailingMoveCodec::Native value) {
+  if (!value) {
+    return nullptr;
+  }
+  return std::unique_ptr<MoveOnly>(new MoveOnly(std::move(*value)));
+}
+
+std::optional<std::int32_t> roundtrip_opt_int(std::optional<std::int32_t> value) {
+  return value;
+}
+
+std::optional<MoveOnly> roundtrip_opt_move(std::optional<MoveOnly> value) {
+  return value;
+}
+
+std::optional<MoveOnly> failing_opt_move(std::optional<MoveOnly> value) {
+  return value;
+}
+
+std::unique_ptr<MoveOnly> make_move_only(std::int32_t value) {
+  return std::unique_ptr<MoveOnly>(new MoveOnly(value));
+}
+
+void save_transform(Callback transform) { transform_slot.replace(std::move(transform)); }
+
+std::int32_t invoke_saved(std::int32_t n) { return transform_slot.invoke(n); }
+
+void clear() { transform_slot.replace(nullptr); }
 
 } // namespace demo

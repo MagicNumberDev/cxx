@@ -56,6 +56,11 @@ impl Test {
         let generated = cxx_gen::generate_header_and_cc(cxx_bridge, &opt).unwrap();
         fs::write(&generated_h, &generated.header).unwrap();
         fs::write(&generated_cc, &generated.implementation).unwrap();
+        // The matching runtime header, so that generated code using bridge
+        // extensions can check its protocol version.
+        let rust_dir = temp_dir.path().join("rust");
+        fs::create_dir_all(&rust_dir).unwrap();
+        fs::write(rust_dir.join("cxx.h"), cxx_gen::HEADER).unwrap();
 
         Self {
             temp_dir,
@@ -173,7 +178,17 @@ impl CompilationResult {
 
     fn error_lines(&self) -> Vec<String> {
         assert!(!self.0.status.success());
+        self.errors()
+    }
 
+    /// Returns the lines of compiler output that describe an error, without
+    /// asserting anything about the exit status of the compiler.
+    ///
+    /// Note that different compilers may return slightly different error
+    /// messages, so tests should be careful to only verify presence of some
+    /// substrings.
+    #[must_use]
+    pub fn errors(&self) -> Vec<String> {
         // MSVC reports errors to stdout rather than stderr, so consider both.
         let stdout = self.stdout();
         let stderr = self.stderr();
@@ -184,7 +199,7 @@ impl CompilationResult {
                 // This should match MSVC error output
                 // (e.g. `file.cc(<line number>): error C2338: static_assert failed: ...`)
                 // as well as Clang or GCC error output
-                // (e.g. `file.cc:<line>:<column>: error: static assertion failed: ...`
+                // (e.g. `file.cc:<line>:<column>: error: static assertion failed: ...`)
                 line.contains(": error")
             })
             .map(str::to_owned)

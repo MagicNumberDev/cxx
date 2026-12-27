@@ -19,6 +19,18 @@ thread_local! {
     static CORRECT: Cell<bool> = const { Cell::new(false) };
 }
 
+// These tests assert C++ construction and destruction counters for the shared
+// test types, so they must not run concurrently with each other.
+static CXX_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+struct DropCounter(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+impl Drop for DropCounter {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 #[unsafe(no_mangle)]
 extern "C" fn cxx_test_suite_set_correct() {
     CORRECT.with(|correct| correct.set(true));
@@ -440,6 +452,7 @@ fn test_template_instance() {
     use cxx_test_suite::module::templates;
     use cxx_test_suite::templates_ref;
 
+    let _guard = CXX_TEST_LOCK.lock().unwrap();
     assert_eq!(0, templates::c_template_live_handles());
 
     // An instance is borrowed and pinned like any other opaque C++ type, and
@@ -499,6 +512,7 @@ fn test_unwind_safe() {
 fn test_native_return() {
     use cxx_test_suite::module::native_return;
 
+    let _guard = CXX_TEST_LOCK.lock().unwrap();
     assert_eq!(0, native_return::c_native_live());
 
     // The overload taking u32 returns the native type; an int64_t overload
@@ -543,6 +557,43 @@ fn test_native_return() {
     assert_eq!("method threw", err.what());
 }
 
+// Distinguish an abort at the intended boundary from a failed setup, a
+// normal test panic (exit 101), or an unexpected return from the FFI call.
+const UNEXPECTED_RETURN: i32 = 86;
+
+fn assert_boundary_abort(test: &str, env: &str, mode: &str, marker: &str) {
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test, "--nocapture"])
+        .env(env, mode)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let status = output.status;
+    assert_ne!(status.code(), Some(UNEXPECTED_RETURN), "{mode} returned");
+    assert!(
+        stderr.contains(marker),
+        "{mode} not reached: {status}: {stderr}"
+    );
+    assert!(
+        !status.success() && status.code() != Some(101),
+        "{status}: {stderr}"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        assert_eq!(status.signal(), Some(6), "expected SIGABRT: {status}");
+    }
+    #[cfg(windows)]
+    {
+        // CRT abort or STATUS_STACK_BUFFER_OVERRUN (fast fail).
+        const FAST_FAIL: i32 = 0xc000_0409_u32 as i32;
+        assert!(
+            matches!(status.code(), Some(3 | FAST_FAIL)),
+            "{status}: {stderr}"
+        );
+    }
+}
+
 /// trycatch only catches `std::exception`. Any other exception escapes the
 /// noexcept shim and terminates, which is observable only in another process.
 #[test]
@@ -551,26 +602,22 @@ fn test_native_return_non_std_exception_terminates() {
 
     if std::env::var_os("CXX_TEST_NATIVE_RETURN_NON_STD").is_some() {
         let _ = native_return::c_native_make_shared_non_std_throws(0);
-        panic!("non-std exception crossed the bridge");
+        std::process::exit(UNEXPECTED_RETURN);
     }
 
-    let exe = std::env::current_exe().unwrap();
-    let status = std::process::Command::new(exe)
-        .arg("--exact")
-        .arg("test_native_return_non_std_exception_terminates")
-        .arg("--nocapture")
-        .env("CXX_TEST_NATIVE_RETURN_NON_STD", "1")
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .unwrap();
-    assert!(!status.success());
+    assert_boundary_abort(
+        "test_native_return_non_std_exception_terminates",
+        "CXX_TEST_NATIVE_RETURN_NON_STD",
+        "1",
+        "CXX_TEST_NON_STD_THROW",
+    );
 }
 
 #[test]
 fn test_native_arg() {
     use cxx_test_suite::module::native_arg;
 
+    let _guard = CXX_TEST_LOCK.lock().unwrap();
     assert_eq!(0, native_arg::c_arg_live());
     assert_eq!(0, native_arg::c_arg_node_live());
 
@@ -672,14 +719,7 @@ fn test_callback() {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    struct DropCounter(Arc<AtomicUsize>);
-
-    impl Drop for DropCounter {
-        fn drop(&mut self) {
-            self.0.fetch_add(1, Ordering::SeqCst);
-        }
-    }
-
+    let _guard = CXX_TEST_LOCK.lock().unwrap();
     let drops = Arc::new(AtomicUsize::new(0));
 
     // Saved and called after the installing scope is gone.
@@ -727,6 +767,46 @@ fn test_callback() {
     assert_eq!(7, callback::c_callback_invoke(5).unwrap());
     callback::c_callback_clear();
     assert_eq!(1, new_drops.load(Ordering::SeqCst));
+}
+
+// Overwriting the last copy can run a destructor which reenters the slot.
+#[test]
+fn test_callback_copy_reentrant_drop() {
+    use cxx_test_suite::module::{Transform, callback};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct ReenterOnDrop(Arc<AtomicBool>);
+    impl Drop for ReenterOnDrop {
+        fn drop(&mut self) {
+            self.0
+                .store(!callback::c_callback_has_copy(), Ordering::SeqCst);
+        }
+    }
+
+    let _guard = CXX_TEST_LOCK.lock().unwrap();
+    let dropped = Arc::new(AtomicBool::new(false));
+    let captured = ReenterOnDrop(dropped.clone());
+    callback::c_callback_install(Box::new(Transform::new(move |n| {
+        let _keep = &captured;
+        n
+    })))
+    .unwrap();
+    callback::c_callback_copy_saved();
+    callback::c_callback_clear();
+    assert!(!dropped.load(Ordering::SeqCst));
+    callback::c_callback_copy_saved();
+    assert!(dropped.load(Ordering::SeqCst));
+}
+
+#[test]
+fn test_callback_reentrant_and_concurrent() {
+    use cxx_test_suite::module::Transform;
+    use cxx_test_suite::module::callback;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let _guard = CXX_TEST_LOCK.lock().unwrap();
 
     // A callback that unregisters itself while running: the slot is cleared
     // reentrantly, the in-flight call keeps its own strong reference, and the
@@ -810,7 +890,7 @@ fn test_callback_panic_terminates() {
             })))
             .unwrap();
             let _ = callback::c_callback_invoke(1);
-            panic!("panic crossed the callback boundary");
+            std::process::exit(UNEXPECTED_RETURN);
         }
         Ok("drop") => {
             let captured = PanicOnDrop;
@@ -820,23 +900,21 @@ fn test_callback_panic_terminates() {
             })))
             .unwrap();
             callback::c_callback_clear();
-            panic!("panic crossed the destructor boundary");
+            std::process::exit(UNEXPECTED_RETURN);
         }
         _ => {}
     }
 
-    let exe = std::env::current_exe().unwrap();
-    for mode in ["invoke", "drop"] {
-        let status = std::process::Command::new(&exe)
-            .arg("--exact")
-            .arg("test_callback_panic_terminates")
-            .arg("--nocapture")
-            .env("CXX_TEST_CALLBACK_PANIC", mode)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .unwrap();
-        assert!(!status.success(), "panic in {mode} did not terminate");
+    for (mode, marker) in [
+        ("invoke", "callback panicked"),
+        ("drop", "captured drop panicked"),
+    ] {
+        assert_boundary_abort(
+            "test_callback_panic_terminates",
+            "CXX_TEST_CALLBACK_PANIC",
+            mode,
+            marker,
+        );
     }
 }
 
@@ -844,6 +922,7 @@ fn test_callback_panic_terminates() {
 fn test_cxx_function() {
     use cxx_test_suite::module::templates;
 
+    let _guard = CXX_TEST_LOCK.lock().unwrap();
     let add7 = templates::c_cxx_fn_make(7);
     assert!(templates::c_cxx_fn_has_value(&add7));
     assert_eq!(12, templates::c_cxx_fn_call(&add7, 5).unwrap());

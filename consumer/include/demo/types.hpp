@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <utility>
 
 #include "rust/cxx.h"
@@ -104,8 +105,58 @@ private:
 std::unique_ptr<CxxFunction> make_cxx_function(std::int32_t offset);
 std::int32_t call_cxx_function(const CxxFunction &function, std::int32_t n);
 
-// The function object installed by `install`.
-std::function<std::int32_t(std::int32_t)> &transform_slot();
+// std::optional through the C1/C2 codecs. A scalar value travels in a shared
+// struct with an explicit presence flag; a move-only value travels in a
+// UniquePtr where null means absence.
+struct OptInt;
+
+struct OptIntCodec {
+  using Native = std::optional<std::int32_t>;
+  using Repr = OptInt;
+  static Native lift(Repr value);
+  static Repr lower(Native value);
+};
+
+class MoveOnly {
+public:
+  explicit MoveOnly(std::int32_t value) : value_(value) {}
+  MoveOnly(const MoveOnly &) = delete;
+  MoveOnly &operator=(const MoveOnly &) = delete;
+  MoveOnly(MoveOnly &&other) noexcept : value_(other.value_) {
+    other.value_ = -1;
+  }
+  MoveOnly &operator=(MoveOnly &&other) noexcept {
+    value_ = other.value_;
+    other.value_ = -1;
+    return *this;
+  }
+  std::int32_t value() const { return value_; }
+
+private:
+  std::int32_t value_;
+};
+
+struct MoveOnlyCodec {
+  using Native = std::optional<MoveOnly>;
+  using Repr = std::unique_ptr<MoveOnly>;
+  static Native lift(Repr value);
+  static Repr lower(Native value);
+};
+
+struct FailingMoveCodec {
+  using Native = std::optional<MoveOnly>;
+  using Repr = std::unique_ptr<MoveOnly>;
+  static Native lift(Repr value);
+  static Repr lower(Native value);
+};
+
+std::optional<std::int32_t> roundtrip_opt_int(std::optional<std::int32_t> value);
+std::optional<MoveOnly> roundtrip_opt_move(std::optional<MoveOnly> value);
+std::optional<MoveOnly> failing_opt_move(std::optional<MoveOnly> value);
+std::unique_ptr<MoveOnly> make_move_only(std::int32_t value);
+
+// The manual and codec paths use separate slots, with identical lifetimes.
+void save_transform(std::function<std::int32_t(std::int32_t)> transform);
 
 // The handwritten stand-in for an owning callback.
 //
@@ -124,8 +175,7 @@ template <typename Transform>
 void install(rust::Box<Transform> transform) {
   auto shared =
       std::shared_ptr<rust::Box<Transform>>(new rust::Box<Transform>(std::move(transform)));
-  transform_slot() = std::function<std::int32_t(std::int32_t)>(
-      [shared](std::int32_t n) { return call(**shared, n); });
+  save_transform([shared](std::int32_t n) { return call(**shared, n); });
 }
 std::int32_t invoke_saved(std::int32_t n);
 void clear();

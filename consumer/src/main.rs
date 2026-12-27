@@ -41,23 +41,63 @@ fn main() {
 
     // The same owning callback through the extension path: Box<Closure> is
     // lifted by ClosureFn into std::function<int32_t(int32_t)>.
-    let offset = 7;
-    let closure = templates::Closure::new(move |n| n + offset);
+    let offset = std::sync::Arc::new(7);
+    let weak = std::sync::Arc::downgrade(&offset);
+    let closure = templates::Closure::new(move |n| {
+        templates::ffi::clear_closure();
+        n + *offset
+    });
     templates::ffi::install_closure(Box::new(closure)).unwrap();
-    assert_eq!(12, templates::ffi::invoke_closure(5));
-    templates::ffi::clear_closure();
+    assert_eq!(12, templates::ffi::invoke_closure(5).unwrap());
+    assert!(weak.upgrade().is_none());
+    assert_eq!(-1, templates::ffi::invoke_closure(5).unwrap());
 
     // A C++-created owning function called explicitly from Rust.
     let add5 = templates::ffi::make_cxx_function(5);
     assert_eq!(12, templates::ffi::call_cxx_function(&add5, 7));
 
+    // std::optional<int32_t> through the shared-struct carrier: absent, zero,
+    // negative and extreme values keep their presence flag and value.
+    let absent = templates::ffi::roundtrip_opt_int(templates::ffi::OptInt {
+        present: false,
+        value: 0,
+    })
+    .unwrap();
+    assert!(!absent.present);
+    assert_eq!(0, absent.value);
+    for value in [0, -1, i32::MIN, i32::MAX] {
+        let some = templates::ffi::roundtrip_opt_int(templates::ffi::OptInt {
+            present: true,
+            value,
+        })
+        .unwrap();
+        assert!(some.present);
+        assert_eq!(value, some.value);
+    }
+
+    // std::optional<MoveOnly> through UniquePtr: null means absence, and a
+    // present value is moved, not copied.
+    let none = templates::ffi::roundtrip_opt_move(cxx::UniquePtr::null()).unwrap();
+    assert!(none.is_null());
+    let some = templates::ffi::roundtrip_opt_move(templates::ffi::make_move_only(5)).unwrap();
+    assert_eq!(5, some.value());
+
+    // A failing lift leaves the target uncalled and reports the error.
+    let err = templates::ffi::failing_opt_move(templates::ffi::make_move_only(3))
+        .err()
+        .unwrap();
+    assert_eq!("move failed", err.what());
+
     // The handwritten owning callback, the reference for a future extension.
     // `manual::Transform` is the Rust struct; the bridge refers to it.
     let offset = 7;
-    let transform = manual::Transform::new(move |n| n + offset);
-    manual::ffi::install(Box::new(transform));
-    assert_eq!(12, manual::ffi::invoke_saved(5));
-    manual::ffi::clear();
+    let transform = manual::Transform::new(move |n| {
+        manual::ffi::clear();
+        n + offset
+    });
+    manual::ffi::install(Box::new(transform)).unwrap();
+    assert_eq!(12, manual::ffi::invoke_saved(5).unwrap());
+    assert_eq!(-1, manual::ffi::invoke_saved(5).unwrap());
 
     println!("ok");
 }

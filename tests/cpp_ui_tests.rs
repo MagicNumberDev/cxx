@@ -1,7 +1,144 @@
 mod cpp_compile;
 
+use std::sync::OnceLock;
+
 use indoc::indoc;
 use quote::quote;
+
+/// Whether the C++ compiler in use provides `__builtin_is_cpp_trivially_relocatable`.
+/// With strict checking enabled, Clang also checks trivial relocatability.
+fn compiler_has_cpp_trivially_relocatable() -> bool {
+    static HAS: OnceLock<bool> = OnceLock::new();
+    *HAS.get_or_init(|| {
+        let test = cpp_compile::Test::new(quote! {
+            #[cxx::bridge]
+            mod ffi {
+                unsafe extern "C++" {
+                    include!("probe.h");
+                }
+            }
+        });
+        test.write_file(
+            "probe.h",
+            indoc! {"
+                #if defined(__clang__)
+                #if __has_builtin(__builtin_is_cpp_trivially_relocatable)
+                #error cxx_has_cpp_trivially_relocatable
+                #endif
+                #endif
+            "},
+        );
+        test.compile()
+            .errors()
+            .iter()
+            .any(|line| line.contains("cxx_has_cpp_trivially_relocatable"))
+    })
+}
+
+/// Compiles a bridge that passes the C++ type `T` declared in `header` by
+/// value to a C++ function `take`.
+fn compile_by_value_alias(header: &str) -> cpp_compile::CompilationResult {
+    let test = cpp_compile::Test::new(quote! {
+        #[cxx::bridge]
+        mod ffi {
+            unsafe extern "C++" {
+                include!("include.h");
+                type T = crate::T;
+                fn take(arg: T);
+            }
+        }
+    });
+    test.write_file("include.h", header);
+    test.compile()
+}
+
+// Upstream accepts these types. Only strict mode on a compiler with the
+// builtin should reject them.
+fn check_relocation_modes(header: &str) {
+    compile_by_value_alias(header).assert_success();
+    let strict = format!("#define CXXBRIDGE1_STRICT_RELOCATABILITY\n{header}");
+    let result = compile_by_value_alias(&strict);
+    if compiler_has_cpp_trivially_relocatable() {
+        assert!(
+            result
+                .expect_single_error()
+                .contains("trivially relocatable")
+        );
+    } else {
+        result.assert_success();
+    }
+}
+
+#[test]
+fn test_by_value_type_with_custom_copy_assignment() {
+    check_relocation_modes(indoc! {"
+        struct T {
+          T &operator=(const T &);
+          int x;
+        };
+        void take(T arg);
+    "});
+}
+
+#[test]
+fn test_by_value_type_with_custom_move_assignment() {
+    check_relocation_modes(indoc! {"
+        struct T {
+          T(T &&) = default;
+          T &operator=(T &&);
+          int x;
+        };
+        void take(T arg);
+    "});
+}
+
+/// A defaulted virtual destructor is accepted by
+/// `__builtin_is_cpp_trivially_relocatable`, but Rust would never run it, so
+/// `rust::IsRelocatable` must keep requiring trivial destructibility.
+#[test]
+fn test_by_value_type_with_virtual_destructor() {
+    let result = compile_by_value_alias(indoc! {"
+        struct T {
+          virtual ~T() = default;
+          int x;
+        };
+        void take(T arg);
+    "});
+    assert!(
+        result
+            .expect_single_error()
+            .contains("trivially destructible")
+    );
+}
+
+/// The stricter criterion must keep accepting ordinary C structs.
+#[test]
+fn test_by_value_plain_struct() {
+    let result = compile_by_value_alias(indoc! {"
+        struct T {
+          int x;
+          double y;
+        };
+        void take(T arg);
+    "});
+    result.assert_success();
+}
+
+/// A type rejected by the default criterion can still opt in.
+#[test]
+fn test_by_value_type_opting_into_relocatability() {
+    let result = compile_by_value_alias(indoc! {"
+        #define CXXBRIDGE1_STRICT_RELOCATABILITY
+        #include <type_traits>
+        struct T {
+          T &operator=(const T &);
+          int x;
+          using IsRelocatable = std::true_type;
+        };
+        void take(T arg);
+    "});
+    result.assert_success();
+}
 
 /// This is a regression test for `static_assert(::rust::is_complete...)`
 /// which we started to emit in <https://github.com/dtolnay/cxx/commit/534627667>
@@ -137,6 +274,7 @@ fn test_template_instance_unique_ptr_of_undefined_specialization() {
         "include.h",
         indoc! {"
             #pragma once
+            #include \"rust/cxx.h\"
             #include <cstddef>
             #include <memory>
             namespace tests {
@@ -177,6 +315,7 @@ fn test_template_instance_with_private_destructor() {
         "include.h",
         indoc! {"
             #pragma once
+            #include \"rust/cxx.h\"
             #include <cstddef>
             #include <memory>
             namespace tests {
@@ -240,6 +379,7 @@ fn test_nested_template_instances() {
         "include.h",
         indoc! {"
             #pragma once
+            #include \"rust/cxx.h\"
             #include <cstddef>
             #include <memory>
             #include <utility>
@@ -295,6 +435,7 @@ fn native_return_test(codec: &str) -> cpp_compile::Test {
         &format!(
             indoc! {"
                 #pragma once
+                #include \"rust/cxx.h\"
                 #include <memory>
                 #include <utility>
                 namespace tests {{
@@ -401,6 +542,7 @@ fn native_arg_test(codec: &str) -> cpp_compile::Test {
         &format!(
             indoc! {"
                 #pragma once
+                #include \"rust/cxx.h\"
                 #include <memory>
                 #include <utility>
                 namespace tests {{
@@ -504,13 +646,8 @@ fn callback_arg_test(codec: &str) -> cpp_compile::Test {
         &format!(
             indoc! {"
                 #pragma once
+                #include \"rust/cxx.h\"
                 #include <functional>
-                namespace rust {{
-                inline namespace cxxbridge1 {{
-                template <typename T>
-                class Box;
-                }}
-                }}
                 namespace tests {{
                 struct Transform;
                 {codec}
@@ -566,4 +703,146 @@ fn test_callback_arg_requires_exceptions() {
     "});
     test.compile_without_exceptions()
         .expect_error_containing("#[cxx_arg] requires C++ exceptions to be enabled");
+}
+
+fn optional_arg_test(codec: &str) -> cpp_compile::Test {
+    let test = cpp_compile::Test::new(quote! {
+        #[cxx::bridge(namespace = "tests")]
+        mod ffi {
+            struct OptInt {
+                present: bool,
+                value: i32,
+            }
+
+            unsafe extern "C++" {
+                include!("include.h");
+
+                #[cxx_return(via = "tests::Codec")]
+                #[cxx_arg(name = "value", via = "tests::ArgCodec")]
+                fn roundtrip(value: OptInt) -> Result<OptInt>;
+            }
+        }
+    });
+    test.write_file(
+        "include.h",
+        &format!(
+            indoc! {"
+                #pragma once
+                #include \"rust/cxx.h\"
+                #include <cstdint>
+                #include <optional>
+                namespace tests {{
+                struct OptInt;
+                struct ArgCodec {{
+                  using Native = std::optional<std::int32_t>;
+                  using Repr = OptInt;
+                  static Native lift(Repr value);
+                  static Repr lower(Native value);
+                }};
+                {codec}
+                std::optional<std::int32_t> roundtrip(std::optional<std::int32_t> value);
+                }} // namespace tests
+            "},
+            codec = codec,
+        ),
+    );
+    test
+}
+
+#[test]
+fn test_optional_int_codec() {
+    let test = optional_arg_test(indoc! {"
+        struct Codec {
+          using Native = std::optional<std::int32_t>;
+          using Repr = OptInt;
+          static Native lift(Repr value);
+          static Repr lower(Native value);
+        };
+    "});
+    test.compile().assert_success();
+}
+
+#[test]
+fn test_optional_return_repr_mismatch() {
+    let test = optional_arg_test(indoc! {"
+        struct Codec {
+          using Native = std::optional<std::int32_t>;
+          using Repr = int;
+          static Native lift(OptInt value);
+          static OptInt lower(Native value);
+        };
+    "});
+    let err_msg = test.compile().expect_single_error();
+    assert!(
+        err_msg.contains("Codec::Repr must be the bridge return type"),
+        "{err_msg}",
+    );
+}
+
+#[test]
+fn test_optional_return_lower_mismatch() {
+    let test = optional_arg_test(indoc! {"
+        struct Codec {
+          using Native = std::optional<std::int32_t>;
+          using Repr = OptInt;
+          static Native lift(Repr value);
+          static Repr lower(const Native &value);
+        };
+    "});
+    let err_msg = test.compile().expect_single_error();
+    assert!(
+        err_msg.contains("Codec::lower must be Repr(Native)"),
+        "{err_msg}",
+    );
+}
+
+/// Extension-generated C++ refuses to compile against a runtime header that
+/// does not define the extension protocol version, such as upstream cxx.h.
+#[test]
+fn test_extension_requires_matching_header() {
+    let test = cpp_compile::Test::new(quote! {
+        #[cxx::bridge(namespace = "tests")]
+        mod ffi {
+            struct OptInt {
+                present: bool,
+                value: i32,
+            }
+
+            unsafe extern "C++" {
+                include!("include.h");
+
+                #[cxx_return(via = "tests::Codec")]
+                #[cxx_arg(name = "value", via = "tests::Codec")]
+                fn roundtrip(value: OptInt) -> Result<OptInt>;
+            }
+        }
+    });
+    test.write_file("rust/cxx.h", "#pragma once\n");
+    test.write_file(
+        "include.h",
+        indoc! {"
+            #pragma once
+            #include \"rust/cxx.h\"
+            #include <cstdint>
+            #include <optional>
+            namespace tests {
+            struct OptInt;
+            struct Codec {
+              using Native = std::optional<std::int32_t>;
+              using Repr = OptInt;
+              static Native lift(Repr value);
+              static Repr lower(Native value);
+            };
+            std::optional<std::int32_t> roundtrip(std::optional<std::int32_t> value);
+            } // namespace tests
+        "},
+    );
+    test.compile()
+        .expect_error_containing("requires the matching rust/cxx.h");
+    test.write_file(
+        "rust/cxx.h",
+        "#pragma once\n#define CXXBRIDGE1_EXTENSIONS_VERSION 2\n",
+    );
+    test.compile()
+        .expect_error_containing("cxx extensions protocol version mismatch");
 }

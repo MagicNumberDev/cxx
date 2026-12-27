@@ -29,8 +29,8 @@ pub mod ffi {
         fn make_handle(id: usize) -> UniquePtr<NodeHandle>;
         fn release_handle(handle: UniquePtr<NodeHandle>) -> usize;
 
-        fn install(transform: Box<Transform>);
-        fn invoke_saved(n: i32) -> i32;
+        fn install(transform: Box<Transform>) -> Result<()>;
+        fn invoke_saved(n: i32) -> Result<i32>;
         fn clear();
     }
 }

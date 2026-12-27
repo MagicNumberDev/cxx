@@ -21,6 +21,10 @@ fn test_extern_c_function() {
     // To avoid continual breakage we won't test every byte.
     // Let's look for the major features.
     assert!(output.contains(&format!("void {CXXPREFIX}$do_cpp_thing(::rust::Str foo)")));
+    // A bridge without extension features does not require the extension
+    // protocol version.
+    assert!(!output.contains("CXXBRIDGE1_EXTENSIONS_VERSION"));
+    assert!(!output.lines().any(|line| line == "#include \"rust/cxx.h\""));
 }
 
 #[test]
@@ -125,6 +129,14 @@ fn test_template_instance() {
     assert!(!header.contains("Pair"));
     assert!(!header.contains("NodeHandle"));
     assert!(!header.contains("Entry"));
+    // The SDK header doesn't have to include rust/cxx.h itself.
+    for output in [header, implementation] {
+        let include = output.find("#include \"rust/cxx.h\"").unwrap();
+        let guard = output
+            .find("#if !defined(CXXBRIDGE1_EXTENSIONS_VERSION)")
+            .unwrap();
+        assert!(include < guard);
+    }
 
     let handle = "::demo::Handle< ::demo::Node>";
     let entry = "::demo::Pair< ::demo::Handle< ::demo::Node>, ::demo::Node>";
@@ -138,8 +150,8 @@ fn test_template_instance() {
         "{entry} *demo${CXXPREFIX}$make_entry() noexcept {{"
     )));
 
-    let handle = "cxxbridge1$unique_ptr$demo$Handle$cxxbridge1$n$2$demo$Node$";
-    let entry = "cxxbridge1$unique_ptr$demo$Pair$cxxbridge1$t$7$demo$Handle$cxxbridge1$n$2$demo$Node$cxxbridge1$n$2$demo$Node$";
+    let handle = "cxxbridge1$unique_ptr$cxxbridge1$ext$1$demo$Handle$cxxbridge1$n$2$demo$Node$";
+    let entry = "cxxbridge1$unique_ptr$cxxbridge1$ext$1$demo$Pair$cxxbridge1$t$7$demo$Handle$cxxbridge1$n$2$demo$Node$cxxbridge1$n$2$demo$Node$";
     for symbol in [handle, entry] {
         for operation in ["null", "raw", "get", "release", "drop"] {
             assert!(
@@ -148,6 +160,75 @@ fn test_template_instance() {
             );
         }
     }
+}
+
+#[test]
+fn test_extension_header_included_once() {
+    let source = BRIDGE2.replace("demo/types.hpp", "rust/cxx.h");
+    let generated = generate_header_and_cc(source.parse().unwrap(), &Opt::default()).unwrap();
+    for bytes in [&generated.header, &generated.implementation] {
+        let output = str::from_utf8(bytes).unwrap();
+        assert_eq!(output.matches("#include \"rust/cxx.h\"").count(), 1);
+    }
+}
+
+#[test]
+fn test_shared_type_cannot_alias_template_instance() {
+    let source = include_str!("ui/template_shared_collision.rs");
+    let Err(err) = generate_header_and_cc(source.parse().unwrap(), &Opt::default()) else {
+        panic!("accepted a shared type with a different C++ spelling");
+    };
+    assert!(err.to_string().contains("a shared type cannot also name"));
+}
+
+#[test]
+fn test_template_expansion_limits() {
+    use std::fmt::Write as _;
+
+    fn check(declarations: &str, expected: Option<&str>) {
+        let source = format!(
+            r#"#[cxx::bridge] mod ffi {{ unsafe extern "C++" {{
+                type Node;
+                #[cxx_template] type H<T>;
+                #[cxx_template] type Pair<T, U>;
+                {declarations}
+            }} }}"#
+        );
+        let result = generate_header_and_cc(source.parse().unwrap(), &Opt::default());
+        if let Some(message) = expected {
+            let Err(err) = result else {
+                panic!("expected {message}")
+            };
+            assert!(err.to_string().contains(message), "{err}");
+        } else {
+            result.unwrap();
+        }
+    }
+
+    let too_deep = Some("template instance is nested too deeply");
+    let mut chain = Vec::new();
+    let mut inner = "Node".to_owned();
+    let mut inline = inner.clone();
+    for i in 1..=17 {
+        chain.push(format!("#[cxx_instance(H<{inner}>)] type T{i};"));
+        inner = format!("T{i}");
+        inline = format!("H<{inline}>");
+        if i >= 16 {
+            let expected = if i == 16 { None } else { too_deep };
+            check(&chain.join("\n"), expected);
+            let reverse: Vec<_> = chain.iter().rev().cloned().collect();
+            check(&reverse.join("\n"), expected);
+            check(&format!("#[cxx_instance({inline})] type Root;"), expected);
+        }
+    }
+
+    let mut tree = String::new();
+    let mut child = "Node".to_owned();
+    for i in 1..=12 {
+        writeln!(tree, "#[cxx_instance(Pair<{child}, {child}>)] type T{i};").unwrap();
+        child = format!("T{i}");
+    }
+    check(&tree, Some("expanded template instance is too large"));
 }
 
 // The generator reports the same problems with template instances as the
@@ -385,4 +466,53 @@ fn test_callback_arg() {
         "::demo::TransformFn::Native native$transform = ::demo::TransformFn::lift(::std::move(arg$transform));",
     ));
     assert!(implementation.contains("install$(::std::move(native$transform));"));
+}
+
+const BRIDGE7: &str = r#"
+    #[cxx::bridge(namespace = "demo")]
+    mod ffi {
+        struct OptInt {
+            present: bool,
+            value: i32,
+        }
+
+        unsafe extern "C++" {
+            include!("demo/types.hpp");
+
+            #[cxx_return(via = "demo::OptCodec")]
+            #[cxx_arg(name = "value", via = "demo::OptCodec")]
+            fn roundtrip(value: OptInt) -> Result<OptInt>;
+        }
+    }
+"#;
+
+// Without `native`, both directions take the native type from the codec:
+// Codec::Native is the function pointer's parameter and return type, and the
+// shared struct is taken over and lowered by the codec.
+#[test]
+fn test_native_less_codec() {
+    let opt = Opt::default();
+    let source = BRIDGE7.parse().unwrap();
+    let generated = generate_header_and_cc(source, &opt).unwrap();
+    let implementation = str::from_utf8(&generated.implementation).unwrap();
+
+    assert!(implementation.contains(
+        "static_assert(::std::is_same<::demo::OptCodec::Repr, ::demo::OptInt>::value, \"Codec::Repr must be the bridge return type\");",
+    ));
+    assert!(implementation.contains(
+        "static_assert(::std::is_convertible<decltype(+::demo::OptCodec::lower), ::demo::OptInt (*)(::demo::OptCodec::Native)>::value, \"Codec::lower must be Repr(Native)\");",
+    ));
+    assert!(implementation.contains(
+        "static_assert(::std::is_convertible<decltype(+::demo::OptCodec::lift), ::demo::OptCodec::Native (*)(::demo::OptInt)>::value, \"Codec::lift must be Native(Repr)\");",
+    ));
+    assert!(implementation.contains(
+        "::demo::OptCodec::Native (*roundtrip$)(::demo::OptCodec::Native) = ::demo::roundtrip;",
+    ));
+    assert!(implementation.contains("::demo::OptInt arg$value(::std::move(*value));",));
+    assert!(implementation.contains(
+        "::demo::OptCodec::Native native$value = ::demo::OptCodec::lift(::std::move(arg$value));",
+    ));
+    assert!(implementation.contains(
+        "new (return$) ::demo::OptInt(::demo::OptCodec::lower(roundtrip$(::std::move(native$value))));",
+    ));
 }

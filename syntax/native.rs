@@ -23,7 +23,8 @@ use syn::{Error, LitStr, Meta, Token};
 
 pub(crate) struct NativeReturn {
     /// The type that the C++ function returns, by its name in the bridge.
-    pub native: NamedType,
+    /// Absent when the native type is only named by `Codec::Native`.
+    pub native: Option<NamedType>,
     /// The codec that turns that value into the bridge's return type, by its
     /// C++ name. It provides `Native`, `Repr` and `static Repr lower(Native)`.
     pub codec: Pair,
@@ -49,7 +50,7 @@ pub(crate) struct NativeArg {
     /// The Rust name of the argument being converted, from `name = "..."`.
     pub name: Ident,
     /// The type that the C++ function takes, by its name in the bridge.
-    /// Absent for a callback argument, whose native type is `Codec::Native`.
+    /// Absent when the native type is only named by `Codec::Native`.
     pub native: Option<NamedType>,
     /// The codec that turns the bridge argument into that type, by its C++
     /// name. It provides `Native`, `Repr` and `static Native lift(Repr)`.
@@ -86,7 +87,7 @@ impl NativeReturn {
             Meta::List(meta) => meta.parse_args::<Self>(),
             _ => Err(Error::new_spanned(
                 meta,
-                "expected `native = Type, via = \"path::Codec\"`, like \
+                "expected `native = Type, via = \"path::Codec\"`, or `via = \"path::Codec\"`, like \
                  #[cxx_return(native = NodeHandle, via = \"demo::NodeCodec\")]",
             )),
         }
@@ -95,17 +96,19 @@ impl NativeReturn {
 
 impl Parse for NativeReturn {
     fn parse(input: ParseStream) -> Result<Self> {
-        input.parse::<kw::native>()?;
-        input.parse::<Token![=]>()?;
-        let native: Ident = input.parse()?;
-        input.parse::<Token![,]>()?;
+        let native = if input.peek(kw::native) {
+            input.parse::<kw::native>()?;
+            input.parse::<Token![=]>()?;
+            let native: Ident = input.parse()?;
+            input.parse::<Token![,]>()?;
+            Some(NamedType::new(native))
+        } else {
+            None
+        };
         input.parse::<kw::via>()?;
         input.parse::<Token![=]>()?;
         let codec = parse_codec(input)?;
-        Ok(NativeReturn {
-            native: NamedType::new(native),
-            codec,
-        })
+        Ok(NativeReturn { native, codec })
     }
 }
 

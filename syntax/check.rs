@@ -370,9 +370,23 @@ fn check_type_fn(cx: &mut Check, ty: &Signature) {
     }
 }
 
+// An ordinary extern declaration can specify that a shared type is already
+// defined in a header. An instance instead changes the C++ spelling of every
+// use, while Rust would still use the shared layout. Check after collection so
+// neither declaration order nor an instance alias can bypass this restriction.
+fn check_shared_name(cx: &mut Check, name: &Ident) {
+    check_reserved_name(cx, name);
+    if cx.types.instance_index.contains_key(name) {
+        cx.error(
+            name,
+            "a shared type cannot also name a C++ template instance",
+        );
+    }
+}
+
 fn check_api_struct(cx: &mut Check, strct: &Struct) {
     let name = &strct.name;
-    check_reserved_name(cx, &name.rust);
+    check_shared_name(cx, &name.rust);
     check_lifetimes(cx, &strct.generics);
 
     if strct.fields.is_empty() {
@@ -429,7 +443,7 @@ fn check_api_struct(cx: &mut Check, strct: &Struct) {
 }
 
 fn check_api_enum(cx: &mut Check, enm: &Enum) {
-    check_reserved_name(cx, &enm.name.rust);
+    check_shared_name(cx, &enm.name.rust);
     check_lifetimes(cx, &enm.generics);
 
     if enm.variants.is_empty() && !enm.explicit_repr {
@@ -661,37 +675,61 @@ fn check_native_type(cx: &mut Check, ty: &NamedType, what: &str) {
 }
 
 fn check_native_return(cx: &mut Check, efn: &ExternFn, native_return: &NativeReturn) {
-    let span = &native_return.native;
+    let span: TokenStream = match &native_return.native {
+        Some(native) => native.to_token_stream(),
+        None => native_return.codec.rust.to_token_stream(),
+    };
     if efn.lang != Lang::Cxx {
         cx.error(
-            span,
+            &span,
             "#[cxx_return] is only supported on functions declared in an extern \"C++\" block",
         );
     }
     if !efn.throws {
         cx.error(
-            span,
+            &span,
             "#[cxx_return] requires the function to return Result<...>",
         );
     }
-    match &efn.ret {
-        Some(Type::SharedPtr(_) | Type::UniquePtr(_) | Type::RustBox(_) | Type::RustVec(_)) => {}
-        Some(ty) => {
-            let desc = describe(cx.types, ty);
-            cx.error(
-                ty,
-                format!(
-                    "#[cxx_return] requires an owning return type such as SharedPtr or UniquePtr, not {}",
-                    desc,
-                ),
-            );
+    let is_owning = matches!(
+        &efn.ret,
+        Some(Type::SharedPtr(_) | Type::UniquePtr(_) | Type::RustBox(_) | Type::RustVec(_))
+    );
+    let allow_value =
+        native_return.native.is_none() && matches!(&efn.ret, Some(ty) if !is_borrowed_type(ty));
+    if !is_owning && !allow_value {
+        match &efn.ret {
+            Some(ty) => {
+                let desc = describe(cx.types, ty);
+                let msg = if native_return.native.is_none() {
+                    format!(
+                        "#[cxx_return] requires an owning or by-value return type such as SharedPtr or UniquePtr, not {}",
+                        desc,
+                    )
+                } else {
+                    format!(
+                        "#[cxx_return] requires an owning return type such as SharedPtr or UniquePtr, not {}",
+                        desc,
+                    )
+                };
+                cx.error(ty, msg);
+            }
+            None => cx.error(
+                &span,
+                "#[cxx_return] requires the function to return a value inside Result<...>",
+            ),
         }
-        None => cx.error(
-            span,
-            "#[cxx_return] requires the function to return a value inside Result<...>",
-        ),
     }
-    check_native_type(cx, span, "return");
+    if let Some(native) = &native_return.native {
+        check_native_type(cx, native, "return");
+    }
+}
+
+fn is_borrowed_type(ty: &Type) -> bool {
+    matches!(
+        ty,
+        Type::Ref(_) | Type::Ptr(_) | Type::Str(_) | Type::SliceRef(_) | Type::Fn(_)
+    )
 }
 
 fn check_native_args(cx: &mut Check, efn: &ExternFn) {
@@ -745,20 +783,15 @@ fn check_native_args(cx: &mut Check, efn: &ExternFn) {
                 }
             }
             check_native_type(cx, native, "argument");
-        } else {
-            let is_rust_box = match &arg.ty {
-                Type::RustBox(ty1) => match &ty1.inner {
-                    Type::Ident(ident) => cx.types.rust.contains(&ident.rust),
-                    _ => false,
-                },
-                _ => false,
-            };
-            if !is_rust_box {
-                cx.error(
-                    &arg.ty,
-                    "#[cxx_arg] without `native` requires an argument of type Box<T> where T is an extern \"Rust\" type",
-                );
-            }
+        } else if is_borrowed_type(&arg.ty) {
+            let desc = describe(cx.types, &arg.ty);
+            cx.error(
+                &arg.ty,
+                format!(
+                    "#[cxx_arg] requires an owning or by-value argument type such as SharedPtr or UniquePtr, not {}",
+                    desc,
+                ),
+            );
         }
     }
 }

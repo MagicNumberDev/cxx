@@ -132,6 +132,9 @@ jobs:
       - run: cargo run --manifest-path demo/Cargo.toml
       - run: cargo test --workspace ${{steps.testsuite.outputs.exclude}}
         if: contains(matrix.flags, '-fno-exceptions') == false
+      - name: Test standalone extension consumer
+        if: matrix.rust == 'stable' || matrix.name == 'Clang' || matrix.name == 'Cargo on Windows (msvc)'
+        run: cargo run --locked --manifest-path consumer/Cargo.toml --target-dir target/consumer
       - run: cargo check --no-default-features --features alloc
         env:
           RUSTFLAGS: --cfg compile_error_if_std ${{env.RUSTFLAGS}}
