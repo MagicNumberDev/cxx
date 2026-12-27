@@ -49,6 +49,7 @@ impl Hash for Type {
             Type::UniquePtr(t) => t.hash(state),
             Type::SharedPtr(t) => t.hash(state),
             Type::WeakPtr(t) => t.hash(state),
+            Type::NativeRef(t) => t.hash(state),
             Type::Ref(t) => t.hash(state),
             Type::Ptr(t) => t.hash(state),
             Type::Str(t) => t.hash(state),
@@ -74,6 +75,7 @@ impl PartialEq for Type {
             (Type::UniquePtr(lhs), Type::UniquePtr(rhs)) => lhs == rhs,
             (Type::SharedPtr(lhs), Type::SharedPtr(rhs)) => lhs == rhs,
             (Type::WeakPtr(lhs), Type::WeakPtr(rhs)) => lhs == rhs,
+            (Type::NativeRef(lhs), Type::NativeRef(rhs)) => lhs == rhs,
             (Type::Ref(lhs), Type::Ref(rhs)) => lhs == rhs,
             (Type::Str(lhs), Type::Str(rhs)) => lhs == rhs,
             (Type::RustVec(lhs), Type::RustVec(rhs)) => lhs == rhs,
@@ -418,6 +420,7 @@ impl Eq for Receiver {}
 impl PartialEq for Receiver {
     fn eq(&self, other: &Self) -> bool {
         let Receiver {
+            native,
             pinned,
             ampersand: _,
             lifetime,
@@ -430,6 +433,7 @@ impl PartialEq for Receiver {
             mutability: _,
         } = self;
         let Receiver {
+            native: native2,
             pinned: pinned2,
             ampersand: _,
             lifetime: lifetime2,
@@ -441,13 +445,18 @@ impl PartialEq for Receiver {
             pin_tokens: _,
             mutability: _,
         } = other;
-        pinned == pinned2 && lifetime == lifetime2 && mutable == mutable2 && ty == ty2
+        native == native2
+            && pinned == pinned2
+            && lifetime == lifetime2
+            && mutable == mutable2
+            && ty == ty2
     }
 }
 
 impl Hash for Receiver {
     fn hash<H: Hasher>(&self, state: &mut H) {
         let Receiver {
+            native,
             pinned,
             ampersand: _,
             lifetime,
@@ -459,6 +468,7 @@ impl Hash for Receiver {
             pin_tokens: _,
             mutability: _,
         } = self;
+        native.hash(state);
         pinned.hash(state);
         lifetime.hash(state);
         mutable.hash(state);

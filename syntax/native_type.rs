@@ -11,10 +11,18 @@ use std::fmt::Write;
 pub(crate) const MAX_DEPTH: u32 = 16;
 pub(crate) const MAX_NODES: usize = 4096;
 
+/// An outer lvalue qualifier. The borrow lifetime belongs to the Rust
+/// declaration and is never part of C++ linkage identity.
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+pub(crate) struct Lvalue {
+    pub mutable: bool,
+}
+
 /// A qualified name with ordered type arguments. A non-type template
 /// argument would need a distinct argument kind and encoding.
 #[derive(Clone, Eq, Hash, PartialEq)]
 pub(crate) struct NativeType {
+    pub reference: Option<Lvalue>,
     pub name: Vec<String>,
     pub args: Vec<NativeType>,
     pub depth: u32,
@@ -31,6 +39,7 @@ impl NativeType {
             .collect();
         Self {
             name,
+            reference: None,
             args: Vec::new(),
             depth: 0,
             nodes: 1,
@@ -40,6 +49,7 @@ impl NativeType {
     fn builtin(path: &str) -> Self {
         Self {
             name: path.split("::").map(str::to_owned).collect(),
+            reference: None,
             args: Vec::new(),
             depth: 0,
             nodes: 1,
@@ -87,6 +97,21 @@ impl NativeType {
                     Some(Self::named(types.resolutions.get(id)?.name))
                 }
             }
+            Type::NativeRef(r) => {
+                let mut target = Self::resolve(&r.inner, types)?;
+                if target.reference.is_some() {
+                    return None;
+                }
+                target.reference = Some(Lvalue {
+                    mutable: r.mutable(),
+                });
+                if r.optional {
+                    let mut node = Self::builtin("std::optional");
+                    node.push(target).ok()?;
+                    return Some(node);
+                }
+                Some(target)
+            }
             Type::RustBox(t) => {
                 let mut node = Self::builtin("rust::Box");
                 node.push(Self::resolve(&t.inner, types)?).ok()?;
@@ -128,6 +153,9 @@ impl NativeType {
                 arg.write_cpp(out);
             }
             out.push('>');
+        }
+        if let Some(reference) = self.reference {
+            out.push_str(if reference.mutable { " &" } else { " const &" });
         }
     }
 }

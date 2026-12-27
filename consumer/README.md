@@ -5,6 +5,8 @@ way a downstream crate would. It is not a member of the workspace.
 
 | Path | What it shows |
 | --- | --- |
+| `src/references.rs` | Native handles, multiple inheritance, virtual dispatch, aliasing shared pointers and exceptions. |
+| `src/native_events.rs`, `src/native_events.cc` | Scoped Rust closures and synchronous reentry through three native callback signatures. |
 | `src/manual.rs` | The handwritten bridge: a `using` in the header for the template instance, `unique_ptr` in place of by-value handles, and a `Box<Transform>` callback. This is the behavioral reference. |
 | `src/templates.rs` | Named instances of templates (`#[cxx_template]`, `#[cxx_instance(Handle<Node>)]`), a native return and argument converted by a codec (`#[cxx_return]`, `#[cxx_arg]`), an owning callback argument (`#[cxx_arg]` without `native`), and a C++-created function wrapper called explicitly from Rust. The header needs no `using` for the instance; the generated code spells it as the template does. |
 | `src/optional.rs` | Borrowed strings and immovable elements, owned optionals, restricted mutation and a fixed-size vector of optionals. |
@@ -47,6 +49,17 @@ clang++ -std=c++26 -stdlib=libc++ -shared -fPIC consumer/optional-ref/ref.cc -o 
 rustc --edition 2024 consumer/optional-ref/main.rs -L native=target -l dylib=optref -o target/optref-test
 LD_LIBRARY_PATH=target target/optref-test
 ```
+
+With a compiler and standard library supporting `__cpp_lib_optional >= 202506L`,
+run the generated bridge separately from the handwritten probe above.
+
+```sh
+cargo run --locked --manifest-path consumer/Cargo.toml --features optional-ref26 --example optional-ref26
+```
+
+`generated.rs` exercises both directions, including a throwing call. The C ABI
+uses nullable pointers. C++ constructs and inspects the real optional references.
+An engaged `const std::optional<T&>` still permits mutation of `T`.
 
 ## Pinning a revision
 

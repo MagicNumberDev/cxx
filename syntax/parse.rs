@@ -728,6 +728,7 @@ fn parse_extern_fn(
                     ReceiverKind::Value => {}
                     ReceiverKind::Reference(ampersand, lifetime, mutability) => {
                         receiver = Some(Receiver {
+                            native: None,
                             pinned: false,
                             ampersand: *ampersand,
                             lifetime: lifetime.clone(),
@@ -743,10 +744,40 @@ fn parse_extern_fn(
                     }
                     ReceiverKind::Typed(colon_token, ty) => {
                         let ty = parse_type(ty)?;
+                        if let Type::NativeRef(r) = ty {
+                            if r.optional {
+                                return Err(Error::new_spanned(
+                                    arg,
+                                    "a native member receiver cannot be optional",
+                                ));
+                            }
+                            let mutable = r.mutable();
+                            let Type::Ident(ident) = r.inner else {
+                                return Err(Error::new_spanned(
+                                    arg,
+                                    "a native member receiver requires a named C++ class",
+                                ));
+                            };
+                            receiver = Some(Receiver {
+                                native: Some(r.name),
+                                pinned: false,
+                                ampersand: Token![&](arg.self_token.span),
+                                lifetime: Some(r.lifetime),
+                                mutable,
+                                var: arg.self_token,
+                                colon_token: *colon_token,
+                                ty: ident,
+                                shorthand: false,
+                                pin_tokens: None,
+                                mutability: None,
+                            });
+                            continue;
+                        }
                         if let Type::Ref(reference) = ty
                             && let Type::Ident(ident) = reference.inner
                         {
                             receiver = Some(Receiver {
+                                native: None,
                                 pinned: reference.pinned,
                                 ampersand: reference.ampersand,
                                 lifetime: reference.lifetime,
@@ -796,19 +827,19 @@ fn parse_extern_fn(
         }
     }
 
-    let kind = match (self_type, receiver) {
+    let mut kind = match (self_type, receiver) {
         (None, None) => FnKind::Free,
         (Some(self_type), None) => FnKind::Assoc(self_type),
-        (None, Some(receiver)) => FnKind::Method(receiver),
+        (None, Some(receiver)) => FnKind::Method(Box::new(receiver)),
         (Some(self_type), Some(receiver)) => {
             let msg = "function with Self type must not have a `self` argument";
             cx.error(self_type, msg);
-            FnKind::Method(receiver)
+            FnKind::Method(Box::new(receiver))
         }
     };
 
     let mut throws_tokens = None;
-    let ret = parse_return_type(&foreign_fn.sig.output, &mut throws_tokens)?;
+    let mut ret = parse_return_type(&foreign_fn.sig.output, &mut throws_tokens)?;
     let throws = throws_tokens.is_some();
     let asyncness = foreign_fn.sig.asyncness;
     let unsafety = match foreign_fn.sig.safety {
@@ -819,7 +850,27 @@ fn parse_extern_fn(
     let inherited_span = unsafety.map_or(fn_token.span, |unsafety| unsafety.span);
     let visibility = visibility_pub(&foreign_fn.vis, inherited_span);
     let name = pair(namespace, &foreign_fn.sig.ident, cxx_name, rust_name);
-    let generics = generics.clone();
+    let mut generics = generics.clone();
+    // Native methods become free functions in stable Rust. Preserve method
+    // elision even in the presence of additional input borrows.
+    if let FnKind::Method(receiver) = &mut kind
+        && receiver.native.is_some()
+        && let Some(Type::NativeRef(output)) = &mut ret
+        && output.lifetime.ident == "_"
+    {
+        let lifetime = receiver.lifetime.as_mut().unwrap();
+        if lifetime.ident == "_" {
+            let mut name = String::from("'__cxx_self");
+            while generics.lifetimes().any(|p| p.lifetime.ident == name[1..]) {
+                name.push('_');
+            }
+            *lifetime = syn::Lifetime::new(&name, lifetime.span());
+            generics.lt_token.get_or_insert_with(Default::default);
+            generics.gt_token.get_or_insert_with(Default::default);
+            generics.params.push(syn::parse_quote!(#lifetime));
+        }
+        output.lifetime = lifetime.clone();
+    }
     let paren_token = foreign_fn.sig.paren_token;
     let semi_token = foreign_fn.semi_token;
 
@@ -1409,7 +1460,7 @@ fn parse_type_path(ty: &TypePath) -> Result<Type> {
                             format!("expected {arity} type argument(s) for {ident}"),
                         ));
                     }
-                    let args = generic
+                    let mut args: Vec<Type> = generic
                         .args
                         .iter()
                         .map(|arg| match arg {
@@ -1417,11 +1468,44 @@ fn parse_type_path(ty: &TypePath) -> Result<Type> {
                             _ => Err(Error::new_spanned(arg, "expected a type argument")),
                         })
                         .collect::<Result<_>>()?;
+                    if kind == Kind::Option
+                        && let [Type::NativeRef(r)] = &mut args[..]
+                    {
+                        if r.optional {
+                            return Err(Error::new_spanned(
+                                ty,
+                                "a reference optional cannot be nested in another Option",
+                            ));
+                        }
+                        r.optional = true;
+                        return Ok(args.pop().unwrap());
+                    }
                     return Ok(Type::Apply(Box::new(Application {
                         name: ident,
                         kind,
                         args,
                     })));
+                }
+                if ident == "CxxRef" || ident == "CxxMut" {
+                    let mut args = generic.args.iter();
+                    let (lifetime, target) = match args.next() {
+                        Some(GenericArgument::Lifetime(lt)) => (lt.clone(), args.next()),
+                        first => (syn::Lifetime::new("'_", ident.span()), first),
+                    };
+                    if let Some(GenericArgument::Type(target)) = target
+                        && args.next().is_none()
+                    {
+                        return Ok(Type::NativeRef(Box::new(crate::syntax::NativeRef {
+                            optional: false,
+                            name: ident,
+                            lifetime,
+                            inner: parse_type(target)?,
+                        })));
+                    }
+                    return Err(Error::new_spanned(
+                        ty,
+                        "expected CxxRef<'a, T> or CxxMut<'a, T>",
+                    ));
                 }
                 if ident == "CxxSpan" {
                     if generic.args.len() == 1

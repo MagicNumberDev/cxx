@@ -38,6 +38,7 @@ pub(crate) struct Includes<'a> {
     pub memory: bool,
     pub new: bool,
     pub optional: bool,
+    pub optional_ref: bool,
     pub span: bool,
     pub ranges: bool,
     pub stdexcept: bool,
@@ -114,6 +115,7 @@ pub(super) fn write(out: &mut OutFile) {
         memory,
         new,
         optional,
+        optional_ref,
         span,
         ranges,
         stdexcept,
@@ -182,6 +184,17 @@ pub(super) fn write(out: &mut OutFile) {
         writeln!(out, "#error \"CxxOptional<T> requires C++17 or later\"");
         writeln!(out, "#else");
         writeln!(out, "#include <optional>");
+        writeln!(out, "#endif");
+    }
+    if optional_ref {
+        writeln!(
+            out,
+            "#if !defined(__cpp_lib_optional) || __cpp_lib_optional < 202506L"
+        );
+        writeln!(
+            out,
+            "#error \"optional references require __cpp_lib_optional >= 202506L\""
+        );
         writeln!(out, "#endif");
     }
     if new && !cxx_header {

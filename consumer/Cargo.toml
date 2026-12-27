@@ -10,6 +10,12 @@ publish = false
 
 [features]
 unicode20 = ["cxx/c++20"]
+optional-ref26 = ["cxx/c++20"]
+
+[[example]]
+name = "optional-ref26"
+path = "optional-ref/generated.rs"
+required-features = ["optional-ref26"]
 
 [dependencies]
 composition-owner = { path = "owner" }

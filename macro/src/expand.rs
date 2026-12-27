@@ -92,7 +92,7 @@ fn expand(ffi: Module, doc: Doc, attrs: OtherAttrs, apis: &[Api], types: &Types)
                 }
             }
             Api::CxxFunction(efn) => {
-                if efn.self_type().is_none() {
+                if efn.self_type().is_none() || efn.receiver().is_some_and(|r| r.native.is_some()) {
                     expanded.extend(expand_cxx_function_shim(efn, types));
                 }
             }
@@ -110,13 +110,35 @@ fn expand(ffi: Module, doc: Doc, attrs: OtherAttrs, apis: &[Api], types: &Types)
         }
     }
 
+    // A borrowed smart pointer uses a tag even if its only use is an
+    // opaque native credential and no read operation is instantiated.
+    for (ty, cfg) in &types.all {
+        if let Some(node) = ty.native_constructor()
+            && node.pointer == syntax::PointerMode::Borrowed
+            && node.inner.leaf().is_atom()
+        {
+            let marker = node.standard_marker();
+            let cfg = cfg.into_attr();
+            if let Some(source) = types.imports.get(ty) {
+                expanded.extend(quote! { #cfg #[doc(hidden)] #[allow(unused_imports)] pub use #source::#marker; });
+            } else {
+                expanded.extend(quote! { #cfg #[doc(hidden)] pub enum #marker {} });
+            }
+        }
+    }
+
     for (impl_key, conditional_impl) in &types.impls {
         let key = impl_key.key();
-        if !matches!(impl_key, ImplKey::VectorReserve(_))
-            && key
-                .outer
-                .native_constructor()
-                .is_some_and(crate::syntax::Ty1::needs_marker)
+        if matches!(impl_key, ImplKey::PointerRead(_)) && types.imports.contains_key(key.outer) {
+            continue;
+        }
+        if !matches!(
+            impl_key,
+            ImplKey::VectorReserve(_) | ImplKey::PointerRead(_)
+        ) && key
+            .outer
+            .native_constructor()
+            .is_some_and(crate::syntax::Ty1::needs_marker)
             && key.inner.leaf().is_atom()
         {
             let marker = key.outer.native_constructor().unwrap().standard_marker();
@@ -706,7 +728,7 @@ fn expand_associated_functions(self_type: &Ident, types: &Types) -> TokenStream 
 
 fn expand_cxx_function_decl(efn: &ExternFn, types: &Types) -> TokenStream {
     let receiver = efn.receiver().into_iter().map(|receiver| {
-        if types.is_considered_improper_ctype(&receiver.ty) {
+        if receiver.native.is_some() || types.is_considered_improper_ctype(&receiver.ty) {
             if receiver.mutable {
                 quote!(_: *mut ::cxx::core::ffi::c_void)
             } else {
@@ -760,9 +782,14 @@ fn expand_cxx_function_shim(efn: &ExternFn, types: &Types) -> TokenStream {
     let doc = &efn.doc;
     let all_attrs = efn.attrs.all();
     let decl = expand_cxx_function_decl(efn, types);
+    let this = format_ident!("__cxx_this", span = Span::mixed_site());
     let receiver = efn.receiver().into_iter().map(|receiver| {
         let var = receiver.var;
-        if receiver.pinned {
+        if let Some(native) = &receiver.native {
+            let ty = &receiver.ty;
+            let lifetime = &receiver.lifetime;
+            quote!(#this: ::cxx::#native<#lifetime,#ty>)
+        } else if receiver.pinned {
             let colon = receiver.colon_token;
             let ty = receiver.ty_self();
             quote!(#var #colon #ty)
@@ -786,7 +813,9 @@ fn expand_cxx_function_shim(efn: &ExternFn, types: &Types) -> TokenStream {
     };
     let indirect_return = indirect_return(efn, types, efn.lang);
     let receiver_var = efn.receiver().into_iter().map(|receiver| {
-        if types.is_considered_improper_ctype(&receiver.ty) {
+        if receiver.native.is_some() {
+            quote!(#this.as_ptr().cast())
+        } else if types.is_considered_improper_ctype(&receiver.ty) {
             let var = receiver.var;
             let ty = &receiver.ty.rust;
             let resolve = types.resolve(ty);
@@ -856,6 +885,7 @@ fn expand_cxx_function_shim(efn: &ExternFn, types: &Types) -> TokenStream {
             }
             Type::Str(_) => quote_spanned!(span=> ::cxx::private::RustStr::from(#var)),
             ty if ty.string_view().is_some() => quote_spanned!(span=> ::cxx::private::ViewRepr::from_view(#var)),
+            Type::NativeRef(r) => native_to_ptr(r, quote_spanned!(span=> #var)),
             Type::Span(_) => quote_spanned!(span=> ::cxx::private::SpanRepr::from(#var)),
             Type::SliceRef(ty) => match ty.mutable {
                 false => quote_spanned!(span=> ::cxx::private::RustSlice::from_ref(#var)),
@@ -925,6 +955,7 @@ fn expand_cxx_function_shim(efn: &ExternFn, types: &Types) -> TokenStream {
     let mut expr;
     if let Some(ret) = &efn.ret {
         expr = match ret {
+            Type::NativeRef(r) => native_from_ptr(r, call),
             Type::Apply(_) => decode_value(ret, call),
             Type::Ident(ident) if ident.rust == RustString => {
                 quote_spanned!(span=> #call.into_string())
@@ -1002,7 +1033,9 @@ fn expand_cxx_function_shim(efn: &ExternFn, types: &Types) -> TokenStream {
     let lt_token = efn.generics.lt_token;
     let lifetimes = {
         let mut self_type_lifetimes = UnorderedSet::new();
-        if let FnKind::Method(receiver) = &efn.kind {
+        if let FnKind::Method(receiver) = &efn.kind
+            && receiver.native.is_none()
+        {
             self_type_lifetimes.extend(&receiver.ty.generics.lifetimes);
         }
         efn.generics
@@ -1288,6 +1321,10 @@ fn expand_rust_function_shim_impl(
                 requires_unsafe = true;
                 quote_spanned!(span=> #var.as_str())
             }
+            Type::NativeRef(r) => {
+                requires_unsafe = true;
+                native_from_ptr(r, quote!(#var))
+            }
             Type::Span(_) => {
                 requires_unsafe = true;
                 quote_spanned!(span=> #var.into_span())
@@ -1362,6 +1399,14 @@ fn expand_rust_function_shim_impl(
             },
             _ => None,
         },
+        Type::NativeRef(r) => {
+            let convert = native_to_ptr(r, quote!(__r));
+            if sig.throws {
+                Some(quote_spanned!(span=> |__r: #ret| #convert))
+            } else {
+                Some(quote_spanned!(span=> (|__r: #ret| #convert)))
+            }
+        }
         Type::Span(_) => Some(quote_spanned!(span=> ::cxx::private::SpanRepr::from)),
         Type::Str(_) => Some(quote_spanned!(span=> ::cxx::private::RustStr::from)),
         ty if ty.string_view().is_some() => {
@@ -2660,8 +2705,32 @@ fn decode_value(ty: &Type, expr: TokenStream) -> TokenStream {
     }
 }
 
+fn native_from_ptr(r: &crate::syntax::NativeRef, ptr: TokenStream) -> TokenStream {
+    let name = &r.name;
+    let capability = quote!(::cxx::#name::from_raw((#ptr).cast()));
+    if r.optional {
+        capability
+    } else {
+        quote!(#capability.expect("null native reference"))
+    }
+}
+
+fn native_to_ptr(r: &crate::syntax::NativeRef, value: TokenStream) -> TokenStream {
+    if !r.optional {
+        return quote!(#value.as_ptr().cast());
+    }
+    let null = if r.mutable() {
+        quote!(::cxx::core::ptr::null_mut())
+    } else {
+        quote!(::cxx::core::ptr::null())
+    };
+    quote!(#value.map_or(#null, |handle| handle.as_ptr().cast()))
+}
+
 fn expand_extern_type(ty: &Type, types: &Types, proper: bool) -> TokenStream {
     match ty {
+        Type::NativeRef(r) if r.mutable() => quote!(*mut ::cxx::core::ffi::c_void),
+        Type::NativeRef(_) => quote!(*const ::cxx::core::ffi::c_void),
         Type::Span(s) => {
             if s.mutable {
                 quote!(::cxx::private::SpanRepr<*mut ::cxx::core::ffi::c_void>)

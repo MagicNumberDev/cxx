@@ -5,7 +5,9 @@ mod composition;
 mod events;
 mod manual;
 mod mutation;
+mod native_events;
 mod optional;
+mod references;
 mod reuse;
 mod templates;
 mod text;
@@ -35,6 +37,8 @@ fn main() {
     window::exercise();
     text::exercise();
     values::exercise();
+    references::exercise();
+    native_events::exercise();
     exercise(
         manual::ffi::handle_id,
         manual::ffi::handle_reset,

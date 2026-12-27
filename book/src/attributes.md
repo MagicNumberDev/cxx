@@ -656,3 +656,52 @@ Construct a view with `CxxSpan::from(&data[..])` or
 `CxxSpan::from(&mut data[..])`. Index the view directly and call `into_inner()`
 to recover the slice. These bindings require the C++ implementation to uphold
 Rust slice validity and aliasing for the entire borrow, including during reentry.
+
+## Native C++ references
+
+Use `CxxRef<'a, T>` for a native `T const&` and `CxxMut<'a, T>` for a
+native `T&` that may alias other handles. Both are non-null, non-owning,
+copyable capabilities. Neither can be dereferenced in Rust or sent across
+threads. `handle.as_const()` drops write permission.
+
+```rust,ignore
+#[cxx::bridge(namespace = "access_test")]
+mod ffi {
+    unsafe extern "C++" {
+        include!("demo/references.hpp");
+        type Player;
+        type Inventory;
+        #[cxx_name = "getInventory"]
+        fn inventory<'a>(self: &'a Player) -> CxxMut<'a, Inventory>;
+        fn clear(self: CxxMut<Inventory>);
+        fn size(self: CxxRef<Inventory>) -> i32;
+    }
+}
+let a = player.inventory();
+let b = player.inventory();
+ffi::clear(a);
+assert_eq!(ffi::size(b.as_const()), 0);
+```
+
+Native receivers lower to free functions on stable Rust. C++ selects the
+exact const or non-const overload and dispatches virtual methods normally.
+The unsafe declaration above requires stable inventory storage and permits
+aliases and repeated calls. Declare an operation `unsafe fn` whenever its
+caller must rule out reentry, invalidation or conflicting access. This includes
+writes through native credentials to built-in containers. A credential cannot
+supply a safe Rust element borrow. Existing `&T` and `Pin<&mut T>` bindings
+retain their Rust aliasing contracts.
+
+`UniquePtr` and `SharedPtr` provide unsafe `cxx_ref` and `cxx_mut` projections
+without cloning. Check target lifetime and external aliases, including aliasing
+shared pointers. A unique pointer requires a mutable owner borrow to project a
+writable credential. A shared pointer's reference count cannot prove exclusivity.
+
+`CxxRef<CxxOptional<T>>` borrows the container. `Option<CxxRef<T>>` passes
+`std::optional<T const&>` by value and `Option<CxxMut<T>>` passes
+`std::optional<T&>`. These two specializations require `__cpp_lib_optional`
+of at least `202506L`. Their ABI uses nullable pointers to the borrowed target.
+
+Use `fn(CxxMut<Event>)` for a scoped function pointer and bind captured Rust
+handlers with `for<'a> Fn(CxxMut<'a, Event>)`. Every call gets a fresh borrow.
+See `consumer/src/native_events.rs` for reentry and exception cleanup.

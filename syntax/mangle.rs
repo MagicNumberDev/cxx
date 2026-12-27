@@ -208,6 +208,10 @@ pub(crate) fn instance(node: &NativeType) -> Symbol {
 }
 
 fn write_node(symbol: &mut Symbol, node: &NativeType) {
+    if let Some(reference) = node.reference {
+        symbol.push(&CXXBRIDGE);
+        symbol.push(&if reference.mutable { "mut" } else { "ref" });
+    }
     for segment in &node.name {
         symbol.push(segment);
     }
@@ -220,5 +224,7 @@ fn write_node(symbol: &mut Symbol, node: &NativeType) {
 }
 
 fn segments(node: &NativeType) -> usize {
-    node.name.len() + node.args.iter().map(|arg| 3 + segments(arg)).sum::<usize>()
+    2 * usize::from(node.reference.is_some())
+        + node.name.len()
+        + node.args.iter().map(|arg| 3 + segments(arg)).sum::<usize>()
 }

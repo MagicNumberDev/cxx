@@ -10,6 +10,16 @@ mod ffi {
         #[cxx_instance(Wrapper<CxxOptional<i32>>)]
         type Entry;
         fn create() -> UniquePtr<Data>;
+        #[cxx_name = "deep"]
+        fn deep_ref(d: &Data) -> CxxRef<CxxOptional<CxxVector<CxxOptional<Anchor>>>>;
+        fn list_mut(d: Pin<&mut Data>) -> CxxMut<CxxVector<CxxOptional<Anchor>>>;
+        fn list_len(list: CxxRef<CxxVector<CxxOptional<Anchor>>>) -> usize;
+        fn pointer_ref(d: &Data) -> CxxRef<SharedPtr<Anchor>>;
+        fn points_to(v: CxxRef<SharedPtr<Anchor>>) -> bool;
+        fn text_mut(d: Pin<&mut Data>) -> CxxMut<CxxString>;
+        fn text_len(s: CxxRef<CxxString>) -> usize;
+        fn entry_ref(d: &Data) -> CxxRef<Entry>;
+        fn entry_value(e: CxxRef<Entry>) -> i32;
         fn matrix(d: &Data) -> &CxxVector<CxxVector<i32>>;
         fn nested(d: &Data, full: bool) -> &CxxOptional<CxxOptional<i32>>;
         fn deep(d: &Data) -> &CxxOptional<CxxVector<CxxOptional<Anchor>>>;
@@ -37,7 +47,20 @@ mod ffi {
 }
 
 pub fn exercise() {
-    let data = ffi::create();
+    let mut data = ffi::create();
+    assert_eq!(
+        ffi::deep_ref(&data).as_ptr(),
+        std::ptr::from_ref(ffi::deep(&data))
+    );
+    let list = ffi::list_mut(data.pin_mut());
+    let alias = list;
+    assert_eq!(ffi::list_len(list.into()), 2);
+    assert_eq!(list.as_ptr(), alias.as_ptr());
+    let count = ffi::count(&data);
+    assert!(ffi::points_to(ffi::pointer_ref(&data)));
+    assert_eq!(ffi::count(&data), count);
+    assert_eq!(ffi::text_len(ffi::text_mut(data.pin_mut()).into()), 3);
+    assert_eq!(ffi::entry_value(ffi::entry_ref(&data)), 15);
     let rows = ffi::matrix(&data);
     assert_eq!(
         rows.iter().map(|row| row.len()).collect::<Vec<_>>(),

@@ -41,6 +41,7 @@ pub(crate) fn required_unpin_reasons<'a>(
     for api in apis {
         if let Api::CxxFunction(efn) | Api::RustFunction(efn) = api
             && let Some(receiver) = efn.receiver()
+            && receiver.native.is_none()
             && receiver.mutable
             && !receiver.pinned
             && is_extern_type_alias(&receiver.ty)

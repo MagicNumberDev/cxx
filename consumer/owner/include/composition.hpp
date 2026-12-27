@@ -9,12 +9,15 @@ struct Item {
   explicit Item(std::int32_t n) : n(n) {}
   Item(const Item &) = delete;
   Item(Item &&) = delete;
+  std::int32_t read() const { return n; }
+  void reset() { n = 0; }
   std::int32_t n;
 };
 
 template <typename T>
 struct Entry {
   explicit Entry(std::int32_t n) : item(n) {}
+  const T &original(const T &) const { return item; }
   T item;
 };
 
@@ -28,6 +31,8 @@ struct Store {
   Store() { rows[1].emplace(17); }
 };
 inline std::unique_ptr<Store> store() { return std::make_unique<Store>(); }
+inline const Entry<Item> &row_ref(const Store &s) { return *s.rows[1]; }
+inline Item &writable(Store &s) { return s.rows[1]->item; }
 inline const Entries &entries(const Store &s) { return s.rows; }
 inline const Numbers &numbers(const Store &s) { return s.numbers; }
 inline const Pointers &pointers(const Store &s) { return s.pointers; }

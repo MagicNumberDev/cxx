@@ -211,6 +211,35 @@ where
         self.as_ptr().cast_mut()
     }
 
+    /// Projects the stored pointer as an aliased native read capability.
+    /// Returns `None` for null. No allocation or reference-count change occurs.
+    ///
+    /// # Safety
+    /// The target must stay live and stable for the borrow. Check that all
+    /// native operations exposed on this capability respect existing aliases,
+    /// including Rust references and any accesses during reentry.
+    pub unsafe fn cxx_ref(&self) -> Option<crate::CxxRef<'_, T>> {
+        unsafe { crate::CxxRef::from_raw(self.as_ptr()) }
+    }
+
+    /// Projects native write permission without creating a Rust target borrow.
+    /// Returns `None` for null.
+    ///
+    /// # Safety
+    /// The target must remain writable, live and stable. Exclude conflicting
+    /// accesses, invalidation of live views, and unsafe reentrant operations.
+    /// Check every alias separately. A shared control block may own a
+    /// different object and its count cannot establish this contract.
+    ///
+    /// ```compile_fail
+    /// fn write(owner: &cxx::SharedPtr<i32>) {
+    ///     let _ = owner.cxx_mut();
+    /// }
+    /// ```
+    pub unsafe fn cxx_mut(&self) -> Option<crate::CxxMut<'_, T>> {
+        unsafe { crate::CxxMut::from_raw(self.as_mut_ptr()) }
+    }
+
     /// Constructs new WeakPtr as a non-owning reference to the object managed
     /// by `self`. If `self` manages no object, the WeakPtr manages no object
     /// too.

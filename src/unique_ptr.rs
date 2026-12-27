@@ -115,6 +115,44 @@ where
         self.as_ptr().cast_mut()
     }
 
+    /// Projects the stored pointer as an aliased native read capability.
+    /// Returns `None` for null. No allocation or reference-count change occurs.
+    ///
+    /// # Safety
+    /// The target must stay live and stable for the borrow. Check that all
+    /// native operations exposed on this capability respect existing aliases,
+    /// including Rust references and any accesses during reentry.
+    pub unsafe fn cxx_ref(&self) -> Option<crate::CxxRef<'_, T>> {
+        unsafe { crate::CxxRef::from_raw(self.as_ptr()) }
+    }
+
+    /// Projects native write permission without creating a Rust target borrow.
+    /// Returns `None` for null.
+    ///
+    /// # Safety
+    /// The target must remain writable, live and stable. Exclude conflicting
+    /// accesses, invalidation of live views, and unsafe reentrant operations.
+    /// An exclusive borrow of the owner blocks its Rust access paths.
+    /// The caller must still account for aliases outside this owner.
+    ///
+    /// ```compile_fail,E0502
+    /// fn conflict(owner: &mut cxx::UniquePtr<cxx::CxxVector<i32>>) {
+    ///     let element = owner.get(0).unwrap();
+    ///     let _handle = unsafe { owner.cxx_mut() };
+    ///     assert_eq!(*element, 42);
+    /// }
+    /// ```
+    /// ```compile_fail,E0505
+    /// fn release(mut owner: cxx::UniquePtr<cxx::CxxString>) {
+    ///     let target = unsafe { owner.cxx_mut() }.unwrap();
+    ///     drop(owner);
+    ///     let _ = target.as_ptr();
+    /// }
+    /// ```
+    pub unsafe fn cxx_mut(&mut self) -> Option<crate::CxxMut<'_, T>> {
+        unsafe { crate::CxxMut::from_raw(self.as_mut_ptr()) }
+    }
+
     /// Consumes the UniquePtr, releasing its ownership of the heap-allocated T.
     ///
     /// Matches the behavior of [std::unique_ptr\<T\>::release](https://en.cppreference.com/w/cpp/memory/unique_ptr/release).

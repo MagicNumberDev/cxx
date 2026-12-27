@@ -47,15 +47,19 @@ fn write_extension_guard(out: &mut OutFile, apis: &[Api], types: &Types) {
         || !out.include.code_units.is_empty()
         || !types.instances.is_empty()
         || types.into_iter().any(|ty| {
-            matches!(ty, Type::CxxOptional(_) | Type::Apply(_) | Type::Span(_))
-                || (ty
-                    .native_constructor()
-                    .is_some_and(|t| t.inner.native_constructor().is_some())
-                    && !ty.uses_legacy_vector_owner())
+            matches!(
+                ty,
+                Type::NativeRef(_) | Type::CxxOptional(_) | Type::Apply(_) | Type::Span(_)
+            ) || (ty
+                .native_constructor()
+                .is_some_and(|t| t.inner.native_constructor().is_some())
+                && !ty.uses_legacy_vector_owner())
         })
         || apis.iter().any(|api| match api {
             Api::CxxFunction(efn) | Api::RustFunction(efn) => {
-                efn.sig.native_return.is_some() || !efn.sig.native_args.is_empty()
+                efn.receiver().is_some_and(|r| r.native.is_some())
+                    || efn.sig.native_return.is_some()
+                    || !efn.sig.native_args.is_empty()
             }
             _ => false,
         });
@@ -344,6 +348,14 @@ fn pick_includes_and_builtins(out: &mut OutFile, apis: &[Api]) {
             }
             Type::SliceRef(_) => out.builtin.rust_slice = true,
             Type::Array(_) => out.include.array = true,
+            Type::NativeRef(r) => {
+                out.include.memory = true;
+                if r.optional {
+                    out.include.optional = true;
+                    out.include.optional_ref = true;
+                    out.builtin.optional_ref = !out.header;
+                }
+            }
             Type::Ref(_) | Type::Void(_) | Type::Ptr(_) => {}
         }
     }
@@ -983,15 +995,15 @@ fn write_cxx_function_shim<'a>(out: &mut OutFile<'a>, efn: &'a ExternFn) {
     let mangled = mangle::extern_fn(efn, out.types);
     write!(out, "{}(", mangled);
     if let FnKind::Method(receiver) = &efn.kind {
-        write!(
-            out,
-            "{}",
-            out.types.resolve(&receiver.ty).name.to_fully_qualified(),
-        );
+        write_named_type(out, &receiver.ty);
         if !receiver.mutable {
             write!(out, " const");
         }
-        write!(out, " &self");
+        if receiver.native.is_some() {
+            write!(out, " *self");
+        } else {
+            write!(out, " &self");
+        }
     }
     for (i, arg) in efn.args.iter().enumerate() {
         if i > 0 || matches!(efn.kind, FnKind::Method(_)) {
@@ -1116,12 +1128,11 @@ fn write_cxx_function_shim<'a>(out: &mut OutFile<'a>, efn: &'a ExternFn) {
     }
     match efn.receiver() {
         None => write!(out, "(*{}$)(", efn.name.rust),
-        Some(receiver) => write!(
-            out,
-            "({}::*{}$)(",
-            out.types.resolve(&receiver.ty).name.to_fully_qualified(),
-            efn.name.rust,
-        ),
+        Some(receiver) => {
+            write!(out, "(");
+            write_named_type(out, &receiver.ty);
+            write!(out, "::*{}$)(", efn.name.rust);
+        }
     }
     for (i, arg) in efn.args.iter().enumerate() {
         if i > 0 {
@@ -1146,6 +1157,11 @@ fn write_cxx_function_shim<'a>(out: &mut OutFile<'a>, efn: &'a ExternFn) {
     write!(out, " = ");
     match efn.self_type() {
         None => write!(out, "{}", efn.name.to_fully_qualified()),
+        Some(_) if efn.receiver().is_some_and(|r| r.native.is_some()) => {
+            write!(out, "&");
+            write_named_type(out, &efn.receiver().unwrap().ty);
+            write!(out, "::{}", efn.name.cxx);
+        }
         Some(self_type) => write!(
             out,
             "&{}::{}",
@@ -1204,6 +1220,8 @@ fn write_cxx_function_shim<'a>(out: &mut OutFile<'a>, efn: &'a ExternFn) {
         write!(out, "return ");
     }
     match &efn.ret {
+        Some(Type::NativeRef(r)) if r.optional => write!(out, "::rust::repr::from_optional_ref("),
+        Some(Type::NativeRef(_)) => write!(out, "::std::addressof("),
         Some(Type::Ref(_)) => write!(out, "&"),
         Some(ty) if is_native_view(ty) => write!(out, "::rust::repr::from_view("),
         Some(Type::Str(_)) if !indirect_return => {
@@ -1223,13 +1241,20 @@ fn write_cxx_function_shim<'a>(out: &mut OutFile<'a>, efn: &'a ExternFn) {
     }
     match efn.receiver() {
         None => write!(out, "{}$(", efn.name.rust),
+        Some(r) if r.native.is_some() => write!(out, "(self->*{}$)(", efn.name.rust),
         Some(_) => write!(out, "(self.*{}$)(", efn.name.rust),
     }
     for (i, arg) in efn.args.iter().enumerate() {
         if i > 0 {
             write!(out, ", ");
         }
-        if is_native_view(&arg.ty) {
+        if let Type::NativeRef(r) = &arg.ty {
+            if r.optional {
+                write!(out, "::rust::repr::to_optional_ref({})", arg.name.cxx);
+            } else {
+                write!(out, "*{}", arg.name.cxx);
+            }
+        } else if is_native_view(&arg.ty) {
             write_view_conversion(out, &arg.ty);
             write!(out, "{})", arg.name.cxx);
         } else if !efn.sig.native_args.is_empty() {
@@ -1285,6 +1310,7 @@ fn write_cxx_function_shim<'a>(out: &mut OutFile<'a>, efn: &'a ExternFn) {
     match &efn.ret {
         Some(Type::RustBox(_)) => write!(out, ".into_raw()"),
         Some(Type::UniquePtr(_)) => write!(out, ".release()"),
+        Some(Type::NativeRef(_)) => write!(out, ")"),
         Some(ty) if is_native_view(ty) => write!(out, ")"),
         Some(Type::Str(_) | Type::SliceRef(_)) if !indirect_return => write!(out, ")"),
         _ => {}
@@ -1443,6 +1469,7 @@ fn write_rust_function_decl_impl(
                 }
                 write!(out, "*");
             }
+            Type::NativeRef(r) => write_native_pointer(out, r),
             ret if is_native_view(ret) => write_indirect_return_type_space(out, ret),
             ret => write_type_space(out, ret),
         }
@@ -1573,6 +1600,7 @@ fn write_rust_function_shim_impl(
                 }
                 write!(out, "*");
             }
+            Type::NativeRef(r) => write_native_pointer(out, r),
             ret if is_native_view(ret) => write_indirect_return_type(out, ret),
             ret => write_type(out, ret),
         }
@@ -1589,7 +1617,8 @@ fn write_rust_function_shim_impl(
                 write_type(out, ret);
                 write!(out, "(");
             }
-            Type::Ref(_) => write!(out, "*"),
+            Type::NativeRef(r) if r.optional => write!(out, "::rust::repr::to_optional_ref("),
+            Type::NativeRef(_) | Type::Ref(_) => write!(out, "*"),
             ty if is_native_view(ty) => {
                 write_view_conversion(out, ty);
             }
@@ -1619,6 +1648,15 @@ fn write_rust_function_shim_impl(
     for arg in &sig.args {
         if needs_comma {
             write!(out, ", ");
+        }
+        if let Type::NativeRef(r) = &arg.ty {
+            if r.optional {
+                write!(out, "::rust::repr::from_optional_ref({})", arg.name.cxx);
+            } else {
+                write!(out, "::std::addressof({})", arg.name.cxx);
+            }
+            needs_comma = true;
+            continue;
         }
         if is_native_view(&arg.ty) {
             write!(out, "::rust::repr::from_view({})", arg.name.cxx);
@@ -1654,6 +1692,7 @@ fn write_rust_function_shim_impl(
     if !indirect_return
         && sig.ret.as_ref().is_some_and(|ty| {
             is_native_view(ty)
+                || matches!(ty, Type::NativeRef(r) if r.optional)
                 || matches!(
                     ty,
                     Type::RustBox(_) | Type::UniquePtr(_) | Type::Str(_) | Type::SliceRef(_)
@@ -1672,7 +1711,10 @@ fn write_rust_function_shim_impl(
     if indirect_return {
         write!(out, "  return ");
         match sig.ret.as_ref().unwrap() {
-            Type::Ref(_) => write!(out, "*return$.value"),
+            Type::NativeRef(r) if r.optional => {
+                write!(out, "::rust::repr::to_optional_ref(return$.value)");
+            }
+            Type::NativeRef(_) | Type::Ref(_) => write!(out, "*return$.value"),
             ty if is_native_view(ty) => {
                 write_view_conversion(out, ty);
                 write!(out, "return$.value)");
@@ -1723,8 +1765,17 @@ fn write_view_conversion(out: &mut OutFile, ty: &Type) {
     }
 }
 
+fn write_native_pointer(out: &mut OutFile, r: &crate::syntax::NativeRef) {
+    write_type_space(out, &r.inner);
+    if !r.mutable() {
+        write!(out, "const ");
+    }
+    write!(out, "*");
+}
+
 fn write_indirect_return_type(out: &mut OutFile, ty: &Type) {
     match ty {
+        Type::NativeRef(r) => write_native_pointer(out, r),
         Type::Span(s) if s.mutable => write!(out, "::rust::repr::MutableSpan"),
         Type::Span(_) => write!(out, "::rust::repr::Span"),
         ty if ty.string_view().is_some() => write!(out, "::rust::repr::StringView"),
@@ -1755,6 +1806,7 @@ fn write_indirect_return_type_space(out: &mut OutFile, ty: &Type) {
 fn write_extern_return_type_space(out: &mut OutFile, sig: &Signature, lang: Lang) {
     match &sig.ret {
         Some(_) if indirect_return(sig, out.types, lang) => write!(out, "void "),
+        Some(Type::NativeRef(r)) => write_native_pointer(out, r),
         Some(ty) if is_native_view(ty) => write_indirect_return_type_space(out, ty),
         Some(Type::RustBox(ty) | Type::UniquePtr(ty)) => {
             write_type_space(out, &ty.inner);
@@ -1777,6 +1829,7 @@ fn write_extern_return_type_space(out: &mut OutFile, sig: &Signature, lang: Lang
 
 fn write_extern_arg(out: &mut OutFile, arg: &Var) {
     match &arg.ty {
+        Type::NativeRef(r) => write_native_pointer(out, r),
         ty if is_native_view(ty) => write_indirect_return_type_space(out, ty),
         Type::RustBox(ty) | Type::UniquePtr(ty) | Type::CxxVector(ty) => {
             write_type_space(out, &ty.inner);
@@ -1847,6 +1900,19 @@ fn write_type_to_generic_writer(out: &mut impl InfallibleWrite, ty: &Type, types
             write!(out, "::std::optional<");
             write_type_to_generic_writer(out, &ty.inner, types);
             write!(out, ">");
+        }
+        Type::NativeRef(r) => {
+            if r.optional {
+                write!(out, "::std::optional<");
+            }
+            write_type_space_to_generic_writer(out, &r.inner, types);
+            if !r.mutable() {
+                write!(out, "const ");
+            }
+            write!(out, "&");
+            if r.optional {
+                write!(out, ">");
+            }
         }
         Type::Ref(r) => {
             write_type_space_to_generic_writer(out, &r.inner, types);
@@ -1958,7 +2024,8 @@ fn write_space_after_type(out: &mut impl InfallibleWrite, ty: &Type) {
         | Type::SliceRef(_)
         | Type::Fn(_)
         | Type::Array(_) => write!(out, " "),
-        Type::Ref(_) | Type::Ptr(_) => {}
+        Type::NativeRef(r) if r.optional => write!(out, " "),
+        Type::NativeRef(_) | Type::Ref(_) | Type::Ptr(_) => {}
         Type::Void(_) => unreachable!(),
     }
 }

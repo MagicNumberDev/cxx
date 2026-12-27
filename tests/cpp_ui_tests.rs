@@ -1137,6 +1137,39 @@ fn native_char8_is_opt_in() {
 }
 
 #[test]
+fn optional_reference_requires_library_support() {
+    let test = cpp_compile::Test::new(quote! {
+        #[cxx::bridge]
+        mod ffi {
+            extern "Rust" {
+                fn identity(v: Option<CxxRef<i32>>) -> Option<CxxRef<i32>>;
+            }
+        }
+    });
+    test.compile_with_std("c++17")
+        .expect_error_containing("optional references require __cpp_lib_optional >= 202506L");
+}
+
+#[test]
+fn native_reference_does_not_instantiate_ownership() {
+    cxx_optional_test(quote! {
+        #[cxx::bridge]
+        mod ffi {
+            unsafe extern "C++" {
+                include!("include.h");
+                type Node;
+                fn inspect(a: CxxRef<UniquePtr<Node>>, b: CxxRef<SharedPtr<Node>>, c: CxxRef<CxxVector<Node>>);
+            }
+        }
+    }, indoc! {"
+        #include <memory>
+        #include <vector>
+        struct Node { ~Node() = delete; };
+        void inspect(const std::unique_ptr<Node> &, const std::shared_ptr<Node> &, const std::vector<Node> &);
+    "}).compile_with_std("c++17").assert_success();
+}
+
+#[test]
 fn test_cxx_optional_scalar_requires_cxx17() {
     let test = cpp_compile::Test::new(quote! {
         #[cxx::bridge(namespace = "tests")]

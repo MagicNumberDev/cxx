@@ -33,7 +33,8 @@ impl<'a> Types<'a> {
             | TypeQuery::Fn
             | TypeQuery::Void
             | TypeQuery::SliceRef => Definite(true),
-            TypeQuery::UniquePtr
+            TypeQuery::NativeRef
+            | TypeQuery::UniquePtr
             | TypeQuery::SharedPtr
             | TypeQuery::WeakPtr
             | TypeQuery::CxxVector

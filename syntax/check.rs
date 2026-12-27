@@ -55,8 +55,16 @@ fn do_typecheck(cx: &mut Check) {
             Type::Ptr(t) => Some(&t.inner),
             Type::Span(t) | Type::SliceRef(t) => Some(&t.inner),
             Type::Array(t) => Some(&t.inner),
+            Type::RustBox(t) | Type::RustVec(t) => Some(&t.inner),
             _ => ty.native_constructor().map(|t| &t.inner),
         };
+        if inner.is_some_and(|t| matches!(t, Type::NativeRef(_))) {
+            cx.error(
+                ty,
+                "native references require a call boundary and cannot be stored as elements",
+            );
+            continue;
+        }
         if inner.is_some_and(|t| matches!(t, Type::Span(_))) {
             cx.error(ty, "CxxSpan requires a by-value bridge boundary");
             continue;
@@ -114,19 +122,38 @@ fn do_typecheck(cx: &mut Check) {
             Type::SharedPtr(ptr) => check_pointer_target(cx, ptr, "shared_ptr"),
             Type::WeakPtr(ptr) => check_pointer_target(cx, ptr, "weak_ptr"),
             Type::CxxVector(ptr) => check_type_cxx_vector(cx, ptr),
+            Type::NativeRef(r) => {
+                if r.optional
+                    && cx
+                        .types
+                        .resolutions
+                        .contains_key(&proc_macro2::Ident::new("Option", r.name.span()))
+                {
+                    cx.error(ty, "Option conflicts with a declared type");
+                }
+                if cx.types.resolutions.contains_key(&r.name) {
+                    cx.error(ty, format!("{} conflicts with a declared type", r.name));
+                }
+                if !matches!(&r.inner, Type::Ident(i) if !cx.types.rust.contains(&i.rust)
+                    && !matches!(Atom::from(&i.rust),Some(RustString|StringView(_))))
+                    && r.inner.native_constructor().is_none()
+                {
+                    cx.error(ty, "native reference requires a C++ object type");
+                }
+            }
             Type::Ref(ty) => check_type_ref(cx, ty),
             Type::Ptr(ty) => check_type_ptr(cx, ty),
             Type::Array(array) => check_type_array(cx, array),
             Type::Fn(ty) => check_type_fn(cx, ty),
             Type::Span(s) => {
-                if !matches!(&s.inner, Type::Ident(i) if !cx.types.rust.contains(&i.rust) && i.rust != RustString)
+                if matches!(&s.inner, Type::Ident(i) if !cx.types.rust.contains(&i.rust) && i.rust != RustString)
                 {
+                    check_type_slice_ref(cx, s);
+                } else {
                     cx.error(
                         ty,
                         "CxxSpan requires a contiguous element with a shared layout",
                     );
-                } else {
-                    check_type_slice_ref(cx, s);
                 }
             }
             Type::SliceRef(ty) => check_type_slice_ref(cx, ty),
@@ -408,6 +435,29 @@ fn check_type_array(cx: &mut Check, ty: &Array) {
 }
 
 fn check_type_fn(cx: &mut Check, ty: &Signature) {
+    if matches!(ty.ret, Some(Type::NativeRef(_))) {
+        cx.error(ty, "a scoped callback cannot return a native reference");
+    } else if ty
+        .args
+        .iter()
+        .any(|arg| matches!(arg.ty, Type::NativeRef(_)))
+        && ty.ret.as_ref().is_some_and(is_borrowed_type)
+    {
+        cx.error(
+            ty,
+            "a scoped native callback cannot return a borrow or view",
+        );
+    }
+    for arg in &ty.args {
+        if let Type::NativeRef(r) = &arg.ty
+            && r.lifetime.ident != "_"
+        {
+            cx.error(
+                arg,
+                "callback native references require a fresh elided lifetime",
+            );
+        }
+    }
     if ty.throws {
         cx.error(ty, "function pointer returning Result is not supported yet");
     }
@@ -483,7 +533,12 @@ fn check_api_struct(cx: &mut Check, strct: &Struct) {
     }
 
     for field in &strct.fields {
-        if matches!(field.ty, Type::Span(_)) {
+        if matches!(field.ty, Type::NativeRef(_)) {
+            cx.error(
+                field,
+                "native references cannot be fields of shared structs",
+            );
+        } else if matches!(field.ty, Type::Span(_)) {
             cx.error(field, "CxxSpan cannot be a field of a shared struct");
         } else if matches!(field.ty, Type::Apply(_)) {
             cx.error(
@@ -612,12 +667,22 @@ fn check_api_fn(cx: &mut Check, efn: &ExternFn) {
     }
 
     check_generics(cx, &efn.generics);
+    check_native_references(cx, efn);
 
     match &efn.kind {
         FnKind::Method(receiver) => {
             let ref span = span_for_receiver_error(receiver);
 
-            if receiver.ty.rust == "Self" {
+            if receiver.native.is_some()
+                && (efn.lang == Lang::Rust
+                    || !cx.types.cxx.contains(&receiver.ty.rust)
+                    || cx.types.structs.contains_key(&receiver.ty.rust))
+            {
+                cx.error(
+                    span,
+                    "a native member receiver requires an opaque extern C++ class",
+                );
+            } else if receiver.ty.rust == "Self" {
                 let mutability = match receiver.mutable {
                     true => "mut ",
                     false => "",
@@ -629,7 +694,9 @@ fn check_api_fn(cx: &mut Check, efn: &ExternFn) {
                 cx.error(span, msg);
             } else if check_not_template(cx, &receiver.ty.rust) {
                 // Reported by check_not_template.
-            } else if cx.types.instance_index.contains_key(&receiver.ty.rust) {
+            } else if receiver.native.is_none()
+                && cx.types.instance_index.contains_key(&receiver.ty.rust)
+            {
                 cx.error(
                     span,
                     "member functions on a template instance are not supported yet; use a free function that takes the instance as an argument",
@@ -644,7 +711,8 @@ fn check_api_fn(cx: &mut Check, efn: &ExternFn) {
                 && !cx.types.rust.contains(&receiver.ty.rust)
             {
                 cx.error(span, "unrecognized receiver type");
-            } else if receiver.mutable
+            } else if receiver.native.is_none()
+                && receiver.mutable
                 && !receiver.pinned
                 && cx.types.cxx.contains(&receiver.ty.rust)
                 && !cx.types.structs.contains_key(&receiver.ty.rust)
@@ -727,6 +795,75 @@ fn check_api_fn(cx: &mut Check, efn: &ExternFn) {
     }
 }
 
+// Builtins and shared layouts expose ordinary Rust views. An arbitrary
+// native write on these targets needs an explicit alias/invalidation check.
+fn opaque_target(types: &Types, ty: &Type) -> bool {
+    matches!(ty, Type::Ident(i) if types.cxx.contains(&i.rust)
+        && !types.structs.contains_key(&i.rust) && !types.enums.contains_key(&i.rust))
+}
+
+fn check_native_references(cx: &mut Check, efn: &ExternFn) {
+    let mut has_native_input = efn.receiver().is_some_and(|r| r.native.is_some());
+    for arg in &efn.args {
+        let Type::NativeRef(r) = &arg.ty else {
+            continue;
+        };
+        has_native_input = true;
+        if efn.lang == Lang::Rust && r.lifetime.ident == "static" {
+            cx.error(arg, "native reference input from C++ cannot be 'static");
+        }
+        if efn.lang != Lang::Rust
+            && efn.unsafety.is_none()
+            && r.mutable()
+            && !opaque_target(cx.types, &r.inner)
+        {
+            cx.error(arg,"native write access to this target requires unsafe fn to exclude conflicting borrows and invalidation");
+        }
+    }
+    let Some(ret) = &efn.ret else { return };
+    let Type::NativeRef(r) = ret else {
+        if has_native_input && efn.unsafety.is_none() && is_borrowed_type(ret) {
+            cx.error(
+                ret,
+                "native access cannot justify a safe Rust borrow or view return",
+            );
+        }
+        return;
+    };
+    let elided = r.lifetime.ident == "_";
+    let same = |lt: Option<&Lifetime>| elided || lt == Some(&r.lifetime);
+    let receiver = efn.receiver();
+    let receiver_ok = receiver.is_some_and(|s| {
+        same(s.lifetime.as_ref())
+            && (!r.mutable()
+                || s.mutable
+                || (opaque_target(cx.types, &r.inner)
+                    && matches!(&r.inner,Type::Ident(i) if i.rust != s.ty.rust)))
+    });
+    let mut sources = 0;
+    let mut compatible = false;
+    for arg in &efn.args {
+        let (lt, write) = match &arg.ty {
+            Type::NativeRef(source) => (Some(&source.lifetime), source.mutable()),
+            Type::Ref(source) => (source.lifetime.as_ref(), source.mutable),
+            _ => continue,
+        };
+        sources += 1;
+        compatible |= same(lt) && (!r.mutable() || write);
+    }
+    let valid = if elided && receiver.is_some() {
+        receiver_ok
+    } else {
+        receiver_ok || compatible && (!elided || sources == 1)
+    };
+    if !valid || r.lifetime.ident == "static" && efn.unsafety.is_none() {
+        cx.error(
+            ret,
+            "native reference return needs a matching input lifetime and access permission",
+        );
+    }
+}
+
 // An unconstrained return lifetime could be chosen as 'static by a caller.
 // Trust the foreign implementation to uphold the declared borrow, but require
 // an explicit static contract or an input borrow it can be tied to.
@@ -740,7 +877,9 @@ fn check_view_return(cx: &mut Check, efn: &ExternFn, ty: &Type) {
     // parameter happens to be mutable.
     if mutable
         && lifetime.is_none_or(|lt| lt.ident == "_")
-        && efn.receiver().is_some_and(|r| !r.mutable)
+        && efn
+            .receiver()
+            .is_some_and(|r| r.native.is_some() || !r.mutable)
     {
         cx.error(
             ty,
@@ -754,7 +893,7 @@ fn check_view_return(cx: &mut Check, efn: &ExternFn, ty: &Type) {
     if (lifetime.is_some_and(|lt| lt.ident == "static") && (!mutable || efn.unsafety.is_some()))
         || efn
             .receiver()
-            .is_some_and(|r| accepts(r.lifetime.as_ref(), r.mutable))
+            .is_some_and(|r| r.native.is_none() && accepts(r.lifetime.as_ref(), r.mutable))
         || efn.args.iter().any(|arg| match &arg.ty {
             Type::Ref(r) | Type::Str(r) => accepts(r.lifetime.as_ref(), r.mutable),
             Type::Span(s) | Type::SliceRef(s) => accepts(s.lifetime.as_ref(), s.mutable),
@@ -848,7 +987,8 @@ fn is_borrowed_type(ty: &Type) -> bool {
     ty.string_view().is_some()
         || matches!(
             ty,
-            Type::Ref(_)
+            Type::NativeRef(_)
+                | Type::Ref(_)
                 | Type::Ptr(_)
                 | Type::Str(_)
                 | Type::Span(_)
@@ -1002,7 +1142,7 @@ fn check_mut_return_restriction(cx: &mut Check, efn: &ExternFn) {
     }
 
     if let Some(receiver) = efn.receiver() {
-        if receiver.mutable {
+        if receiver.native.is_none() && receiver.mutable {
             return;
         }
         let Some(resolve) = cx.types.try_resolve(&receiver.ty) else {
@@ -1105,7 +1245,7 @@ fn is_unsized(types: &Types, ty: &Type) -> bool {
                         && types.required_trivial.contains_key(ident)))
                 || types.rust.contains(ident)
         }
-        Type::Apply(_) => false,
+        Type::NativeRef(_) | Type::Apply(_) => false,
         Type::Array(array) => is_unsized(types, &array.inner),
         Type::CxxVector(_) | Type::CxxOptional(_) | Type::Fn(_) | Type::Void(_) => true,
         Type::RustBox(_)
@@ -1139,7 +1279,10 @@ fn span_for_receiver_error(receiver: &Receiver) -> TokenStream {
     let ampersand = receiver.ampersand;
     let lifetime = &receiver.lifetime;
     let mutability = receiver.mutability;
-    if receiver.shorthand {
+    if let Some(native) = &receiver.native {
+        let ty = &receiver.ty;
+        quote!(#native<#lifetime,#ty>)
+    } else if receiver.shorthand {
         let var = receiver.var;
         quote!(#ampersand #lifetime #mutability #var)
     } else {
@@ -1176,6 +1319,7 @@ fn describe(types: &Types, ty: &Type) -> String {
                 ident.rust.to_string()
             }
         }
+        Type::NativeRef(r) => r.name.to_string(),
         Type::Apply(a) => a.name.to_string(),
         Type::RustBox(_) => "Box".to_owned(),
         Type::RustVec(_) => "Vec".to_owned(),

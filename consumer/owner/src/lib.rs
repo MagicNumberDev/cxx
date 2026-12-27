@@ -9,6 +9,8 @@ pub mod ffi {
         #[cxx_instance(Entry<Item>)]
         type Row;
         fn store() -> UniquePtr<Store>;
+        fn row_ref(s: &Store) -> CxxRef<Row>;
+        fn writable(s: Pin<&mut Store>) -> CxxMut<Item>;
         fn entries(s: &Store) -> &CxxVector<CxxOptional<Row>>;
         fn item_of(row: &Row) -> &Item;
         fn numbers(s: &Store) -> &CxxVector<CxxOptional<i32>>;

@@ -13,6 +13,119 @@ const BRIDGE0: &str = r#"
 "#;
 
 #[test]
+fn native_credential_requires_no_container_operations() {
+    let source = r#"#[cxx::bridge] mod ffi { unsafe extern "C++" {
+        type Node;
+        fn observe(v: CxxRef<CxxVector<CxxOptional<Node>>>);
+        unsafe fn write(v: CxxMut<CxxVector<CxxOptional<Node>>>);
+        fn pointer(p: CxxRef<SharedPtr<i32>>);
+    }}"#;
+    let generated = generate_header_and_cc(source.parse().unwrap(), &Opt::default()).unwrap();
+    let cc = str::from_utf8(&generated.implementation).unwrap();
+    assert!(cc.contains("::std::vector<::std::optional<::Node>> const &"));
+    assert!(cc.contains("::std::vector<::std::optional<::Node>> &"));
+    for op in [
+        "$read(",
+        "$size(",
+        "$has_value(",
+        "$get(",
+        "$drop(",
+        "$reserve(",
+    ] {
+        assert!(!cc.contains(op), "{op}");
+    }
+}
+
+#[test]
+fn native_reference_contracts() {
+    for (decl, diagnostic) in [
+        (
+            "fn borrowed(self:CxxMut<A>) -> Pin<&mut A>;",
+            "safe Rust borrow",
+        ),
+        (
+            "fn writable(self:CxxRef<A>) -> CxxMut<A>;",
+            "access permission",
+        ),
+        ("fn free<'a>() -> CxxMut<'a, A>;", "matching input"),
+        (
+            "fn save(cb: fn(CxxMut<'static,A>));",
+            "fresh elided lifetime",
+        ),
+        (
+            "fn save<'a>(cb: fn(CxxRef<'a,A>));",
+            "fresh elided lifetime",
+        ),
+        (
+            "fn save(cb: fn(Option<CxxMut<'static,A>>));",
+            "fresh elided lifetime",
+        ),
+        (
+            "fn escape(cb: fn(CxxMut<A>) -> CxxMut<A>);",
+            "cannot return a native reference",
+        ),
+        (
+            "fn escape(cb: fn(CxxRef<A>) -> &A);",
+            "cannot return a borrow",
+        ),
+        ("fn empty<'a>() -> Option<CxxRef<'a, A>>;", "matching input"),
+        (
+            "fn promote(a: Option<CxxRef<A>>) -> Option<CxxMut<A>>;",
+            "access permission",
+        ),
+        (
+            "fn store(a: &CxxVector<Option<CxxMut<A>>>);",
+            "cannot be stored",
+        ),
+        ("fn reset(a: Option<CxxMut<CxxOptional<A>>>);", "unsafe fn"),
+        (
+            "fn outer(a: Option<Option<CxxRef<A>>>);",
+            "cannot be nested",
+        ),
+        (
+            "fn receiver(self: Option<CxxMut<A>>);",
+            "cannot be optional",
+        ),
+        (
+            "fn extract(a: Option<CxxRef<A>>) -> &A;",
+            "safe Rust borrow",
+        ),
+        (
+            "fn wrong<'a,'b>(v:CxxRef<'a,A>) -> CxxRef<'b,A>;",
+            "matching input",
+        ),
+        ("fn promote(v:CxxRef<A>) -> CxxMut<A>;", "access permission"),
+        ("fn promote(v:&A) -> CxxMut<A>;", "access permission"),
+        (
+            "fn exclusive(v:CxxMut<A>) -> Pin<&mut A>;",
+            "safe Rust borrow",
+        ),
+        ("fn shared(v:CxxRef<A>) -> &A;", "safe Rust borrow"),
+        ("fn invalidate(v:CxxMut<CxxVector<u32>>);", "unsafe fn"),
+        ("fn nested(v:&CxxVector<CxxMut<A>>);", "cannot be stored"),
+        ("fn nested(v:&CxxVector<CxxRef<A>>);", "cannot be stored"),
+        ("fn nested(v:Vec<CxxRef<A>>);", "cannot be stored"),
+        ("fn alias(v:CxxMut<&A>);", "C++ object type"),
+        ("fn store(v: &CxxMut<A>);", "call boundary"),
+        (
+            "fn choose(a:CxxMut<A>, b:CxxMut<A>)->CxxMut<A>;",
+            "matching input",
+        ),
+        (
+            "#[cxx_arg(name = \"v\", via = \"demo::Codec\")] fn convert(v:CxxMut<A>) -> Result<()>;",
+            "requires an owning",
+        ),
+    ] {
+        let src =
+            format!("#[cxx::bridge] mod ffi {{ unsafe extern \"C++\" {{ type A; {decl} }} }}");
+        let Err(e) = generate_header_and_cc(src.parse().unwrap(), &Opt::default()) else {
+            panic!("unexpected success for {decl}");
+        };
+        assert!(e.to_string().contains(diagnostic), "{decl}: {e}");
+    }
+}
+
+#[test]
 fn span_requires_a_slice_and_matching_permission() {
     for (decl, diagnostic) in [
         ("fn raw(v: CxxSpan<i32>);", "expected CxxSpan"),

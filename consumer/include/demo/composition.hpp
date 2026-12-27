@@ -2,6 +2,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <string>
 #include <vector>
 
 namespace nesting {
@@ -29,6 +30,7 @@ using Handle = std::shared_ptr<Anchor>;
 using Owner = std::unique_ptr<Anchor>;
 using Entry = Wrapper<std::optional<std::int32_t>>;
 struct Data {
+  std::string text = "abc";
   Matrix matrix{{1, 2}, {}, {3}};
   std::optional<std::optional<std::int32_t>> empty{std::in_place};
   std::optional<std::optional<std::int32_t>> full{12};
@@ -52,6 +54,14 @@ struct Data {
   }
 };
 inline std::unique_ptr<Data> create() { return std::make_unique<Data>(); }
+inline List &list_mut(Data &d) { return *d.deep; }
+inline std::size_t list_len(const List &list) { return list.size(); }
+inline const Handle &pointer_ref(const Data &d) { return *d.shared; }
+inline bool points_to(const Handle &p) { return p && p->id() == 9; }
+inline std::string &text_mut(Data &d) { return d.text; }
+inline std::size_t text_len(const std::string &s) { return s.size(); }
+inline const Entry &entry_ref(const Data &d) { return d.entries.front(); }
+inline std::int32_t entry_value(const Entry &e) { return *e.item; }
 inline const Matrix &matrix(const Data &d) { return d.matrix; }
 inline const std::optional<std::optional<std::int32_t>> &nested(const Data &d,
                                                                 bool full) {

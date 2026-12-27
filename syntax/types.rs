@@ -58,6 +58,7 @@ impl<'a> Types<'a> {
     pub(crate) fn collect(cx: &mut Errors, apis: &'a [Api]) -> Self {
         let mut all = OrderedMap::new();
         let mut direct = OrderedMap::new();
+        let mut operations = OrderedMap::new();
         let mut structs = UnorderedMap::new();
         let mut enums = UnorderedMap::new();
         let mut cxx = UnorderedSet::new();
@@ -75,12 +76,15 @@ impl<'a> Types<'a> {
         fn visit<'a>(
             all: &mut OrderedMap<&'a Type, ComputedCfg<'a>>,
             direct: &mut OrderedMap<&'a Type, ComputedCfg<'a>>,
+            operations: &mut OrderedMap<&'a Type, ComputedCfg<'a>>,
             ty: &'a Type,
             cfg: impl Into<ComputedCfg<'a>>,
         ) {
             struct CollectTypes<'s, 'a> {
                 all: &'s mut OrderedMap<&'a Type, ComputedCfg<'a>>,
                 direct: &'s mut OrderedMap<&'a Type, ComputedCfg<'a>>,
+                operations: &'s mut OrderedMap<&'a Type, ComputedCfg<'a>>,
+                credential: bool,
                 nested: bool,
                 cfg: ComputedCfg<'a>,
             }
@@ -93,10 +97,22 @@ impl<'a> Types<'a> {
                         }
                         Entry::Occupied(mut entry) => entry.get_mut().merge_or(self.cfg.clone()),
                     }
+                    // A native credential needs the types, but cannot project
+                    // a Rust borrow. Don't even instantiate reads of the target.
+                    let credential = self.credential;
+                    self.credential |= matches!(ty, Type::NativeRef(_));
+                    if !self.credential {
+                        self.operations
+                            .entry(ty)
+                            .and_modify(|c| c.merge_or(self.cfg.clone()))
+                            .or_insert_with(|| self.cfg.clone());
+                    }
                     // Only a direct upstream use requests the entire historical
                     // operation set. A dependency requests shared access.
                     let nested = self.nested;
-                    if ty.uses_legacy_vector_owner() {
+                    if matches!(ty, Type::NativeRef(_)) {
+                        self.nested = true;
+                    } else if ty.uses_legacy_vector_owner() {
                         // The upstream unique_ptr representation needs the
                         // vector target implementation even below a container.
                         self.nested = false;
@@ -109,12 +125,15 @@ impl<'a> Types<'a> {
                     }
                     visit::visit_type(self, ty);
                     self.nested = nested;
+                    self.credential = credential;
                 }
             }
 
             let mut visitor = CollectTypes {
                 all,
                 direct,
+                operations,
+                credential: false,
                 nested: false,
                 cfg: cfg.into(),
             };
@@ -159,7 +178,7 @@ impl<'a> Types<'a> {
                     structs.insert(&strct.name.rust, strct);
                     for field in &strct.fields {
                         let cfg = ComputedCfg::all(&strct.cfg, &field.cfg);
-                        visit(&mut all, &mut direct, &field.ty, cfg);
+                        visit(&mut all, &mut direct, &mut operations, &field.ty, cfg);
                     }
                     add_resolution(&strct.name, &strct.attrs, &strct.generics);
                 }
@@ -222,7 +241,10 @@ impl<'a> Types<'a> {
                 Api::CxxFunction(efn) | Api::RustFunction(efn) => {
                     // Note: duplication of the C++ name is fine because C++ has
                     // function overloading.
-                    let self_type = efn.self_type();
+                    // Native methods are emitted as Rust free functions.
+                    let self_type = efn
+                        .self_type()
+                        .filter(|_| !efn.receiver().is_some_and(|r| r.native.is_some()));
                     if let Some(self_type) = self_type {
                         associated_fn
                             .entry(self_type)
@@ -235,10 +257,10 @@ impl<'a> Types<'a> {
                         duplicate_name(cx, efn, ItemName::Function(self_type, &efn.name.rust));
                     }
                     for arg in &efn.args {
-                        visit(&mut all, &mut direct, &arg.ty, &efn.cfg);
+                        visit(&mut all, &mut direct, &mut operations, &arg.ty, &efn.cfg);
                     }
                     if let Some(ret) = &efn.ret {
-                        visit(&mut all, &mut direct, ret, &efn.cfg);
+                        visit(&mut all, &mut direct, &mut operations, ret, &efn.cfg);
                     }
                 }
                 Api::TypeAlias(alias) => {
@@ -251,7 +273,7 @@ impl<'a> Types<'a> {
                     add_resolution(&alias.name, &alias.attrs, &alias.generics);
                 }
                 Api::Impl(imp) => {
-                    visit(&mut all, &mut direct, &imp.ty, &imp.cfg);
+                    visit(&mut all, &mut direct, &mut operations, &imp.ty, &imp.cfg);
                 }
             }
         }
@@ -357,7 +379,7 @@ impl<'a> Types<'a> {
 
         types.toposorted_structs = toposort::sort(cx, apis, &types);
 
-        for (ty, cfg) in &types.all {
+        for (ty, cfg) in &operations {
             let Some(key) = ty.impl_key(&types.type_names()) else {
                 continue;
             };
@@ -485,6 +507,8 @@ impl<'a> Types<'a> {
             | Type::WeakPtr(ty)
             | Type::CxxVector(ty)
             | Type::CxxOptional(ty) => self.contains_elided_lifetime(&ty.inner),
+            // The raw pointer ABI never names the capability lifetime.
+            Type::NativeRef(_) => false,
             Type::Ref(ty) => ty.lifetime.is_none() || self.contains_elided_lifetime(&ty.inner),
             Type::Ptr(ty) => self.contains_elided_lifetime(&ty.inner),
             Type::Str(ty) => ty.lifetime.is_none(),
@@ -519,6 +543,7 @@ impl<'a> Types<'a> {
             | Type::UniquePtr(_)
             | Type::SharedPtr(_)
             | Type::WeakPtr(_)
+            | Type::NativeRef(_)
             | Type::Ref(_)
             | Type::Ptr(_)
             | Type::Str(_)

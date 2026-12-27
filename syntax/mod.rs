@@ -235,7 +235,7 @@ pub(crate) struct Signature {
 #[derive(PartialEq, Hash)]
 pub(crate) enum FnKind {
     /// Rust method or C++ non-static member function.
-    Method(Receiver),
+    Method(Box<Receiver>),
     /// Rust associated function or C++ static member function.
     Assoc(Ident),
     /// Non-member function.
@@ -256,6 +256,8 @@ pub(crate) struct Var {
 }
 
 pub(crate) struct Receiver {
+    /// A native receiver selects C++ overloads but grants no Rust borrow.
+    pub native: Option<Ident>,
     pub pinned: bool,
     pub ampersand: Token![&],
     pub lifetime: Option<Lifetime>,
@@ -291,6 +293,7 @@ pub(crate) enum Type {
     UniquePtr(Box<Ty1>),
     SharedPtr(Box<Ty1>),
     WeakPtr(Box<Ty1>),
+    NativeRef(Box<NativeRef>),
     Ref(Box<Ref>),
     Ptr(Box<Ptr>),
     Str(Box<Ref>),
@@ -317,6 +320,24 @@ pub(crate) struct Ty1 {
     pub langle: Token![<],
     pub inner: Type,
     pub rangle: Token![>],
+}
+
+/// An aliased native lvalue. Distinct from `Ref` so no pass that infers
+/// Rust exclusivity or Unpin from `&mut` can treat this as a Rust borrow.
+#[derive(Eq, PartialEq, Hash)]
+pub(crate) struct NativeRef {
+    // A by-value std::optional<T&> has the same borrow and permission
+    // checks as T&, but an independent outer native identity and null ABI.
+    pub optional: bool,
+    pub name: Ident,
+    pub lifetime: syn::Lifetime,
+    pub inner: Type,
+}
+
+impl NativeRef {
+    pub fn mutable(&self) -> bool {
+        self.name == "CxxMut"
+    }
 }
 
 pub(crate) struct Ref {

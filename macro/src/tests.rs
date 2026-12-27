@@ -386,3 +386,26 @@ fn test_template_instance_namespaces() {
         }
     }
 }
+
+#[test]
+fn native_lvalue_qualification_is_recursive() {
+    use crate::syntax::{
+        Atom, mangle,
+        native_type::{Lvalue, NativeType},
+    };
+    let make = |reference| {
+        let mut value = NativeType::atom(Atom::I32);
+        value.reference = reference;
+        let mut outer = NativeType::constructor(&quote::format_ident!("CxxOptional")).unwrap();
+        outer.push(value).unwrap();
+        outer
+    };
+    let shared = make(Some(Lvalue { mutable: false }));
+    let writable = make(Some(Lvalue { mutable: true }));
+    assert_eq!(
+        shared.to_fully_qualified(),
+        "::std::optional< ::std::int32_t const &>"
+    );
+    assert!(mangle::instance(&shared) != mangle::instance(&writable));
+    assert!(mangle::instance(&shared) != mangle::instance(&make(None)));
+}

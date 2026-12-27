@@ -31,7 +31,11 @@ impl<'a> Types<'a> {
             | TypeQuery::CxxOptional
             | TypeQuery::Void
             | TypeQuery::Ref(_) => false,
-            TypeQuery::Str | TypeQuery::Fn | TypeQuery::SliceRef | TypeQuery::Ptr(_) => true,
+            TypeQuery::NativeRef
+            | TypeQuery::Str
+            | TypeQuery::Fn
+            | TypeQuery::SliceRef
+            | TypeQuery::Ptr(_) => true,
             TypeQuery::Array(array) => self.is_guaranteed_pod(&array.inner),
         }
     }

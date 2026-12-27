@@ -21,6 +21,7 @@ impl Receiver {
 impl ToTokens for ReceiverType<'_> {
     fn to_tokens(&self, tokens: &mut TokenStream) {
         let Receiver {
+            native: _,
             pinned: _,
             ampersand,
             lifetime,
@@ -49,6 +50,7 @@ impl ToTokens for ReceiverType<'_> {
 impl ToTokens for ReceiverTypeSelf<'_> {
     fn to_tokens(&self, tokens: &mut TokenStream) {
         let Receiver {
+            native: _,
             pinned: _,
             ampersand,
             lifetime,

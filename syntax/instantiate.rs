@@ -102,7 +102,7 @@ pub(crate) fn assign_pointer_markers(apis: &mut [Api]) {
         }
     }
     fn mark(ty: &mut Type, instances: &UnorderedSet<Ident>, nested: bool) {
-        let native = ty.native_constructor().is_some();
+        let native = ty.native_constructor().is_some() || matches!(ty, Type::NativeRef(_));
         let child = match ty {
             Type::Apply(a) => {
                 for arg in &mut a.args {
@@ -137,6 +137,7 @@ pub(crate) fn assign_pointer_markers(apis: &mut [Api]) {
             Type::CxxVector(t) | Type::CxxOptional(t) | Type::RustBox(t) | Type::RustVec(t) => {
                 &mut t.inner
             }
+            Type::NativeRef(t) => &mut t.inner,
             Type::Ref(t) => &mut t.inner,
             Type::Ptr(t) => &mut t.inner,
             Type::Span(t) | Type::SliceRef(t) => &mut t.inner,

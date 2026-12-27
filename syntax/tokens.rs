@@ -35,6 +35,19 @@ impl ToTokens for Type {
             | Type::CxxVector(ty)
             | Type::CxxOptional(ty)
             | Type::RustVec(ty) => ty.to_tokens(tokens),
+            Type::NativeRef(r) => {
+                let name = &r.name;
+                let lifetime = &r.lifetime;
+                let inner = &r.inner;
+                let capability = quote_spanned!(name.span()=> ::cxx::#name<#lifetime,#inner>);
+                if r.optional {
+                    tokens.extend(
+                        quote_spanned!(name.span()=> ::cxx::core::option::Option<#capability>),
+                    );
+                } else {
+                    tokens.extend(capability);
+                }
+            }
             Type::Ref(r) | Type::Str(r) => r.to_tokens(tokens),
             Type::Ptr(p) => p.to_tokens(tokens),
             Type::Array(a) => a.to_tokens(tokens),
