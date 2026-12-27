@@ -1,5 +1,5 @@
-error: unsupported vector element type
- --> tests/ui/cxx_optional_vector.rs:5:28
+error: std::vector<bool> uses proxy references and cannot provide &bool
+ --> tests/ui/cxx_optional_vector.rs:5:50
   |
-5 |         fn inspect(batch: &CxxVector<CxxOptional<Node>>);
-  |                            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+5 |         fn inspect(batch: &CxxVector<CxxOptional<CxxVector<bool>>>);
+  |                                                  ^^^^^^^^^^^^^^^

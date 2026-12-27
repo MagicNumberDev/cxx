@@ -40,6 +40,7 @@ pub(crate) struct Parser<'a> {
     // Only honored on types declared in an extern "C++" block.
     pub template: Option<&'a mut bool>,
     pub instance: Option<&'a mut Option<TemplateInstance>>,
+    pub reuse: Option<&'a mut Option<Path>>,
     pub native_return: Option<&'a mut Option<NativeReturn>>,
     pub native_args: Option<&'a mut Vec<NativeArg>>,
     pub ignore_unrecognized: bool,
@@ -187,6 +188,15 @@ pub(crate) fn parse(cx: &mut Errors, attrs: Vec<Attribute>, mut parser: Parser) 
                     cx.push(err);
                     break;
                 }
+            }
+        } else if attr_path.is_ident("cxx_reuse") {
+            if let Some(reuse) = &mut parser.reuse {
+                match attr.parse_args::<Path>() {
+                    Ok(path) if reuse.is_none() => **reuse = Some(path),
+                    Ok(_) => cx.error(attr, "duplicate #[cxx_reuse]"),
+                    Err(err) => cx.push(err),
+                }
+                continue;
             }
         } else if attr_path.is_ident("cxx_return") {
             match NativeReturn::parse_attribute(&attr.meta) {

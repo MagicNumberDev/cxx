@@ -1,0 +1,15 @@
+#[cxx::bridge(namespace = "composition")]
+pub mod ffi {
+    unsafe extern "C++" {
+        include!("composition.hpp");
+        type Item;
+        type Store;
+        #[cxx_template]
+        type Entry<T>;
+        #[cxx_instance(Entry<Item>)]
+        type Row;
+        fn store() -> UniquePtr<Store>;
+        fn entries(s: &Store) -> &CxxVector<CxxOptional<Row>>;
+        fn numbers(s: &Store) -> &CxxVector<CxxOptional<i32>>;
+    }
+}

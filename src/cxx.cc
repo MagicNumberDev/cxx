@@ -885,11 +885,11 @@ FOR_EACH_SHARED_PTR(SHARED_PTR_OPS)
 
 #ifdef CXXBRIDGE1_RUNTIME_OPTIONAL
 #define STD_OPTIONAL_OPS(RUST_TYPE, CXX_TYPE)                                  \
-  bool cxxbridge1$std$optional$##RUST_TYPE##$has_value(                        \
+  bool cxxbridge1$ext$2$std$optional$##RUST_TYPE##$has_value(                        \
       const std::optional<CXX_TYPE> &opt) noexcept {                           \
     return opt.has_value();                                                    \
   }                                                                            \
-  const CXX_TYPE *cxxbridge1$std$optional$##RUST_TYPE##$get(                   \
+  const CXX_TYPE *cxxbridge1$ext$2$std$optional$##RUST_TYPE##$get(                   \
       const std::optional<CXX_TYPE> &opt) noexcept {                           \
     return opt.has_value() ? std::addressof(*opt) : nullptr;                   \
   }                                                                            \
@@ -898,26 +898,26 @@ FOR_EACH_SHARED_PTR(SHARED_PTR_OPS)
   static_assert(alignof(std::unique_ptr<std::optional<CXX_TYPE>>) ==           \
                     alignof(void *),                                           \
                 "");                                                           \
-  void cxxbridge1$unique_ptr$std$optional$##RUST_TYPE##$null(                  \
+  void cxxbridge1$unique_ptr$cxxbridge1$ext$2$std$optional$##RUST_TYPE##$null(                  \
       std::unique_ptr<std::optional<CXX_TYPE>> *ptr) noexcept {                \
     new (ptr) std::unique_ptr<std::optional<CXX_TYPE>>();                      \
   }                                                                            \
-  void cxxbridge1$unique_ptr$std$optional$##RUST_TYPE##$raw(                   \
+  void cxxbridge1$unique_ptr$cxxbridge1$ext$2$std$optional$##RUST_TYPE##$raw(                   \
       std::unique_ptr<std::optional<CXX_TYPE>> *ptr,                           \
       std::optional<CXX_TYPE> *raw) noexcept {                                 \
     new (ptr) std::unique_ptr<std::optional<CXX_TYPE>>(raw);                   \
   }                                                                            \
   const std::optional<CXX_TYPE> *                                              \
-  cxxbridge1$unique_ptr$std$optional$##RUST_TYPE##$get(                        \
+  cxxbridge1$unique_ptr$cxxbridge1$ext$2$std$optional$##RUST_TYPE##$get(                        \
       const std::unique_ptr<std::optional<CXX_TYPE>> &ptr) noexcept {          \
     return ptr.get();                                                          \
   }                                                                            \
   std::optional<CXX_TYPE> *                                                    \
-  cxxbridge1$unique_ptr$std$optional$##RUST_TYPE##$release(                    \
+  cxxbridge1$unique_ptr$cxxbridge1$ext$2$std$optional$##RUST_TYPE##$release(                    \
       std::unique_ptr<std::optional<CXX_TYPE>> &ptr) noexcept {                \
     return ptr.release();                                                      \
   }                                                                            \
-  void cxxbridge1$unique_ptr$std$optional$##RUST_TYPE##$drop(                  \
+  void cxxbridge1$unique_ptr$cxxbridge1$ext$2$std$optional$##RUST_TYPE##$drop(                  \
       std::unique_ptr<std::optional<CXX_TYPE>> *ptr) noexcept {                \
     ptr->~unique_ptr();                                                        \
   }

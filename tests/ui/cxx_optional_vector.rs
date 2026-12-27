@@ -2,7 +2,7 @@
 mod ffi {
     unsafe extern "C++" {
         type Node;
-        fn inspect(batch: &CxxVector<CxxOptional<Node>>);
+        fn inspect(batch: &CxxVector<CxxOptional<CxxVector<bool>>>);
     }
 }
 

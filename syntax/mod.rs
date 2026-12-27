@@ -19,6 +19,7 @@ pub(crate) mod message;
 mod names;
 pub(crate) mod namespace;
 pub(crate) mod native;
+pub(crate) mod native_type;
 mod parse;
 mod pod;
 pub(crate) mod primitive;
@@ -189,6 +190,7 @@ pub(crate) struct TypeAlias {
 }
 
 pub(crate) struct Impl {
+    pub reuse: Option<syn::Path>,
     pub cfg: CfgExpr,
     #[expect(dead_code)]
     pub attrs: OtherAttrs,

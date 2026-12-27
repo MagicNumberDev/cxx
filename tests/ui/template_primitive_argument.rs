@@ -4,8 +4,8 @@ mod ffi {
         #[cxx_template]
         type Handle<T>;
 
-        #[cxx_instance(Handle<u32>)]
-        type HandleOfU32;
+        #[cxx_instance(Handle<String>)]
+        type HandleOfString;
     }
 }
 

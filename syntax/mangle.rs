@@ -54,8 +54,8 @@
 //   (h) Named instance of a template.
 //          pattern:  {CXXBRIDGE} $ {EXTENSIONS_PROTOCOL} $ {EXTENSIONS_VERSION} $ {NAMESPACE...} $ {TEMPLATE} $ {ARGUMENT...}
 //          examples:
-//             - cxxbridge1$ext$1$demo$Handle$cxxbridge1$n$2$demo$Node
-//             - cxxbridge1$ext$1$a$Pair$cxxbridge1$t$7$demo$Handle$cxxbridge1$n$2$demo$Node$cxxbridge1$n$1$a$Node
+//             - cxxbridge1$ext$2$demo$Handle$cxxbridge1$n$2$demo$Node
+//             - cxxbridge1$ext$2$a$Pair$cxxbridge1$t$7$demo$Handle$cxxbridge1$n$2$demo$Node$cxxbridge1$n$1$a$Node
 //          defining characteristics:
 //             - begins with the extension protocol version, so extension-only symbols cannot
 //               collide with upstream symbols or with another protocol version; every argument
@@ -78,15 +78,16 @@
 //             - CXXBRIDGE1_STRUCT_org$rust$Struct
 //             - CXXBRIDGE1_ENUM_Enabled
 
+use crate::syntax::native_type::NativeType;
 use crate::syntax::resolve::TypeNames;
-use crate::syntax::symbol::{self, Segment, Symbol};
-use crate::syntax::template::{Instance, InstanceArg};
+use crate::syntax::symbol::{self, Symbol};
 use crate::syntax::{ExternFn, Pair, Type, Types};
 
 const CXXBRIDGE: &str = "cxxbridge1";
 const CXXVERSION: &str = env!("CARGO_PKG_VERSION_PATCH");
 const EXTENSIONS_PROTOCOL: &str = "ext";
-const EXTENSIONS_VERSION: &str = "1";
+// Used by both instance symbols and the generated rust/cxx.h version check.
+pub(crate) const EXTENSIONS_VERSION: &str = "2";
 
 macro_rules! join {
     ($($segment:expr),+ $(,)?) => {
@@ -149,20 +150,47 @@ pub(crate) fn typename(t: &Type, types: &TypeNames) -> Option<Symbol> {
                 .resolutions
                 .get(ident)
                 .map(|res| match types.instance(ident) {
-                    Some(instance) => instance.symbol.clone(),
+                    Some(native) => instance(native),
                     None => res.name.to_symbol(),
                 })
         }
-        Type::CxxVector(ty1) => typename(&ty1.inner, types).map(|s| join!("std", "vector", s)),
-        Type::CxxOptional(ty1) => typename(&ty1.inner, types).map(|s| join!("std", "optional", s)),
+        // Output adapters for flat specializations supplied by the runtime.
+        Type::CxxVector(t) if matches!(t.inner, Type::Ident(_)) => {
+            typename(&t.inner, types).map(|s| join!("std", "vector", s))
+        }
+        Type::CxxOptional(t) if matches!(t.inner, Type::Ident(_)) => {
+            typename(&t.inner, types).map(|s| optional(&s))
+        }
+        _ if t.native_constructor().is_some() => Some(instance(&NativeType::resolve(t, types)?)),
         Type::RustBox(ty1) => typename(&ty1.inner, types).map(|s| join!("box", s)),
         _ => None,
     }
 }
 
+pub(crate) fn vector_read(element: &Symbol) -> Symbol {
+    join!(
+        CXXBRIDGE,
+        EXTENSIONS_PROTOCOL,
+        EXTENSIONS_VERSION,
+        "read_vector",
+        element
+    )
+}
+
+pub(crate) fn optional(element: &Symbol) -> Symbol {
+    join!(
+        CXXBRIDGE,
+        EXTENSIONS_PROTOCOL,
+        EXTENSIONS_VERSION,
+        "std",
+        "optional",
+        element
+    )
+}
+
 /// Mangles a template instance (e.g. `demo::Handle<demo::Node>`) into a symbol
-/// fragment (`cxxbridge1$ext$1$demo$Handle$cxxbridge1$n$2$demo$Node`). The
-/// leading `cxxbridge1$ext$1` is the extension protocol version, so these
+/// fragment (`cxxbridge1$ext$2$demo$Handle$cxxbridge1$n$2$demo$Node`). The
+/// leading `cxxbridge1$ext$2` is the extension protocol version, so these
 /// extension-only symbols never collide with upstream symbols or with another
 /// version of the protocol.
 ///
@@ -173,51 +201,24 @@ pub(crate) fn typename(t: &Type, types: &TypeNames) -> Option<Symbol> {
 /// user-declared names never begin with `cxxbridge`, the fragments can be read
 /// back unambiguously and instances with the same template but different
 /// arguments never share a symbol.
-pub(crate) fn instance(template: &Pair, args: &[InstanceArg], instances: &[Instance]) -> Symbol {
+pub(crate) fn instance(node: &NativeType) -> Symbol {
     let mut symbol = symbol::join(&[&CXXBRIDGE, &EXTENSIONS_PROTOCOL, &EXTENSIONS_VERSION]);
-    template.write(&mut symbol);
-    write_args(&mut symbol, args, instances);
+    write_node(&mut symbol, node);
     symbol
 }
 
-// Category of an argument that is a named type.
-const TYPE_ARGUMENT: &str = "n";
-// Category of an argument that is another template instance.
-const INSTANCE_ARGUMENT: &str = "t";
-
-fn write_args(symbol: &mut Symbol, args: &[InstanceArg], instances: &[Instance]) {
-    for arg in args {
-        let category = match arg {
-            InstanceArg::Type(_) => TYPE_ARGUMENT,
-            InstanceArg::Instance(_) => INSTANCE_ARGUMENT,
-        };
+fn write_node(symbol: &mut Symbol, node: &NativeType) {
+    for segment in &node.name {
+        symbol.push(segment);
+    }
+    for arg in &node.args {
         symbol.push(&CXXBRIDGE);
-        symbol.push(&category);
-        symbol.push(&arg_segments(arg, instances));
-        match arg {
-            InstanceArg::Type(pair) => pair.write(symbol),
-            InstanceArg::Instance(index) => {
-                instances[*index].template.write(symbol);
-                write_args(symbol, &instances[*index].args, instances);
-            }
-        }
+        symbol.push(&if arg.args.is_empty() { "n" } else { "t" });
+        symbol.push(&segments(arg));
+        write_node(symbol, arg);
     }
 }
 
-// The number of symbol segments of an argument, not counting its category and
-// length markers.
-fn arg_segments(arg: &InstanceArg, instances: &[Instance]) -> usize {
-    match arg {
-        InstanceArg::Type(pair) => pair.namespace.iter().count() + 1,
-        InstanceArg::Instance(index) => {
-            let instance = &instances[*index];
-            instance.template.namespace.iter().count()
-                + 1
-                + instance
-                    .args
-                    .iter()
-                    .map(|arg| 3 + arg_segments(arg, instances))
-                    .sum::<usize>()
-        }
-    }
+fn segments(node: &NativeType) -> usize {
+    node.name.len() + node.args.iter().map(|arg| 3 + segments(arg)).sum::<usize>()
 }

@@ -220,6 +220,7 @@ impl ToTokens for ExternFn {
 impl ToTokens for Impl {
     fn to_tokens(&self, tokens: &mut TokenStream) {
         let Impl {
+            reuse: _,
             cfg: _,
             attrs: _,
             impl_token,

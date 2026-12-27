@@ -796,6 +796,38 @@ fn test_optional_return_lower_mismatch() {
     );
 }
 
+#[test]
+fn test_upstream_bridge_without_extensions() {
+    let test = cpp_compile::Test::new(include_str!("abi/bridge.rs").parse().unwrap());
+    test.write_file(
+        "rust/cxx.h",
+        "#error unexpected runtime header dependency\n",
+    );
+    test.write_file(
+        "types.h",
+        indoc! {r#"
+            #pragma once
+            #include <cstddef>
+            #include <memory>
+            #include <vector>
+            namespace abi {
+            struct Node {};
+            std::unique_ptr<std::vector<Node>> nodes();
+            const Node &first(const std::vector<Node> &);
+            std::shared_ptr<Node> shared(const Node &);
+            std::unique_ptr<Node> own();
+            }
+            #include "cxx_bridge.generated.h"
+            static_assert(sizeof(abi::Point) == 2 * sizeof(std::int32_t), "");
+            static_assert(alignof(abi::Point) == alignof(std::int32_t), "");
+            static_assert(offsetof(abi::Point, x) == 0, "");
+            static_assert(offsetof(abi::Point, y) == sizeof(std::int32_t), "");
+        "#},
+    );
+    test.compile_with_std("c++14").assert_success();
+    test.compile_without_exceptions().assert_success();
+}
+
 /// Extension-generated C++ refuses to compile against a runtime header that
 /// does not define the extension protocol version, such as upstream cxx.h.
 #[test]
@@ -841,7 +873,7 @@ fn test_extension_requires_matching_header() {
         .expect_error_containing("requires the matching rust/cxx.h");
     test.write_file(
         "rust/cxx.h",
-        "#pragma once\n#define CXXBRIDGE1_EXTENSIONS_VERSION 2\n",
+        "#pragma once\n#define CXXBRIDGE1_EXTENSIONS_VERSION 1\n",
     );
     test.compile()
         .expect_error_containing("cxx extensions protocol version mismatch");
@@ -1022,4 +1054,32 @@ fn test_cxx_optional_scalar_requires_cxx17() {
     test.compile_with_std("c++17").assert_success();
     test.compile_with_std("c++14")
         .expect_error_containing("CxxOptional<T> requires C++17 or later");
+}
+
+#[test]
+fn test_read_vector_without_destruction() {
+    let test = cxx_optional_test(
+        quote! {
+            #[cxx::bridge]
+            mod ffi {
+                unsafe extern "C++" {
+                    include!("include.h");
+                    type Node;
+                    fn observe(v: &CxxOptional<CxxVector<Node>>);
+                }
+            }
+        },
+        indoc! {"
+            #include <optional>
+            #include <vector>
+            class Node {
+              Node() = delete;
+              Node(const Node &) = delete;
+              Node(Node &&) = delete;
+              ~Node() = delete;
+            };
+            void observe(const std::optional<std::vector<Node>> &);
+        "},
+    );
+    test.compile_with_std("c++17").assert_success();
 }

@@ -19,8 +19,8 @@ error: unsupported optional element type
 error: unsupported optional element type
   --> tests/ui/cxx_optional_invalid.rs:11:25
    |
-11 |         fn nested(opt: &CxxOptional<CxxVector<i32>>);
-   |                         ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+11 |         fn nested(opt: &CxxOptional<&i32>);
+   |                         ^^^^^^^^^^^^^^^^^
 
 error: passing C++ optional by value is not supported
  --> tests/ui/cxx_optional_invalid.rs:7:21

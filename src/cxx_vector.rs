@@ -34,24 +34,43 @@ pub struct CxxVector<T> {
     _pinned: PhantomData<PhantomPinned>,
 }
 
-impl<T> CxxVector<T>
-where
-    T: VectorElement,
-{
-    /// Constructs a new heap allocated vector, wrapped by UniquePtr.
-    ///
-    /// The C++ vector is default constructed.
-    pub fn new() -> UniquePtr<Self> {
-        unsafe { UniquePtr::from_raw(T::__vector_new()) }
-    }
+/// Shared access to the native specialization. The marker identifies an
+/// implementation in the defining bridge, including for foreign elements.
+///
+/// # Safety
+/// These operations must agree on the exact element type, extent and lifetime.
+/// `__read_at` must return a pointer into the borrowed vector, never a copy.
+#[doc(hidden)]
+pub unsafe trait VectorRead<Tag>: Sized {
+    fn __read_size(v: &CxxVector<Self>) -> usize;
+    fn __read_capacity(v: &CxxVector<Self>) -> usize;
+    unsafe fn __read_at(v: *mut CxxVector<Self>, pos: usize) -> *mut Self;
+}
 
+// Preserve the original generic bound and its link symbols.
+unsafe impl<T: VectorElement> VectorRead<()> for T {
+    fn __read_size(v: &CxxVector<Self>) -> usize {
+        T::__vector_size(v)
+    }
+    fn __read_capacity(v: &CxxVector<Self>) -> usize {
+        T::__vector_capacity(v)
+    }
+    unsafe fn __read_at(v: *mut CxxVector<Self>, pos: usize) -> *mut Self {
+        unsafe { T::__get_unchecked(v, pos) }
+    }
+}
+
+impl<T> CxxVector<T> {
     /// Returns the number of elements in the vector.
     ///
     /// Matches the behavior of C++ [std::vector\<T\>::size][size].
     ///
     /// [size]: https://en.cppreference.com/w/cpp/container/vector/size
-    pub fn len(&self) -> usize {
-        T::__vector_size(self)
+    pub fn len<Tag>(&self) -> usize
+    where
+        T: VectorRead<Tag>,
+    {
+        T::__read_size(self)
     }
 
     /// Returns the capacity of the vector.
@@ -59,8 +78,11 @@ where
     /// Matches the behavior of C++ [std::vector\<T\>::capacity][capacity].
     ///
     /// [capacity]: https://en.cppreference.com/w/cpp/container/vector/capacity
-    pub fn capacity(&self) -> usize {
-        T::__vector_capacity(self)
+    pub fn capacity<Tag>(&self) -> usize
+    where
+        T: VectorRead<Tag>,
+    {
+        T::__read_capacity(self)
     }
 
     /// Returns true if the vector contains no elements.
@@ -68,29 +90,21 @@ where
     /// Matches the behavior of C++ [std::vector\<T\>::empty][empty].
     ///
     /// [empty]: https://en.cppreference.com/w/cpp/container/vector/empty
-    pub fn is_empty(&self) -> bool {
+    pub fn is_empty<Tag>(&self) -> bool
+    where
+        T: VectorRead<Tag>,
+    {
         self.len() == 0
     }
 
     /// Returns a reference to an element at the given position, or `None` if
     /// out of bounds.
-    pub fn get(&self, pos: usize) -> Option<&T> {
+    pub fn get<Tag>(&self, pos: usize) -> Option<&T>
+    where
+        T: VectorRead<Tag>,
+    {
         if pos < self.len() {
             Some(unsafe { self.get_unchecked(pos) })
-        } else {
-            None
-        }
-    }
-
-    /// Returns a pinned mutable reference to an element at the given position,
-    /// or `None` if out of bounds.
-    ///
-    /// This method cannot be named "get\_mut" due to a conflict with
-    /// `Pin::get_mut`.
-    #[doc(alias = "get_mut")]
-    pub fn index_mut(self: Pin<&mut Self>, pos: usize) -> Option<Pin<&mut T>> {
-        if pos < self.len() {
-            Some(unsafe { self.index_unchecked_mut(pos) })
         } else {
             None
         }
@@ -106,11 +120,52 @@ where
     /// [std::vector\<T\>::operator\[\] const][operator_at].
     ///
     /// [operator_at]: https://en.cppreference.com/w/cpp/container/vector/operator_at
-    pub unsafe fn get_unchecked(&self, pos: usize) -> &T {
+    pub unsafe fn get_unchecked<Tag>(&self, pos: usize) -> &T
+    where
+        T: VectorRead<Tag>,
+    {
         let this = ptr::from_ref::<CxxVector<T>>(self).cast_mut();
         unsafe {
-            let ptr = T::__get_unchecked(this, pos).cast_const();
+            let ptr = T::__read_at(this, pos).cast_const();
             &*ptr
+        }
+    }
+
+    /// Returns an iterator over elements of type `&T`.
+    pub fn iter<Tag>(&self) -> Iter<T, Tag>
+    where
+        T: VectorRead<Tag>,
+    {
+        Iter {
+            v: self,
+            index: 0,
+            marker: PhantomData,
+        }
+    }
+}
+
+impl<T> CxxVector<T>
+where
+    T: VectorElement,
+{
+    /// Constructs a new heap allocated vector, wrapped by UniquePtr.
+    ///
+    /// The C++ vector is default constructed.
+    pub fn new() -> UniquePtr<Self> {
+        unsafe { UniquePtr::from_raw(T::__vector_new()) }
+    }
+
+    /// Returns a pinned mutable reference to an element at the given position,
+    /// or `None` if out of bounds.
+    ///
+    /// This method cannot be named "get\_mut" due to a conflict with
+    /// `Pin::get_mut`.
+    #[doc(alias = "get_mut")]
+    pub fn index_mut(self: Pin<&mut Self>, pos: usize) -> Option<Pin<&mut T>> {
+        if pos < self.len() {
+            Some(unsafe { self.index_unchecked_mut(pos) })
+        } else {
+            None
         }
     }
 
@@ -170,11 +225,6 @@ where
             let ptr = unsafe { T::__get_unchecked(self.get_unchecked_mut(), 0) };
             unsafe { slice::from_raw_parts_mut(ptr, len) }
         }
-    }
-
-    /// Returns an iterator over elements of type `&T`.
-    pub fn iter(&self) -> Iter<T> {
-        Iter { v: self, index: 0 }
     }
 
     /// Returns an iterator over elements of type `Pin<&mut T>`.
@@ -264,7 +314,8 @@ where
 /// Iterator over elements of a `CxxVector` by shared reference.
 ///
 /// The iterator element type is `&'a T`.
-pub struct Iter<'a, T> {
+pub struct Iter<'a, T, Tag = ()> {
+    marker: PhantomData<fn() -> Tag>,
     v: &'a CxxVector<T>,
     index: usize,
 }
@@ -281,9 +332,9 @@ where
     }
 }
 
-impl<'a, T> Iterator for Iter<'a, T>
+impl<'a, T, Tag> Iterator for Iter<'a, T, Tag>
 where
-    T: VectorElement,
+    T: VectorRead<Tag>,
 {
     type Item = &'a T;
 
@@ -299,16 +350,16 @@ where
     }
 }
 
-impl<'a, T> ExactSizeIterator for Iter<'a, T>
+impl<'a, T, Tag> ExactSizeIterator for Iter<'a, T, Tag>
 where
-    T: VectorElement,
+    T: VectorRead<Tag>,
 {
     fn len(&self) -> usize {
         self.v.len() - self.index
     }
 }
 
-impl<'a, T> FusedIterator for Iter<'a, T> where T: VectorElement {}
+impl<'a, T, Tag> FusedIterator for Iter<'a, T, Tag> where T: VectorRead<Tag> {}
 
 /// Iterator over elements of a `CxxVector` by pinned mutable reference.
 ///

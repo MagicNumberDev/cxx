@@ -42,12 +42,14 @@ pub(super) fn generate(apis: &[Api], types: &Types, opt: &Opt, header: bool) -> 
 // Upstream rust/cxx.h does not define CXXBRIDGE1_EXTENSIONS_VERSION, so mixing
 // it with extension-generated C++ fails here instead of at link time.
 fn write_extension_guard(out: &mut OutFile, apis: &[Api], types: &Types) {
-    let mut uses_optional = false;
-    for ty in types {
-        uses_optional |= matches!(ty, Type::CxxOptional(_));
-    }
     let uses_extensions = !types.instances.is_empty()
-        || uses_optional
+        || types.into_iter().any(|ty| {
+            matches!(ty, Type::CxxOptional(_))
+                || (ty
+                    .native_constructor()
+                    .is_some_and(|t| t.inner.native_constructor().is_some())
+                    && !ty.uses_legacy_vector_owner())
+        })
         || apis.iter().any(|api| match api {
             Api::CxxFunction(efn) | Api::RustFunction(efn) => {
                 efn.sig.native_return.is_some() || !efn.sig.native_args.is_empty()
@@ -71,7 +73,11 @@ fn write_extension_guard(out: &mut OutFile, apis: &[Api], types: &Types) {
         out,
         "#error \"this bridge uses cxx extensions and requires the matching rust/cxx.h\"",
     );
-    writeln!(out, "#elif CXXBRIDGE1_EXTENSIONS_VERSION != 1");
+    writeln!(
+        out,
+        "#elif CXXBRIDGE1_EXTENSIONS_VERSION != {}",
+        mangle::EXTENSIONS_VERSION,
+    );
     writeln!(out, "#error \"cxx extensions protocol version mismatch\"");
     writeln!(out, "#endif");
 }
@@ -267,6 +273,28 @@ fn write_std_specializations(out: &mut OutFile, apis: &[Api]) {
 }
 
 fn pick_includes_and_builtins(out: &mut OutFile, apis: &[Api]) {
+    fn native_headers(out: &mut OutFile, ty: &crate::syntax::native_type::NativeType) {
+        match ty.name.join("::").as_str() {
+            "std::vector" => out.include.vector = true,
+            "std::optional" => out.include.optional = true,
+            "std::shared_ptr" | "std::unique_ptr" | "std::weak_ptr" => out.include.memory = true,
+            "std::string" => out.include.string = true,
+            "std::size_t" => out.include.cstddef = true,
+            "rust::isize" => out.builtin.rust_isize = true,
+            "std::uint8_t" | "std::uint16_t" | "std::uint32_t" | "std::uint64_t"
+            | "std::int8_t" | "std::int16_t" | "std::int32_t" | "std::int64_t" => {
+                out.include.cstdint = true
+            }
+            _ => {}
+        }
+        for arg in &ty.args {
+            native_headers(out, arg);
+        }
+    }
+    for ty in &out.types.instances {
+        native_headers(out, ty);
+    }
+
     for api in apis {
         if let Api::Include(include) = api {
             out.include.insert(include);
@@ -624,7 +652,7 @@ fn check_trivial_extern_type(out: &mut OutFile, alias: &TypeAlias, reasons: &[Tr
     //
 
     let id = match out.types.instance_index.get(&alias.name.rust) {
-        Some(&index) => out.types.instances[index].to_fully_qualified(&out.types.instances),
+        Some(&index) => out.types.instances[index].to_fully_qualified(),
         None => alias.name.to_fully_qualified(),
     };
     out.builtin.relocatable = true;
@@ -1814,24 +1842,7 @@ fn stringify_named_type(ident: &NamedType, types: &Types) -> String {
 }
 
 fn write_atom(out: &mut impl InfallibleWrite, atom: Atom) {
-    match atom {
-        Bool => write!(out, "bool"),
-        Char => write!(out, "char"),
-        U8 => write!(out, "::std::uint8_t"),
-        U16 => write!(out, "::std::uint16_t"),
-        U32 => write!(out, "::std::uint32_t"),
-        U64 => write!(out, "::std::uint64_t"),
-        Usize => write!(out, "::std::size_t"),
-        I8 => write!(out, "::std::int8_t"),
-        I16 => write!(out, "::std::int16_t"),
-        I32 => write!(out, "::std::int32_t"),
-        I64 => write!(out, "::std::int64_t"),
-        Isize => write!(out, "::rust::isize"),
-        F32 => write!(out, "float"),
-        F64 => write!(out, "double"),
-        CxxString => write!(out, "::std::string"),
-        RustString => write!(out, "::rust::String"),
-    }
+    write!(out, "{}", atom.cpp());
 }
 
 fn write_type_space(out: &mut OutFile, ty: &Type) {
@@ -1871,6 +1882,9 @@ fn write_generic_instantiations(out: &mut OutFile) {
     out.set_namespace(Default::default());
     out.begin_block(Block::ExternC);
     for impl_key in out.types.impls.keys() {
+        if out.types.imports.contains_key(impl_key.key().outer) {
+            continue;
+        }
         out.next_section();
         match impl_key {
             ImplKey::RustBox(ident) => write_rust_box_extern(out, ident),
@@ -1879,6 +1893,7 @@ fn write_generic_instantiations(out: &mut OutFile) {
             ImplKey::SharedPtr(ident) => write_shared_ptr(out, ident),
             ImplKey::WeakPtr(ident) => write_weak_ptr(out, ident),
             ImplKey::CxxVector(ident) => write_cxx_vector(out, ident),
+            ImplKey::VectorRead(key) => write_vector_read(out, key),
             ImplKey::OwnedOptional(key) => write_unique_ptr_common(out, key.outer),
             ImplKey::CxxOptional(ident) => write_cxx_optional(out, ident),
         }
@@ -2471,9 +2486,34 @@ fn write_cxx_vector(out: &mut OutFile, key: &NamedImplKey) {
     write_unique_ptr_common(out, key.outer);
 }
 
+fn write_vector_read(out: &mut OutFile, key: &NamedImplKey) {
+    let vector = stringify_type(key.outer, out.types);
+    let prefix = mangle::vector_read(&key.symbol);
+    out.include.memory = true;
+    out.include.cstddef = true;
+    out.pragma.dollar_in_identifier = true;
+    out.pragma.missing_declarations = true;
+    for op in ["size", "capacity"] {
+        begin_function_definition(out);
+        writeln!(
+            out,
+            "::std::size_t {prefix}${op}({vector} const &v) noexcept {{"
+        );
+        writeln!(out, "  return v.{op}();");
+        writeln!(out, "}}");
+    }
+    begin_function_definition(out);
+    writeln!(
+        out,
+        "void const *{prefix}$at({vector} const &v, ::std::size_t pos) noexcept {{"
+    );
+    writeln!(out, "  return ::std::addressof(v[pos]);");
+    writeln!(out, "}}");
+}
+
 fn write_cxx_optional(out: &mut OutFile, key: &NamedImplKey) {
     let inner = stringify_type(key.inner, out.types);
-    let instance = &key.symbol;
+    let instance = mangle::optional(&key.symbol);
 
     out.include.memory = true;
     out.include.optional = true;
@@ -2483,7 +2523,7 @@ fn write_cxx_optional(out: &mut OutFile, key: &NamedImplKey) {
     begin_function_definition(out);
     writeln!(
         out,
-        "bool cxxbridge1$std$optional${}$has_value(::std::optional<{}> const &opt) noexcept {{",
+        "bool {}$has_value(::std::optional<{}> const &opt) noexcept {{",
         instance, inner,
     );
     writeln!(out, "  return opt.has_value();");
@@ -2492,7 +2532,7 @@ fn write_cxx_optional(out: &mut OutFile, key: &NamedImplKey) {
     begin_function_definition(out);
     writeln!(
         out,
-        "{} const *cxxbridge1$std$optional${}$get(::std::optional<{}> const &opt) noexcept {{",
+        "{} const *{}$get(::std::optional<{}> const &opt) noexcept {{",
         inner, instance, inner,
     );
     writeln!(

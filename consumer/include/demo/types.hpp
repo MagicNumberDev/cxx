@@ -357,6 +357,9 @@ bool optional_same_text(const CxxOptionalStore &store,
 class NodeBatch {
 public:
   explicit NodeBatch(rust::Slice<const std::uint8_t> tags);
+  const std::vector<std::optional<OptionalNode>> &slots() const {
+    return slots_;
+  }
   std::size_t size() const noexcept { return slots_.size(); }
   const std::optional<OptionalNode> &at(std::size_t i) const {
     return slots_.at(i);

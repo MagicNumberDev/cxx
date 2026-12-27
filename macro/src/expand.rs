@@ -6,11 +6,11 @@ use crate::syntax::instantiate::{ImplKey, NamedImplKey};
 use crate::syntax::map::OrderedMap;
 use crate::syntax::message::Message;
 use crate::syntax::namespace::Namespace;
+use crate::syntax::native_type::NativeType;
 use crate::syntax::qualified::QualifiedName;
 use crate::syntax::report::Errors;
 use crate::syntax::set::UnorderedSet;
 use crate::syntax::symbol::Symbol;
-use crate::syntax::template::InstanceArg;
 use crate::syntax::trivial::TrivialReason;
 use crate::syntax::types::ConditionalImpl;
 use crate::syntax::unpin::UnpinReason;
@@ -111,6 +111,18 @@ fn expand(ffi: Module, doc: Doc, attrs: OtherAttrs, apis: &[Api], types: &Types)
     }
 
     for (impl_key, conditional_impl) in &types.impls {
+        let key = impl_key.key();
+        if key.inner.native_constructor().is_some() && key.inner.leaf().is_atom() {
+            let marker = key.outer.native_constructor().unwrap().standard_marker();
+            let cfg = conditional_impl.cfg.into_attr();
+            if let Some(source) = types.imports.get(key.outer) {
+                expanded.extend(quote! {
+                    #cfg #[doc(hidden)] #[allow(unused_imports)] pub use #source::#marker;
+                });
+                continue;
+            }
+            expanded.extend(quote! { #cfg #[doc(hidden)] pub enum #marker {} });
+        }
         match impl_key {
             ImplKey::RustBox(ident) => {
                 hidden.extend(expand_rust_box(ident, types, conditional_impl));
@@ -126,6 +138,9 @@ fn expand(ffi: Module, doc: Doc, attrs: OtherAttrs, apis: &[Api], types: &Types)
             }
             ImplKey::WeakPtr(ident) => {
                 expanded.extend(expand_weak_ptr(ident, types, conditional_impl));
+            }
+            ImplKey::VectorRead(key) => {
+                expanded.extend(expand_vector_read(key, conditional_impl, types));
             }
             ImplKey::CxxVector(ident) => {
                 expanded.extend(expand_cxx_vector(ident, conditional_impl, types));
@@ -1675,28 +1690,21 @@ fn extern_type_id(types: &Types, name: &Pair) -> TokenStream {
     let Some(&index) = types.instance_index.get(&name.rust) else {
         return type_id(name);
     };
-    // Instances may refer to other instances, so each is expanded only once.
-    let mut ids = vec![TokenStream::new(); types.instances.len()];
-    instance_id(types, index, &mut ids)
+    instance_id(&types.instances[index])
 }
 
-fn instance_id(types: &Types, index: usize, ids: &mut Vec<TokenStream>) -> TokenStream {
-    if !ids[index].is_empty() {
-        return ids[index].clone();
-    }
-    let instance = &types.instances[index];
-    let template = type_id(instance.template);
-    let args = instance
-        .args
+fn instance_id(node: &NativeType) -> TokenStream {
+    let segments = node
+        .name
         .iter()
-        .map(|arg| match arg {
-            InstanceArg::Type(named) => crate::type_id::expand_argument(type_id(named)),
-            InstanceArg::Instance(index) => instance_id(types, *index, ids),
-        })
+        .map(|s| Ident::new(s, Span::call_site()))
         .collect();
-    let id = crate::type_id::expand_instance(template, args);
-    ids[index] = id.clone();
-    id
+    let name = crate::type_id::expand(Crate::Cxx, QualifiedName { segments });
+    if node.args.is_empty() {
+        crate::type_id::expand_argument(name)
+    } else {
+        crate::type_id::expand_instance(name, node.args.iter().map(instance_id).collect())
+    }
 }
 
 fn expand_rust_box(
@@ -2304,7 +2312,11 @@ fn container_unique_ptr(
     let rust_type = format_ident!("{}", rust_type);
     let (impl_generics, inner_with_generics) =
         generics::split_for_impl(key, conditional_impl, types);
-    let unique_ptr_prefix = format!("cxxbridge1$unique_ptr$std${container}${}$", key.symbol);
+    let unique_ptr_prefix = if container == "optional" {
+        format!("cxxbridge1$unique_ptr${}$", mangle::optional(&key.symbol))
+    } else {
+        format!("cxxbridge1$unique_ptr$std${container}${}$", key.symbol)
+    };
     let link_unique_ptr_null = format!("{}null", unique_ptr_prefix);
     let link_unique_ptr_raw = format!("{}raw", unique_ptr_prefix);
     let link_unique_ptr_get = format!("{}get", unique_ptr_prefix);
@@ -2360,12 +2372,85 @@ fn container_unique_ptr(
     }
 }
 
+// The tag is a trait argument, never stored in the borrowed object. A local
+// leaf satisfies coherence even if the element itself is a foreign generic.
+fn operation_marker(
+    key: &NamedImplKey,
+    conditional: &ConditionalImpl,
+    types: &Types,
+) -> TokenStream {
+    if key.inner.leaf().is_atom() {
+        key.outer
+            .native_constructor()
+            .unwrap()
+            .standard_marker()
+            .into_token_stream()
+    } else {
+        generics::resolved_leaf(key, conditional, types).into_token_stream()
+    }
+}
+
+fn expand_vector_read(
+    key: &NamedImplKey,
+    conditional: &ConditionalImpl,
+    types: &Types,
+) -> TokenStream {
+    let cfg = conditional.cfg.into_attr();
+    let exclude_full = if let Some(full) = types.impls.get(&ImplKey::CxxVector(key.clone())) {
+        if full.cfg.into_attr().is_none() {
+            return TokenStream::new();
+        }
+        let full_cfg = full.cfg.as_meta();
+        Some(quote!(#[cfg(not(#full_cfg))]))
+    } else {
+        None
+    };
+    let tag = operation_marker(key, conditional, types);
+    let (generics, inner) = generics::split_for_impl(key, conditional, types);
+    let prefix = mangle::vector_read(&key.symbol);
+    let size = format!("{prefix}$size");
+    let capacity = format!("{prefix}$capacity");
+    let at = format!("{prefix}$at");
+    quote_spanned! {key.end_span=>
+        #cfg
+        #exclude_full
+        #[automatically_derived]
+        unsafe impl #generics ::cxx::private::VectorRead<#tag> for #inner {
+            fn __read_size(v: &::cxx::CxxVector<Self>) -> ::cxx::core::primitive::usize {
+                unsafe extern "C" {
+                    #[link_name = #size]
+                    fn size(v: *const ::cxx::core::ffi::c_void) -> ::cxx::core::primitive::usize;
+                }
+                unsafe { size(::cxx::core::ptr::from_ref(v).cast()) }
+            }
+            fn __read_capacity(v: &::cxx::CxxVector<Self>) -> ::cxx::core::primitive::usize {
+                unsafe extern "C" {
+                    #[link_name = #capacity]
+                    fn capacity(v: *const ::cxx::core::ffi::c_void) -> ::cxx::core::primitive::usize;
+                }
+                unsafe { capacity(::cxx::core::ptr::from_ref(v).cast()) }
+            }
+            unsafe fn __read_at(v: *mut ::cxx::CxxVector<Self>, pos: ::cxx::core::primitive::usize) -> *mut Self {
+                unsafe extern "C" {
+                    #[link_name = #at]
+                    fn at(v: *const ::cxx::core::ffi::c_void, pos: ::cxx::core::primitive::usize) -> *const ::cxx::core::ffi::c_void;
+                }
+                unsafe { at(v.cast(), pos).cast_mut().cast() }
+            }
+        }
+    }
+}
+
 fn expand_cxx_optional(
     key: &NamedImplKey,
     conditional_impl: &ConditionalImpl,
     types: &Types,
 ) -> TokenStream {
-    let prefix = format!("cxxbridge1$std$optional${}$", key.symbol);
+    let prefix = format!("{}$", mangle::optional(&key.symbol));
+    let marker = key.inner.native_constructor().map(|_| {
+        let tag = operation_marker(key, conditional_impl, types);
+        quote!(<#tag>)
+    });
     let link_has_value = format!("{}has_value", prefix);
     let link_get = format!("{}get", prefix);
 
@@ -2385,7 +2470,7 @@ fn expand_cxx_optional(
     quote_spanned! {end_span=>
         #cfg
         #[automatically_derived]
-        #unsafe_token impl #impl_generics ::cxx::optional::OptionalElement for #inner_with_generics {
+        #unsafe_token impl #impl_generics ::cxx::optional::OptionalElement #marker for #inner_with_generics {
             fn __typename(f: &mut ::cxx::core::fmt::Formatter<'_>) -> ::cxx::core::fmt::Result {
                 f.write_str(#name)
             }

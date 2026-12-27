@@ -135,16 +135,37 @@ introduces no type, so `Handle` cannot be used where a type is expected.
 
 An instance is an opaque C++ type like any other: it can be borrowed, pinned,
 and owned through `UniquePtr`. Instances may be arguments of other instances,
-as in `#[cxx_instance(Handle<Handle<Node>>)]`. Only types can be template
-arguments, and only instances can cross the bridge: an instance cannot be
+as in `#[cxx_instance(Handle<Handle<Node>>)]`. Type arguments can also
+include scalars, `CxxString` and nested native constructors such as
+`#[cxx_instance(Handle<CxxVector<CxxOptional<i32>>>)]`. The bridge resolves
+these names to the qualified C++ type and its ordered arguments before
+checking for duplicate instances. Rust `String` and types with erased
+lifetime parameters are rejected. An instance cannot be
 passed by value, have member functions called on it, or be held in a
-`SharedPtr`, `WeakPtr` or `CxxVector`. A shared struct or enum cannot also
+`SharedPtr` or `WeakPtr`. A shared struct or enum cannot also
 name a template instance. The fully expanded type is limited to 16 template
 levels and 4096 nodes, counting repeated uses of a named argument separately.
 
-Bridges using an instance or a codec automatically include `rust/cxx.h` in
-both generated files and check its extension protocol version. Put the
-matching header on the include path; SDK headers need not include it.
+Bridges using a template instance, a codec or `CxxOptional<T>` automatically
+include `rust/cxx.h` in both generated files and check its extension protocol
+version. Put the matching header on the include path. SDK headers need not
+include it. The check covers the header only. Pin the macro, generator,
+build helper, header and runtime to the same Git revision. When upgrading,
+regenerate the bridge and rebuild both sides. The fork's extension protocol
+can change independently of the upstream bridge ABI.
+
+Protocol 2 replaces protocol 1 for named instances and native optional
+operations, including the precompiled standard elements. Regenerate all bridges
+and rebuild the macro, header and runtime together. Old private optional
+symbols are no longer provided. Existing upstream vector operations retain
+their names and calling conventions.
+
+A borrowed native composition such as `&CxxVector<CxxOptional<Node>>`
+provides `len`, `capacity`, `is_empty`, `get` and `iter`. `as_ref` on the
+optional borrows the existing object. These operations require neither move
+construction nor ownership of `Node`. Access to a nested vector alone does
+not authorize `reserve`, `push`, `pop` or a pinned mutable element projection.
+`std::vector<bool>` cannot provide an addressable `bool` element.
 
 For non-template types passed by value, `rust::IsRelocatable` keeps the
 upstream default of trivial move construction and destruction. Defining

@@ -8,7 +8,7 @@ mod ffi {
         fn unpinned(opt: &mut CxxOptional<i32>);
         fn rust_element(opt: &CxxOptional<Local>);
         fn unsupported(opt: &CxxOptional<bool>);
-        fn nested(opt: &CxxOptional<CxxVector<i32>>);
+        fn nested(opt: &CxxOptional<&i32>);
     }
 }
 

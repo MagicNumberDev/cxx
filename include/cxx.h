@@ -1,9 +1,8 @@
 #pragma once
-// Protocol version of this fork's bridge extensions. Generated C++ for a
-// bridge that uses #[cxx_template]/#[cxx_instance], #[cxx_return] or
-// #[cxx_arg] checks this definition and refuses to compile against a header
-// that does not provide it, such as upstream cxx.h.
-#define CXXBRIDGE1_EXTENSIONS_VERSION 1
+// Keep in sync with EXTENSIONS_VERSION in syntax/mangle.rs. Bridges using
+// template instances, codecs or CxxOptional check this header's protocol.
+// The check does not identify the revision of the linked runtime.
+#define CXXBRIDGE1_EXTENSIONS_VERSION 2
 
 #include <algorithm>
 #include <array>

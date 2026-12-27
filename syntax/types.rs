@@ -3,11 +3,12 @@ use crate::syntax::cfg::ComputedCfg;
 use crate::syntax::improper::ImproperCtype;
 use crate::syntax::instantiate::ImplKey;
 use crate::syntax::map::{OrderedMap, UnorderedMap};
+use crate::syntax::native_type::NativeType;
 use crate::syntax::query::TypeQuery;
 use crate::syntax::report::Errors;
 use crate::syntax::resolve::{Resolution, TypeNames};
 use crate::syntax::set::UnorderedSet;
-use crate::syntax::template::{self, Instance};
+use crate::syntax::template;
 use crate::syntax::trivial::{self, TrivialReason};
 use crate::syntax::unpin::{self, UnpinReason};
 use crate::syntax::visit::{self, Visit};
@@ -30,6 +31,7 @@ pub(crate) struct Types<'a> {
     #[cfg_attr(not(proc_macro), expect(dead_code))]
     pub required_unpin: UnorderedMap<&'a Ident, UnpinReason<'a>>,
     pub impls: OrderedMap<ImplKey<'a>, ConditionalImpl<'a>>,
+    pub imports: UnorderedMap<&'a Type, &'a syn::Path>,
     pub resolutions: UnorderedMap<&'a Ident, Resolution<'a>>,
     #[cfg_attr(not(proc_macro), expect(dead_code))]
     pub associated_fn: UnorderedMap<&'a Ident, Vec<&'a ExternFn>>,
@@ -38,7 +40,7 @@ pub(crate) struct Types<'a> {
     /// `#[cxx_template]` declarations by the Rust name of the template.
     pub templates: UnorderedMap<&'a Ident, &'a ExternType>,
     /// Resolved `#[cxx_instance(...)]` template expressions.
-    pub instances: Vec<Instance<'a>>,
+    pub instances: Vec<NativeType>,
     /// Index into `instances` for each `#[cxx_instance(...)]` declaration, by
     /// the Rust name it introduces.
     pub instance_index: UnorderedMap<&'a Ident, usize>,
@@ -55,6 +57,7 @@ pub(crate) struct ConditionalImpl<'a> {
 impl<'a> Types<'a> {
     pub(crate) fn collect(cx: &mut Errors, apis: &'a [Api]) -> Self {
         let mut all = OrderedMap::new();
+        let mut direct = OrderedMap::new();
         let mut structs = UnorderedMap::new();
         let mut enums = UnorderedMap::new();
         let mut cxx = UnorderedSet::new();
@@ -62,6 +65,7 @@ impl<'a> Types<'a> {
         let mut aliases = UnorderedMap::new();
         let mut untrusted = UnorderedMap::new();
         let mut impls = OrderedMap::new();
+        let mut imports = UnorderedMap::new();
         let mut resolutions = UnorderedMap::new();
         let mut associated_fn = UnorderedMap::new();
         let mut templates = UnorderedMap::new();
@@ -70,11 +74,14 @@ impl<'a> Types<'a> {
 
         fn visit<'a>(
             all: &mut OrderedMap<&'a Type, ComputedCfg<'a>>,
+            direct: &mut OrderedMap<&'a Type, ComputedCfg<'a>>,
             ty: &'a Type,
             cfg: impl Into<ComputedCfg<'a>>,
         ) {
             struct CollectTypes<'s, 'a> {
                 all: &'s mut OrderedMap<&'a Type, ComputedCfg<'a>>,
+                direct: &'s mut OrderedMap<&'a Type, ComputedCfg<'a>>,
+                nested: bool,
                 cfg: ComputedCfg<'a>,
             }
 
@@ -86,12 +93,25 @@ impl<'a> Types<'a> {
                         }
                         Entry::Occupied(mut entry) => entry.get_mut().merge_or(self.cfg.clone()),
                     }
+                    // Only a direct upstream use requests the entire historical
+                    // operation set. A dependency requests shared access.
+                    let nested = self.nested;
+                    if !nested && ty.native_constructor().is_some() {
+                        self.direct
+                            .entry(ty)
+                            .and_modify(|c| c.merge_or(self.cfg.clone()))
+                            .or_insert_with(|| self.cfg.clone());
+                        self.nested = !ty.uses_legacy_vector_owner();
+                    }
                     visit::visit_type(self, ty);
+                    self.nested = nested;
                 }
             }
 
             let mut visitor = CollectTypes {
                 all,
+                direct,
+                nested: false,
                 cfg: cfg.into(),
             };
             visitor.visit_type(ty);
@@ -135,7 +155,7 @@ impl<'a> Types<'a> {
                     structs.insert(&strct.name.rust, strct);
                     for field in &strct.fields {
                         let cfg = ComputedCfg::all(&strct.cfg, &field.cfg);
-                        visit(&mut all, &field.ty, cfg);
+                        visit(&mut all, &mut direct, &field.ty, cfg);
                     }
                     add_resolution(&strct.name, &strct.attrs, &strct.generics);
                 }
@@ -211,10 +231,10 @@ impl<'a> Types<'a> {
                         duplicate_name(cx, efn, ItemName::Function(self_type, &efn.name.rust));
                     }
                     for arg in &efn.args {
-                        visit(&mut all, &arg.ty, &efn.cfg);
+                        visit(&mut all, &mut direct, &arg.ty, &efn.cfg);
                     }
                     if let Some(ret) = &efn.ret {
-                        visit(&mut all, ret, &efn.cfg);
+                        visit(&mut all, &mut direct, ret, &efn.cfg);
                     }
                 }
                 Api::TypeAlias(alias) => {
@@ -227,7 +247,7 @@ impl<'a> Types<'a> {
                     add_resolution(&alias.name, &alias.attrs, &alias.generics);
                 }
                 Api::Impl(imp) => {
-                    visit(&mut all, &imp.ty, &imp.cfg);
+                    visit(&mut all, &mut direct, &imp.ty, &imp.cfg);
                 }
             }
         }
@@ -244,7 +264,46 @@ impl<'a> Types<'a> {
             if let Api::Impl(imp) = api
                 && let Some(key) = imp.ty.impl_key(&type_names)
             {
-                impls.insert(key, ConditionalImpl::from(imp));
+                if let Some(source) = &imp.reuse {
+                    if !key.inner().leaf().is_atom() || key.inner().native_constructor().is_none() {
+                        cx.error(imp, "#[cxx_reuse] requires a nested standard type; use a type alias for a named leaf");
+                        continue;
+                    }
+                    if !matches!(imp.cfg, crate::syntax::cfg::CfgExpr::Unconditional) {
+                        cx.error(
+                            imp,
+                            "put cfg on the bridge when selecting an external implementation",
+                        );
+                        continue;
+                    }
+                    let mut ty = &imp.ty;
+                    while let Some(node) = ty.native_constructor() {
+                        if node.inner.native_constructor().is_some()
+                            && let Some(prev) = imports.insert(ty, source)
+                            && prev.to_token_stream().to_string()
+                                != source.to_token_stream().to_string()
+                        {
+                            cx.error(imp, "conflicting providers for the same native operation");
+                        }
+                        ty = &node.inner;
+                    }
+                }
+                let extension = key.inner().native_constructor().is_some()
+                    || matches!(
+                        key,
+                        ImplKey::VectorRead(_)
+                            | ImplKey::CxxOptional(_)
+                            | ImplKey::OwnedOptional(_)
+                    );
+                if let Some(prev) = impls.insert(key, ConditionalImpl::from(imp))
+                    && extension
+                    && prev.cfg == ComputedCfg::Leaf(&imp.cfg)
+                {
+                    cx.error(
+                        imp,
+                        "duplicate explicit implementation for the same native operation",
+                    );
+                }
             }
         }
 
@@ -277,6 +336,7 @@ impl<'a> Types<'a> {
             required_trivial,
             required_unpin,
             impls,
+            imports,
             resolutions,
             associated_fn,
             struct_improper_ctypes,
@@ -289,16 +349,43 @@ impl<'a> Types<'a> {
         types.toposorted_structs = toposort::sort(cx, apis, &types);
 
         for (ty, cfg) in &types.all {
-            let Some(impl_key) = ty.impl_key(&types.type_names()) else {
+            let Some(key) = ty.impl_key(&types.type_names()) else {
                 continue;
             };
-            if impl_key.is_implicit_impl_ok(&types) {
-                match types.impls.entry(impl_key) {
-                    Entry::Vacant(entry) => {
-                        entry.insert(ConditionalImpl::from(cfg.clone()));
-                    }
-                    Entry::Occupied(mut entry) => entry.get_mut().cfg.merge_or(cfg.clone()),
+            if !key.is_implicit_impl_ok(&types) {
+                continue;
+            }
+            let mut request = |key, cfg: &ComputedCfg<'a>| match types.impls.entry(key) {
+                Entry::Vacant(entry) => {
+                    entry.insert(ConditionalImpl::from(cfg.clone()));
                 }
+                Entry::Occupied(mut entry) => entry.get_mut().cfg.merge_or(cfg.clone()),
+            };
+            if let ImplKey::CxxVector(vector) = key {
+                if let Some(full) = direct.get(ty) {
+                    // Only direct upstream uses authorize its full operation set.
+                    // When those uses are cfg-disabled the nested reads remain.
+                    if full != cfg {
+                        request(ImplKey::VectorRead(vector.clone()), cfg);
+                    }
+                    request(ImplKey::CxxVector(vector), full);
+                } else {
+                    request(ImplKey::VectorRead(vector), cfg);
+                }
+            } else {
+                request(key, cfg);
+            }
+        }
+
+        for api in apis {
+            if let Api::Impl(imp) = api
+                && imp.reuse.is_none()
+                && types.imports.contains_key(&imp.ty)
+            {
+                cx.error(
+                    imp,
+                    "a native operation cannot be both imported and defined locally",
+                );
             }
         }
 
@@ -367,10 +454,7 @@ impl<'a> Types<'a> {
                     || self.enums.contains_key(ident)
                     || self.aliases.contains_key(ident)
             }
-            Type::CxxVector(_) | Type::CxxOptional(_) => false,
-            // No other type can appear as the inner type of CxxVector,
-            // UniquePtr, or SharedPtr.
-            _ => unreachable!("syntax/check.rs should reject other types"),
+            _ => false,
         }
     }
 

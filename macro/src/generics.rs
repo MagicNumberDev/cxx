@@ -22,9 +22,9 @@ pub(crate) fn split_for_impl<'a>(
     key: &NamedImplKey<'a>,
     conditional_impl: &ConditionalImpl<'a>,
     types: &'a Types<'a>,
-) -> (&'a Lifetimes, ResolvedGenericType<'a>) {
+) -> (Option<&'a Lifetimes>, ResolvedGenericType<'a>) {
     let impl_generics = if let Some(explicit_impl) = conditional_impl.explicit_impl {
-        &explicit_impl.impl_generics
+        Some(&explicit_impl.impl_generics)
     } else {
         get_impl_generics(key.inner, types)
     };
@@ -36,10 +36,26 @@ pub(crate) fn split_for_impl<'a>(
     (impl_generics, ty_generics)
 }
 
+pub(crate) fn resolved_leaf<'a>(
+    key: &NamedImplKey<'a>,
+    conditional: &ConditionalImpl,
+    types: &'a Types<'a>,
+) -> ResolvedGenericType<'a> {
+    ResolvedGenericType {
+        ty: key.inner.leaf(),
+        explicit_impl: conditional.explicit_impl.is_some(),
+        types,
+    }
+}
+
 impl<'a> ToTokens for ResolvedGenericType<'a> {
     fn to_tokens(&self, tokens: &mut TokenStream) {
         match self.ty {
             Type::Ident(named_type) => {
+                if crate::syntax::Atom::from(&named_type.rust).is_some() {
+                    self.ty.to_tokens(tokens);
+                    return;
+                }
                 named_type.rust.to_tokens(tokens);
                 if self.explicit_impl {
                     named_type.generics.to_tokens(tokens);
@@ -61,6 +77,16 @@ impl<'a> ToTokens for ResolvedGenericType<'a> {
                     }
                 }
             }
+            ty if ty.native_constructor().is_some() => {
+                let constructor = ty.native_constructor().unwrap();
+                let name = &constructor.name;
+                let inner = ResolvedGenericType {
+                    ty: &constructor.inner,
+                    explicit_impl: self.explicit_impl,
+                    types: self.types,
+                };
+                tokens.extend(quote! { ::cxx::#name<#inner> });
+            }
             Type::RustBox(ty1) => {
                 let inner = ResolvedGenericType {
                     ty: &ty1.inner,
@@ -76,9 +102,12 @@ impl<'a> ToTokens for ResolvedGenericType<'a> {
     }
 }
 
-fn get_impl_generics<'a>(ty: &Type, types: &Types<'a>) -> &'a Lifetimes {
+fn get_impl_generics<'a>(ty: &Type, types: &Types<'a>) -> Option<&'a Lifetimes> {
     match ty {
-        Type::Ident(named_type) => types.resolve(named_type).generics,
+        Type::Ident(named_type) => types.try_resolve(named_type).map(|r| r.generics),
+        _ if ty.native_constructor().is_some() => {
+            get_impl_generics(&ty.native_constructor()?.inner, types)
+        }
         Type::RustBox(ty1) => get_impl_generics(&ty1.inner, types),
         _ => unreachable!("syntax/check.rs should reject other types"),
     }
@@ -105,6 +134,10 @@ pub(crate) fn format_for_prevent_unwind_label(ty: &Type) -> TokenStream {
 pub(crate) fn concise_rust_name(ty: &Type) -> String {
     match ty {
         Type::Ident(named_type) => named_type.rust.to_string(),
+        _ if ty.native_constructor().is_some() => {
+            let t = ty.native_constructor().unwrap();
+            format!("{}<{}>", t.name, concise_rust_name(&t.inner))
+        }
         Type::RustBox(ty1) => {
             let inner = concise_rust_name(&ty1.inner);
             format!("Box<{inner}>")

@@ -1173,12 +1173,14 @@ fn parse_extern_type_bounded(
 
 fn parse_impl(cx: &mut Errors, imp: ItemImpl) -> Result<Api> {
     let impl_token = imp.impl_token;
+    let mut reuse = None;
 
     let mut cfg = CfgExpr::Unconditional;
     let attrs = attrs::parse(
         cx,
         imp.attrs,
         attrs::Parser {
+            reuse: Some(&mut reuse),
             cfg: Some(&mut cfg),
             ..Default::default()
         },
@@ -1256,6 +1258,7 @@ fn parse_impl(cx: &mut Errors, imp: ItemImpl) -> Result<Api> {
     let brace_token = imp.brace_token;
 
     Ok(Api::Impl(Impl {
+        reuse,
         cfg,
         attrs,
         impl_token,

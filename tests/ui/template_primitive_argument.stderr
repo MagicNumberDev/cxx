@@ -1,5 +1,5 @@
-error: primitive type `u32` is not supported as a template argument yet
+error: Rust String cannot be used as a native template argument
  --> tests/ui/template_primitive_argument.rs:7:31
   |
-7 |         #[cxx_instance(Handle<u32>)]
-  |                               ^^^
+7 |         #[cxx_instance(Handle<String>)]
+  |                               ^^^^^^

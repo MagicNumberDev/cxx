@@ -1,8 +1,8 @@
 use crate::syntax::atom::Atom::{self, *};
 use crate::syntax::message::Message;
+use crate::syntax::native_type::NativeType;
 use crate::syntax::report::Errors;
 use crate::syntax::set::UnorderedSet;
-use crate::syntax::template::InstanceArg;
 use crate::syntax::visit::{self, Visit};
 use crate::syntax::{
     Api, Array, Enum, ExternFn, ExternType, FnKind, Impl, Lang, Lifetimes, NamedType, NativeReturn,
@@ -47,6 +47,9 @@ fn do_typecheck(cx: &mut Check) {
     ident::check_all(cx, cx.apis);
 
     for ty in cx.types {
+        if let Some(t) = ty.native_constructor() {
+            check_native_identity(cx, t);
+        }
         match ty {
             Type::Ident(ident) => check_type_ident(cx, ident),
             Type::RustBox(ptr) => check_type_box(cx, ptr),
@@ -248,111 +251,59 @@ fn check_type_weak_ptr(cx: &mut Check, ptr: &Ty1) {
 }
 
 fn check_type_cxx_vector(cx: &mut Check, ptr: &Ty1) {
-    if !check_instance_container(cx, ptr, "C++ vector") {
+    check_native_element(cx, ptr, "vector");
+}
+
+fn check_type_cxx_optional(cx: &mut Check, ptr: &Ty1) {
+    if cx.types.try_resolve(&ptr.name).is_some() {
+        cx.error(
+            ptr,
+            "CxxOptional<T> conflicts with a declared type named CxxOptional",
+        );
+    } else {
+        check_native_element(cx, ptr, "optional");
+    }
+}
+
+// Each constructor is visited separately. Never enumerate its possible
+// parents. Only addressable native objects can be projected as Rust borrows.
+fn check_native_element(cx: &mut Check, ptr: &Ty1, kind: &str) {
+    if ptr.inner.native_constructor().is_some() {
         return;
     }
     if let Type::Ident(ident) = &ptr.inner {
         if cx.types.rust.contains(&ident.rust) {
             cx.error(
                 ptr,
-                "C++ vector containing a Rust type is not supported yet",
+                format!("C++ {kind} containing a Rust type is not supported yet"),
             );
             return;
         }
-
         match Atom::from(&ident.rust) {
-            None
-            | Some(
-                U8 | U16 | U32 | U64 | Usize | I8 | I16 | I32 | I64 | Isize | F32 | F64 | CxxString,
-            ) => return,
-            Some(Char) => { /* todo */ }
-            Some(Bool | RustString) => {}
-        }
-    }
-
-    cx.error(ptr, "unsupported vector element type");
-}
-
-fn check_type_cxx_optional(cx: &mut Check, ptr: &Ty1) {
-    // Preserve pre-extension bridges with an opaque type named CxxOptional.
-    // Only a bridge using the new generic syntax needs an unambiguous name.
-    if cx.types.try_resolve(&ptr.name).is_some() {
-        cx.error(
-            ptr,
-            "CxxOptional<T> conflicts with a declared type named CxxOptional",
-        );
-        return;
-    }
-    let Type::Ident(ident) = &ptr.inner else {
-        cx.error(ptr, "unsupported optional element type");
-        return;
-    };
-    if cx.types.rust.contains(&ident.rust) {
-        cx.error(
-            ptr,
-            "C++ optional containing a Rust type is not supported yet",
-        );
-        return;
-    }
-    if cx.types.templates.contains_key(&ident.rust) {
-        // check_type_ident reports that the element is a template.
-        return;
-    }
-    match Atom::from(&ident.rust) {
-        None => {
-            if !cx.types.structs.contains_key(&ident.rust)
-                && !cx.types.enums.contains_key(&ident.rust)
-                && !cx.types.cxx.contains(&ident.rust)
-                && !cx.types.aliases.contains_key(&ident.rust)
-            {
-                cx.error(ptr, "unsupported optional element type");
-                return;
-            }
-            check_optional_mixing(cx, ptr, &ident.rust);
-        }
-        Some(
-            U8 | U16 | U32 | U64 | Usize | I8 | I16 | I32 | I64 | Isize | F32 | F64 | CxxString,
-        ) => {}
-        Some(Bool | Char | RustString) => {
-            cx.error(ptr, "unsupported optional element type");
-        }
-    }
-}
-
-// A named `#[cxx_instance(optional<T>)]` and `CxxOptional<T>` denote the
-// same native std::optional<T>. Using both would emit two unrelated Rust
-// types with ambiguous ownership operations, so reject the mix explicitly.
-fn check_optional_mixing(cx: &mut Check, span: &Ty1, element: &Ident) {
-    let element_symbol = if let Some(&index) = cx.types.instance_index.get(element) {
-        cx.types.instances[index].symbol.clone()
-    } else if let Some(resolution) = cx.types.try_resolve(element) {
-        resolution.name.to_symbol()
-    } else {
-        return;
-    };
-    for instance in &cx.types.instances {
-        if instance.template.namespace.iter().count() == 1
-            && instance
-                .template
-                .namespace
-                .iter()
-                .next()
-                .is_some_and(|ns| ns == "std")
-            && instance.template.cxx == *"optional"
-            && instance.args.len() == 1
-        {
-            let arg_symbol = match &instance.args[0] {
-                InstanceArg::Type(pair) => pair.to_symbol(),
-                InstanceArg::Instance(index) => cx.types.instances[*index].symbol.clone(),
-            };
-            if arg_symbol == element_symbol {
+            Some(Bool) if kind == "vector" => {
                 cx.error(
-                    span,
-                    "CxxOptional<T> and a named #[cxx_instance(std::optional<T>)] refer to the same native type; use one spelling",
+                    ptr,
+                    "std::vector<bool> uses proxy references and cannot provide &bool",
                 );
                 return;
             }
+            Some(Bool | Char | RustString) => {}
+            _ => return,
         }
+    }
+    cx.error(ptr, format!("unsupported {kind} element type"));
+}
+
+// An opaque named instance and a built-in specialization cannot both
+// define the Rust representation of one native object in the same bridge.
+fn check_native_identity(cx: &mut Check, t: &Ty1) {
+    match NativeType::application(t, &cx.types.type_names()) {
+        Some(Ok(node)) if cx.types.instances.contains(&node) => {
+            let name = node.name.join("::");
+            cx.error(t, format!("{}<T> and a named #[cxx_instance({name}<T>)] refer to the same native type; use one spelling", t.name));
+        }
+        Some(Err(msg)) => cx.error(t, msg),
+        _ => {}
     }
 }
 

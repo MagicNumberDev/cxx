@@ -9,6 +9,7 @@ publish = false
 [workspace]
 
 [dependencies]
+composition-owner = { path = "owner" }
 cxx = { path = "..", features = ["c++17"] }
 
 [build-dependencies]

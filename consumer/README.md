@@ -59,10 +59,43 @@ cxx-build = { git = "https://example.invalid/MagicNumberDev/cxx", rev = "<full-s
 ```
 
 If several crates in the dependency graph depend on `cxx`, align them at the
-workspace root with `[patch.crates-io]` rather than renaming the package; a
-patch inside a dependency library does not propagate upward. `cargo tree -d`
+workspace root with `[patch.crates-io]`. A patch inside a dependency library
+does not propagate upward. `cargo tree -d`
 and `cargo tree -i cxx` show duplicate or conflicting sources, and the
 `links = "cxxbridge1"` key makes Cargo reject two different crates providing
-the runtime. Extension-generated C++ automatically includes `rust/cxx.h` and
-checks `CXXBRIDGE1_EXTENSIONS_VERSION`, so a mismatched header fails to compile rather
-than linking against the wrong symbols.
+the runtime.
+
+On upgrade, update the macro, runtime, build helper, generator, CLI and
+`rust/cxx.h` together. Regenerate all bridge headers and implementations,
+then rebuild the Rust and C++ artifacts from scratch, including any cached
+native libraries containing bridge code.
+
+The fork preserves the bridge ABI of existing upstream declarations on the
+same upstream baseline and target configuration. Fork extensions can change
+their protocol independently. Generated C++ using extensions rejects a
+missing or incompatible `CXXBRIDGE1_EXTENSIONS_VERSION` in `rust/cxx.h`.
+This checks the header only. Matching protocol numbers do not guarantee that
+artifacts from different Git revisions work together. A host or plugin's
+public ABI remains a separate downstream contract.
+
+## Sharing native operations
+
+`owner/` builds its own Rust and C++ library. `src/reuse.rs` consumes the
+library's `Entry<Item>` under different Rust names and checks the addresses
+of its nested vectors. Define operations in the bridge that owns the named
+leaf, using an explicit `impl CxxVector<CxxOptional<Row>> {}` there if no
+function in that bridge requests it. Other bridges use checked type aliases.
+
+A composition of standard types has no local leaf. Pick one defining bridge
+and import its operations wherever the same specialization is used again.
+
+```rust,ignore
+#[cxx_reuse(composition_owner::ffi)]
+impl CxxVector<CxxOptional<i32>> {}
+```
+
+This imports the implementation markers for the nested expression and its
+dependencies. The importing bridge emits no duplicate native definitions.
+Place `cfg` on the bridge when switching providers. Independent builds cannot
+automatically discover a second provider in an unrelated translation unit.
+Use one provider throughout the linked program.

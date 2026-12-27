@@ -4,6 +4,7 @@
 mod events;
 mod manual;
 mod optional;
+mod reuse;
 mod templates;
 
 // The bound is what lets a `UniquePtr<Handle>` to an opaque type be dereferenced,
@@ -23,6 +24,7 @@ fn exercise<Handle: cxx::memory::UniquePtrTarget>(
 }
 
 fn main() {
+    reuse::exercise();
     exercise(
         manual::ffi::handle_id,
         manual::ffi::handle_reset,

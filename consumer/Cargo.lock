@@ -56,6 +56,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "composition-owner"
+version = "0.0.0"
+dependencies = [
+ "cxx",
+ "cxx-build",
+]
+
+[[package]]
 name = "cxx"
 version = "1.0.206"
 dependencies = [
@@ -85,6 +93,7 @@ dependencies = [
 name = "cxx-extension-consumer"
 version = "0.0.0"
 dependencies = [
+ "composition-owner",
  "cxx",
  "cxx-build",
 ]

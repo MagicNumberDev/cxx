@@ -166,6 +166,7 @@ pub mod ffi {
     }
 
     impl CxxOptional<OptionalNode> {}
+    impl CxxVector<CxxOptional<OptionalNode>> {}
     impl UniquePtr<CxxOptional<OptionalNode>> {}
 }
 

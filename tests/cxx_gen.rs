@@ -27,6 +27,47 @@ fn test_extern_c_function() {
     assert!(!output.lines().any(|line| line == "#include \"rust/cxx.h\""));
 }
 
+// A fork extension in the same module must not change the calling convention
+// or move existing functions and container operations into a new symbol family.
+#[test]
+fn test_upstream_bridge_abi() {
+    let upstream = include_str!("abi/bridge.rs");
+    let mixed = upstream.replace(
+        "type Node;",
+        "type Node; fn inspect(opt: &CxxOptional<Node>);",
+    );
+    for (source, extensions) in [(upstream, false), (mixed.as_str(), true)] {
+        let generated = generate_header_and_cc(source.parse().unwrap(), &Opt::default()).unwrap();
+        let header = str::from_utf8(&generated.header).unwrap();
+        let cc = str::from_utf8(&generated.implementation).unwrap();
+        for output in [header, cc] {
+            assert_eq!(output.contains("CXXBRIDGE1_EXTENSIONS_VERSION"), extensions);
+            // Embedded runtime definitions have a commented-out #include.
+            for include in ["#include \"rust/cxx.h\"", "#include <optional>"] {
+                let included = output.lines().any(|line| line.trim() == include);
+                assert_eq!(included, extensions, "{include}");
+            }
+        }
+        assert!(header.contains(
+            "::std::uint32_t visit(::abi::Node const &node, ::abi::Point const &point) noexcept;",
+        ));
+        for signature in [
+            "::std::vector<::abi::Node> *abi$PREFIX$nodes() noexcept",
+            "void abi$PREFIX$first(::std::vector<::abi::Node> const &items, ::abi::Node const **return$) noexcept",
+            "void abi$PREFIX$shared(::abi::Node const &node, ::std::shared_ptr<::abi::Node> *return$) noexcept",
+            "::abi::Node *abi$PREFIX$own() noexcept",
+            "::std::uint32_t abi$PREFIX$visit(::abi::Node const &node, ::abi::Point const &point) noexcept",
+            "::std::size_t cxxbridge1$std$vector$abi$Node$size(::std::vector<::abi::Node> const &s) noexcept",
+            "void cxxbridge1$unique_ptr$std$vector$abi$Node$drop(::std::unique_ptr<::std::vector<::abi::Node>> *ptr) noexcept",
+            "void cxxbridge1$shared_ptr$abi$Node$drop(::std::shared_ptr<::abi::Node> *self) noexcept",
+            "void cxxbridge1$unique_ptr$abi$Node$drop(::std::unique_ptr<::abi::Node> *ptr) noexcept",
+        ] {
+            let signature = signature.replace("PREFIX", CXXPREFIX);
+            assert_eq!(cc.matches(&signature).count(), 1, "{signature}");
+        }
+    }
+}
+
 #[test]
 fn test_impl_annotation() {
     let mut opt = Opt::default();
@@ -150,8 +191,8 @@ fn test_template_instance() {
         "{entry} *demo${CXXPREFIX}$make_entry() noexcept {{"
     )));
 
-    let handle = "cxxbridge1$unique_ptr$cxxbridge1$ext$1$demo$Handle$cxxbridge1$n$2$demo$Node$";
-    let entry = "cxxbridge1$unique_ptr$cxxbridge1$ext$1$demo$Pair$cxxbridge1$t$7$demo$Handle$cxxbridge1$n$2$demo$Node$cxxbridge1$n$2$demo$Node$";
+    let handle = "cxxbridge1$unique_ptr$cxxbridge1$ext$2$demo$Handle$cxxbridge1$n$2$demo$Node$";
+    let entry = "cxxbridge1$unique_ptr$cxxbridge1$ext$2$demo$Pair$cxxbridge1$t$7$demo$Handle$cxxbridge1$n$2$demo$Node$cxxbridge1$n$2$demo$Node$";
     for symbol in [handle, entry] {
         for operation in ["null", "raw", "get", "release", "drop"] {
             assert!(
@@ -555,10 +596,10 @@ fn test_cxx_optional() {
     assert!(implementation.contains("::std::optional<::demo::Node>"));
     // The operation is emitted for the local opaque element; standard
     // elements use the shared runtime operations and emit none per bridge.
-    assert!(implementation.contains("cxxbridge1$std$optional$demo$Node$has_value("));
-    assert!(implementation.contains("cxxbridge1$std$optional$demo$Node$get("));
-    assert!(!implementation.contains("cxxbridge1$std$optional$i32$has_value("));
-    assert!(!implementation.contains("cxxbridge1$std$optional$string$has_value("));
+    assert!(implementation.contains("cxxbridge1$ext$2$std$optional$demo$Node$has_value("));
+    assert!(implementation.contains("cxxbridge1$ext$2$std$optional$demo$Node$get("));
+    assert!(!implementation.contains("cxxbridge1$ext$2$std$optional$i32$has_value("));
+    assert!(!implementation.contains("cxxbridge1$ext$2$std$optional$string$has_value("));
 }
 
 #[test]
@@ -603,15 +644,17 @@ fn test_cxx_optional_separate_ownership() {
         let generated = generate_header_and_cc(source.parse().unwrap(), &Opt::default()).unwrap();
         String::from_utf8(generated.implementation).unwrap()
     };
-    let drop_symbol = "cxxbridge1$unique_ptr$std$optional$demo$Node$drop(";
+    let drop_symbol = "cxxbridge1$unique_ptr$cxxbridge1$ext$2$std$optional$demo$Node$drop(";
     assert!(!generate(BRIDGE_OPTIONAL).contains(drop_symbol));
     let owned = generate(&BRIDGE_OPTIONAL.replace(
         "fn node(opt: &CxxOptional<Node>) -> bool;",
         "fn make() -> Result<UniquePtr<CxxOptional<Node>>>;",
     ));
     assert_eq!(owned.matches(drop_symbol).count(), 1);
-    assert!(owned.contains("cxxbridge1$std$optional$demo$Node$get("));
-    assert!(!owned.contains("cxxbridge1$unique_ptr$std$optional$demo$Node$uninit"));
+    assert!(owned.contains("cxxbridge1$ext$2$std$optional$demo$Node$get("));
+    assert!(
+        !owned.contains("cxxbridge1$unique_ptr$cxxbridge1$ext$2$std$optional$demo$Node$uninit")
+    );
 }
 
 #[test]
@@ -635,6 +678,10 @@ fn test_optional_cfg_namespaces_and_legacy_name() {
         let mut opt = Opt::default();
         opt.cfg_evaluator = Box::new(TemplateCfg(enabled));
         let generated = generate_header_and_cc(source.parse().unwrap(), &opt).unwrap();
+        for output in [&generated.header, &generated.implementation] {
+            let output = str::from_utf8(output).unwrap();
+            assert_eq!(output.contains("CXXBRIDGE1_EXTENSIONS_VERSION"), enabled);
+        }
         let cc = str::from_utf8(&generated.implementation).unwrap();
         assert_eq!(cc.contains("#include <optional>"), enabled);
         assert_eq!(cc.contains("$optional$a$Node$get("), enabled);
@@ -653,4 +700,101 @@ fn test_optional_cfg_namespaces_and_legacy_name() {
     let cc = str::from_utf8(&generated.implementation).unwrap();
     assert!(cc.contains("::CxxOptional const &"));
     assert!(!cc.contains("#include <optional>"));
+}
+
+#[test]
+fn native_identity_uses_qualified_names_and_ordered_arguments() {
+    let bridge = |arg: &str| {
+        let input = format!(
+            r#"#[cxx::bridge] mod ffi {{ unsafe extern "C++" {{
+            #[namespace = "std"] #[cxx_template] type vector<T>;
+            #[cxx_template] type Holder<T, U>;
+            #[cxx_instance(Holder<CxxVector<CxxOptional<i32>>, CxxString>)] type First;
+            #[cxx_instance(Holder<{arg}>)] type Second;
+            fn get(v: &First);
+        }} }}"#
+        );
+        generate_header_and_cc(input.parse().unwrap(), &Opt::default())
+    };
+    let Err(err) = bridge("vector<CxxOptional<i32>>, CxxString") else {
+        panic!("a different spelling of the same nested type was accepted");
+    };
+    assert!(err.to_string().contains("already named `First`"), "{err}");
+    let generated = bridge("CxxString, vector<CxxOptional<i32>>").unwrap();
+    let cc = str::from_utf8(&generated.implementation).unwrap();
+    assert!(
+        cc.contains("::Holder< ::std::vector< ::std::optional< ::std::int32_t>>, ::std::string>")
+    );
+    // The other standard includes are supplied by rust/cxx.h.
+    assert!(cc.contains("#include <optional>"));
+    assert!(cc.contains(r#"#include "rust/cxx.h""#));
+}
+
+#[test]
+fn recursive_projection_does_not_request_ownership() {
+    let input = r#"#[cxx::bridge] mod ffi { unsafe extern "C++" {
+        type Node;
+        fn a(v: &CxxVector<CxxOptional<Node>>);
+        fn b(v: &CxxOptional<CxxVector<CxxOptional<Node>>>);
+        fn c(v: &CxxOptional<CxxVector<Node>>);
+    }}"#;
+    let generated = generate_header_and_cc(input.parse().unwrap(), &Opt::default()).unwrap();
+    let cc = str::from_utf8(&generated.implementation).unwrap();
+    assert_eq!(cc.matches("$at(").count(), 2);
+    assert_eq!(cc.matches("$size(").count(), 2);
+    assert_eq!(cc.matches("$has_value(").count(), 3);
+    for absent in ["$new(", "$reserve(", "$push_back(", "$drop(", "$release("] {
+        assert!(!cc.contains(absent), "unexpected {absent}");
+    }
+}
+
+#[test]
+fn one_provider_for_each_recursive_operation() {
+    let generate = |source: &str| generate_header_and_cc(source.parse().unwrap(), &Opt::default());
+    let owner = generate(include_str!("../consumer/owner/src/lib.rs")).unwrap();
+    let importer = generate(include_str!("../consumer/src/reuse.rs")).unwrap();
+    let definitions = str::from_utf8(&owner.implementation).unwrap();
+    let uses = str::from_utf8(&importer.implementation).unwrap();
+    assert_eq!(definitions.matches("$read_vector$").count(), 6);
+    assert!(!uses.contains("$read_vector$"));
+    assert!(!uses.contains("$has_value("));
+    assert!(uses.contains("::composition::Entry< ::composition::Item>"));
+    for (body, message) in [
+        (
+            "impl CxxVector<CxxOptional<i32>> {} impl CxxVector<CxxOptional<i32>> {}",
+            "duplicate explicit",
+        ),
+        (
+            "#[cxx_reuse(a)] impl CxxVector<CxxOptional<i32>> {} #[cxx_reuse(b)] impl CxxOptional<CxxVector<CxxOptional<i32>>> {}",
+            "conflicting providers",
+        ),
+        (
+            "#[cxx_reuse(a)] impl CxxOptional<CxxVector<CxxOptional<i32>>> {} impl CxxVector<CxxOptional<i32>> {}",
+            "both imported and defined",
+        ),
+    ] {
+        let src = format!("#[cxx::bridge] mod ffi {{ {body} }}");
+        let Err(error) = generate(&src) else {
+            panic!("accepted {src}")
+        };
+        assert!(error.to_string().contains(message), "{error}");
+    }
+}
+
+#[test]
+fn conditional_legacy_vector_and_nested_reads() {
+    let source = r#"#[cxx::bridge] mod ffi { unsafe extern "C++" {
+        type Node;
+        #[cfg(cxx_templates)] fn direct(v: &CxxVector<Node>);
+        fn nested(v: &CxxOptional<CxxVector<Node>>);
+    }}"#;
+    for enabled in [false, true] {
+        let mut opt = Opt::default();
+        opt.cfg_evaluator = Box::new(TemplateCfg(enabled));
+        let generated = generate_header_and_cc(source.parse().unwrap(), &opt).unwrap();
+        let cc = str::from_utf8(&generated.implementation).unwrap();
+        assert_eq!(cc.contains("$reserve("), enabled);
+        assert_eq!(cc.contains("$read_vector$"), !enabled);
+        assert_eq!(cc.matches("$size(").count(), 1);
+    }
 }

@@ -13,22 +13,15 @@
 // name for it.
 
 use crate::syntax::atom::Atom;
-use crate::syntax::mangle;
 use crate::syntax::map::{Entry, UnorderedMap};
+use crate::syntax::native_type::{MAX_DEPTH, NativeType};
 use crate::syntax::report::Errors;
 use crate::syntax::resolve::Resolution;
 use crate::syntax::set::UnorderedSet;
-use crate::syntax::{Api, ExternType, Pair, Symbol};
+use crate::syntax::{Api, ExternType};
 use proc_macro2::Ident;
 use syn::parse::{Parse, ParseStream, Result};
 use syn::{Error, Meta, Token};
-
-// Limits on how deeply instances may be nested, so that a bridge cannot make
-// the compiler recurse without bound while expanding an identity.
-const MAX_INSTANCE_DEPTH: u32 = 16;
-// A shallow graph can still expand exponentially, e.g. Pair<Prev, Prev>.
-// Count each occurrence in the expanded type, not just distinct declarations.
-const MAX_INSTANCE_NODES: usize = 4096;
 
 // `Err(())` after the error has already been reported.
 type Resolved<T> = std::result::Result<T, ()>;
@@ -52,25 +45,6 @@ pub(crate) enum TemplateArg {
     Named(Ident),
     /// `Other<Node>`
     Instance(Box<TemplateInstance>),
-}
-
-/// A template instance after all of its arguments have been resolved.
-pub(crate) struct Instance<'a> {
-    /// Namespace and C++ name of the template.
-    pub template: &'a Pair,
-    pub args: Vec<InstanceArg<'a>>,
-    depth: u32,
-    nodes: usize,
-    /// Identity of this instance, shared by the link symbols of the generic
-    /// instantiations pertaining to it. See `mangle::instance`.
-    pub symbol: Symbol,
-}
-
-pub(crate) enum InstanceArg<'a> {
-    /// A C++ type that is not a template instance.
-    Type(&'a Pair),
-    /// Another instance, by index into the list of all resolved instances.
-    Instance(usize),
 }
 
 impl Template {
@@ -114,7 +88,7 @@ impl Parse for TemplateInstance {
 // delimited group, this leaves the enclosing stream to continue afterwards, so
 // the arguments are read one at a time.
 fn parse_args(input: ParseStream, depth: u32) -> Result<Vec<TemplateArg>> {
-    if depth > MAX_INSTANCE_DEPTH {
+    if depth > MAX_DEPTH {
         return Err(input.error("template instance is nested too deeply"));
     }
     input.parse::<Token![<]>()?;
@@ -137,33 +111,6 @@ fn parse_args(input: ParseStream, depth: u32) -> Result<Vec<TemplateArg>> {
     Ok(args)
 }
 
-impl Instance<'_> {
-    /// The instance as a fully qualified C++ type-id, for example
-    /// `::demo::Handle< ::demo::Node>`.
-    pub(crate) fn to_fully_qualified(&self, instances: &[Instance]) -> String {
-        let mut out = String::new();
-        self.write_fully_qualified(&mut out, instances);
-        out
-    }
-
-    fn write_fully_qualified(&self, out: &mut String, instances: &[Instance]) {
-        out.push_str(&self.template.to_fully_qualified());
-        out.push('<');
-        for (i, arg) in self.args.iter().enumerate() {
-            // Every argument starts with `::`. The space keeps `<::` from
-            // being read as a digraph.
-            out.push_str(if i > 0 { ", " } else { " " });
-            match arg {
-                InstanceArg::Type(pair) => out.push_str(&pair.to_fully_qualified()),
-                InstanceArg::Instance(index) => {
-                    instances[*index].write_fully_qualified(out, instances);
-                }
-            }
-        }
-        out.push('>');
-    }
-}
-
 /// Resolves every `#[cxx_instance(...)]` declaration to the instance it names.
 ///
 /// Returns the resolved instances, and for each one that is named by a
@@ -176,7 +123,7 @@ pub(crate) fn resolve_instances<'a>(
     templates: &UnorderedMap<&'a Ident, &'a ExternType>,
     resolutions: &UnorderedMap<&'a Ident, Resolution<'a>>,
     rust: &UnorderedSet<&'a Ident>,
-) -> (Vec<Instance<'a>>, UnorderedMap<&'a Ident, usize>) {
+) -> (Vec<NativeType>, UnorderedMap<&'a Ident, usize>) {
     let decls: Vec<Declaration<'a>> = apis
         .iter()
         .filter_map(|api| match api {
@@ -235,11 +182,11 @@ struct Resolver<'a, 'cx> {
     rust: &'cx UnorderedSet<&'a Ident>,
     /// Instance declarations by the Rust name they give to an instance.
     decls: UnorderedMap<&'a Ident, Declaration<'a>>,
-    instances: Vec<Instance<'a>>,
+    instances: Vec<NativeType>,
     index: UnorderedMap<&'a Ident, usize>,
     /// The name given to each identity by a declaration that introduces a Rust
     /// type, to reject introducing the same instance twice.
-    names: UnorderedMap<Symbol, &'a Ident>,
+    names: UnorderedMap<NativeType, &'a Ident>,
     /// Names whose declaration is currently being resolved, to detect cycles.
     resolving: UnorderedMap<&'a Ident, ()>,
 }
@@ -265,11 +212,11 @@ impl<'a, 'cx> Resolver<'a, 'cx> {
         // C++ symbols. An alias only refers to a type introduced elsewhere, so
         // it is free to name an instance again.
         if decl.introduces {
-            match self.names.entry(instance.symbol.clone()) {
+            match self.names.entry(instance.clone()) {
                 Entry::Occupied(entry) => {
                     let msg = format!(
                         "the instance `{}` is already named `{}`",
-                        instance.to_fully_qualified(&self.instances),
+                        instance.to_fully_qualified(),
                         entry.get(),
                     );
                     self.cx.error(name, msg);
@@ -286,14 +233,23 @@ impl<'a, 'cx> Resolver<'a, 'cx> {
         Some(index)
     }
 
-    fn instance(&mut self, ast: &'a TemplateInstance, depth: u32) -> Resolved<Instance<'a>> {
-        if depth > MAX_INSTANCE_DEPTH {
+    fn instance(&mut self, ast: &'a TemplateInstance, depth: u32) -> Resolved<NativeType> {
+        if depth > MAX_DEPTH {
             self.cx
                 .error(&ast.template, "template instance is nested too deeply");
             return Err(());
         }
 
-        let Some(decl) = self.templates.get(&ast.template) else {
+        let (mut node, params) = if let Some(decl) = self.templates.get(&ast.template) {
+            (
+                NativeType::named(&decl.name),
+                decl.template.as_ref().unwrap().params.len(),
+            )
+        } else if depth > 1
+            && let Some(node) = NativeType::constructor(&ast.template)
+        {
+            (node, 1)
+        } else {
             let msg = format!(
                 "`{}` is not declared as a template; expected a `#[cxx_template] type {}<...>;` declaration",
                 ast.template, ast.template,
@@ -301,8 +257,6 @@ impl<'a, 'cx> Resolver<'a, 'cx> {
             self.cx.error(&ast.template, msg);
             return Err(());
         };
-
-        let params = decl.template.as_ref().unwrap().params.len();
         if ast.args.len() != params {
             let msg = match params {
                 0 => format!("template `{}` takes no type arguments", ast.template),
@@ -325,49 +279,17 @@ impl<'a, 'cx> Resolver<'a, 'cx> {
         // The recursion guard above bounds forward references. A previously
         // resolved child costs no recursion, but still contributes its full
         // height and size to the type we are about to mangle.
-        let mut height = 1;
-        let mut nodes = 1;
-        let mut args = Vec::with_capacity(ast.args.len());
         for arg in &ast.args {
-            let arg = self.argument(arg, depth)?;
-            match &arg {
-                InstanceArg::Type(_) => nodes += 1,
-                InstanceArg::Instance(index) => {
-                    let child = &self.instances[*index];
-                    height = height.max(1 + child.depth);
-                    nodes += child.nodes;
-                }
-            }
-            if height > MAX_INSTANCE_DEPTH {
-                self.cx
-                    .error(&ast.template, "template instance is nested too deeply");
-                return Err(());
-            }
-            if nodes > MAX_INSTANCE_NODES {
-                self.cx
-                    .error(&ast.template, "expanded template instance is too large");
-                return Err(());
-            }
-            args.push(arg);
+            let child = self.argument(arg, depth)?;
+            node.push(child)
+                .map_err(|msg| self.cx.error(&ast.template, msg))?;
         }
-
-        Ok(Instance {
-            template: &decl.name,
-            symbol: mangle::instance(&decl.name, &args, &self.instances),
-            depth: height,
-            nodes,
-            args,
-        })
+        Ok(node)
     }
 
-    fn argument(&mut self, arg: &'a TemplateArg, depth: u32) -> Resolved<InstanceArg<'a>> {
+    fn argument(&mut self, arg: &'a TemplateArg, depth: u32) -> Resolved<NativeType> {
         match arg {
-            TemplateArg::Instance(ast) => {
-                let instance = self.instance(ast, depth + 1)?;
-                let index = self.instances.len();
-                self.instances.push(instance);
-                Ok(InstanceArg::Instance(index))
-            }
+            TemplateArg::Instance(ast) => self.instance(ast, depth + 1),
             TemplateArg::Named(ident) => {
                 if self.decls.contains_key(ident) {
                     if self.resolving.contains_key(ident) {
@@ -379,7 +301,7 @@ impl<'a, 'cx> Resolver<'a, 'cx> {
                         return Err(());
                     }
                     return match self.declare(ident, depth + 1) {
-                        Some(index) => Ok(InstanceArg::Instance(index)),
+                        Some(index) => Ok(self.instances[index].clone()),
                         None => Err(()),
                     };
                 }
@@ -399,16 +321,23 @@ impl<'a, 'cx> Resolver<'a, 'cx> {
                     self.cx.error(ident, msg);
                     return Err(());
                 }
-                if Atom::from(ident).is_some() {
-                    let msg = format!(
-                        "primitive type `{}` is not supported as a template argument yet",
-                        ident,
-                    );
-                    self.cx.error(ident, msg);
-                    return Err(());
+                if let Some(atom) = Atom::from(ident) {
+                    if atom == Atom::RustString {
+                        self.cx.error(
+                            ident,
+                            "Rust String cannot be used as a native template argument",
+                        );
+                        return Err(());
+                    }
+                    return Ok(NativeType::atom(atom));
                 }
                 match self.resolutions.get(ident) {
-                    Some(resolution) => Ok(InstanceArg::Type(resolution.name)),
+                    Some(resolution) if !resolution.generics.lifetimes.is_empty() => {
+                        self.cx
+                            .error(ident, "template arguments cannot erase lifetime parameters");
+                        Err(())
+                    }
+                    Some(resolution) => Ok(NativeType::named(resolution.name)),
                     None => {
                         let msg = format!("unsupported type: {}", ident);
                         self.cx.error(ident, msg);

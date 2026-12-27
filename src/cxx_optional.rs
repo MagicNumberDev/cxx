@@ -26,19 +26,22 @@ pub struct CxxOptional<T> {
     _pinned: PhantomData<PhantomPinned>,
 }
 
-impl<T> CxxOptional<T>
-where
-    T: OptionalElement,
-{
+impl<T> CxxOptional<T> {
     /// Returns whether the optional contains a value.
     ///
     /// Matches C++ `std::optional<T>::has_value`.
-    pub fn is_some(&self) -> bool {
+    pub fn is_some<Tag>(&self) -> bool
+    where
+        T: OptionalElement<Tag>,
+    {
         T::__has_value(self)
     }
 
     /// Returns whether the optional is empty.
-    pub fn is_none(&self) -> bool {
+    pub fn is_none<Tag>(&self) -> bool
+    where
+        T: OptionalElement<Tag>,
+    {
         !self.is_some()
     }
 
@@ -47,7 +50,10 @@ where
     /// The reference is valid for as long as the borrow of the optional. The
     /// caller must not reset, write or otherwise invalidate the container
     /// through another alias while the borrow is live.
-    pub fn as_ref(&self) -> Option<&T> {
+    pub fn as_ref<Tag>(&self) -> Option<&T>
+    where
+        T: OptionalElement<Tag>,
+    {
         let ptr = unsafe { T::__get(self) };
         unsafe { ptr.as_ref() }
     }
@@ -76,7 +82,7 @@ where
     message = "`{Self}` cannot be used as the element of `CxxOptional`",
     note = "for standard types enable the `c++17` feature of the cxx crate and compile the bridge as C++17"
 )]
-pub unsafe trait OptionalElement: Sized {
+pub unsafe trait OptionalElement<Tag = ()>: Sized {
     #[doc(hidden)]
     fn __typename(f: &mut fmt::Formatter) -> fmt::Result;
     #[doc(hidden)]
@@ -117,7 +123,7 @@ macro_rules! impl_optional_element {
 
             fn __has_value(opt: &CxxOptional<Self>) -> bool {
                 unsafe extern "C" {
-                    #[link_name = concat!("cxxbridge1$std$optional$", $segment, "$has_value")]
+                    #[link_name = concat!("cxxbridge1$ext$2$std$optional$", $segment, "$has_value")]
                     fn __has_value(_: &CxxOptional<$ty>) -> bool;
                 }
                 unsafe { __has_value(opt) }
@@ -125,7 +131,7 @@ macro_rules! impl_optional_element {
 
             unsafe fn __get(opt: &CxxOptional<Self>) -> *const Self {
                 unsafe extern "C" {
-                    #[link_name = concat!("cxxbridge1$std$optional$", $segment, "$get")]
+                    #[link_name = concat!("cxxbridge1$ext$2$std$optional$", $segment, "$get")]
                     fn __get(_: &CxxOptional<$ty>) -> *const $ty;
                 }
                 unsafe { __get(opt) }
@@ -134,7 +140,7 @@ macro_rules! impl_optional_element {
         unsafe impl OptionalOwner for $ty {
             fn __unique_ptr_null() -> MaybeUninit<*mut c_void> {
                 unsafe extern "C" {
-                    #[link_name = concat!("cxxbridge1$unique_ptr$std$optional$", $segment, "$null")]
+                    #[link_name = concat!("cxxbridge1$unique_ptr$cxxbridge1$ext$2$std$optional$", $segment, "$null")]
                     fn __unique_ptr_null(this: *mut MaybeUninit<*mut c_void>);
                 }
                 let mut repr = MaybeUninit::uninit();
@@ -143,7 +149,7 @@ macro_rules! impl_optional_element {
             }
             unsafe fn __unique_ptr_raw(raw: *mut CxxOptional<Self>) -> MaybeUninit<*mut c_void> {
                 unsafe extern "C" {
-                    #[link_name = concat!("cxxbridge1$unique_ptr$std$optional$", $segment, "$raw")]
+                    #[link_name = concat!("cxxbridge1$unique_ptr$cxxbridge1$ext$2$std$optional$", $segment, "$raw")]
                     fn __unique_ptr_raw(this: *mut MaybeUninit<*mut c_void>, raw: *mut CxxOptional<$ty>);
                 }
                 let mut repr = MaybeUninit::uninit();
@@ -152,21 +158,21 @@ macro_rules! impl_optional_element {
             }
             unsafe fn __unique_ptr_get(repr: MaybeUninit<*mut c_void>) -> *const CxxOptional<Self> {
                 unsafe extern "C" {
-                    #[link_name = concat!("cxxbridge1$unique_ptr$std$optional$", $segment, "$get")]
+                    #[link_name = concat!("cxxbridge1$unique_ptr$cxxbridge1$ext$2$std$optional$", $segment, "$get")]
                     fn __unique_ptr_get(this: *const MaybeUninit<*mut c_void>) -> *const CxxOptional<$ty>;
                 }
                 unsafe { __unique_ptr_get(&repr) }
             }
             unsafe fn __unique_ptr_release(mut repr: MaybeUninit<*mut c_void>) -> *mut CxxOptional<Self> {
                 unsafe extern "C" {
-                    #[link_name = concat!("cxxbridge1$unique_ptr$std$optional$", $segment, "$release")]
+                    #[link_name = concat!("cxxbridge1$unique_ptr$cxxbridge1$ext$2$std$optional$", $segment, "$release")]
                     fn __unique_ptr_release(this: *mut MaybeUninit<*mut c_void>) -> *mut CxxOptional<$ty>;
                 }
                 unsafe { __unique_ptr_release(&mut repr) }
             }
             unsafe fn __unique_ptr_drop(mut repr: MaybeUninit<*mut c_void>) {
                 unsafe extern "C" {
-                    #[link_name = concat!("cxxbridge1$unique_ptr$std$optional$", $segment, "$drop")]
+                    #[link_name = concat!("cxxbridge1$unique_ptr$cxxbridge1$ext$2$std$optional$", $segment, "$drop")]
                     fn __unique_ptr_drop(this: *mut MaybeUninit<*mut c_void>);
                 }
                 unsafe { __unique_ptr_drop(&mut repr) }

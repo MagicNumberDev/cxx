@@ -1,0 +1,166 @@
+//! Closed C++ type expressions shared by the two generators. Source spans,
+//! Rust aliases, ownership and available operations are deliberately separate.
+
+use crate::syntax::atom::Atom::{self, *};
+use crate::syntax::resolve::TypeNames;
+use crate::syntax::{Pair, Ty1, Type};
+use proc_macro2::Ident;
+use std::fmt::Write;
+
+pub(crate) const MAX_DEPTH: u32 = 16;
+pub(crate) const MAX_NODES: usize = 4096;
+
+/// A qualified name with ordered type arguments. A non-type template
+/// argument would need a distinct argument kind and encoding.
+#[derive(Clone, Eq, Hash, PartialEq)]
+pub(crate) struct NativeType {
+    pub name: Vec<String>,
+    pub args: Vec<NativeType>,
+    pub depth: u32,
+    pub nodes: usize,
+}
+
+impl NativeType {
+    pub fn named(pair: &Pair) -> Self {
+        let name = pair
+            .namespace
+            .iter()
+            .map(ToString::to_string)
+            .chain([pair.cxx.to_string()])
+            .collect();
+        Self {
+            name,
+            args: Vec::new(),
+            depth: 0,
+            nodes: 1,
+        }
+    }
+
+    fn builtin(path: &str) -> Self {
+        Self {
+            name: path.split("::").map(str::to_owned).collect(),
+            args: Vec::new(),
+            depth: 0,
+            nodes: 1,
+        }
+    }
+
+    pub fn atom(atom: Atom) -> Self {
+        Self::builtin(atom.cpp().trim_start_matches("::"))
+    }
+
+    pub fn constructor(name: &Ident) -> Option<Self> {
+        Some(Self::builtin(match name.to_string().as_str() {
+            "UniquePtr" => "std::unique_ptr",
+            "SharedPtr" => "std::shared_ptr",
+            "WeakPtr" => "std::weak_ptr",
+            "CxxVector" => "std::vector",
+            "CxxOptional" => "std::optional",
+            _ => return None,
+        }))
+    }
+
+    pub fn push(&mut self, child: Self) -> Result<(), &'static str> {
+        self.depth = self.depth.max(child.depth + 1);
+        self.nodes += child.nodes;
+        if self.depth > MAX_DEPTH {
+            return Err("template instance is nested too deeply");
+        }
+        if self.nodes > MAX_NODES {
+            return Err("expanded template instance is too large");
+        }
+        self.args.push(child);
+        Ok(())
+    }
+
+    pub fn resolve(ty: &Type, types: &TypeNames) -> Option<Self> {
+        match ty {
+            Type::Ident(ident) => {
+                let id = &ident.rust;
+                if let Some(atom) = Atom::from(id) {
+                    Some(Self::atom(atom))
+                } else if let Some(instance) = types.instance(id) {
+                    Some(instance.clone())
+                } else {
+                    Some(Self::named(types.resolutions.get(id)?.name))
+                }
+            }
+            Type::RustBox(t) => {
+                let mut node = Self::builtin("rust::Box");
+                node.push(Self::resolve(&t.inner, types)?).ok()?;
+                Some(node)
+            }
+            _ => Self::application(ty.native_constructor()?, types)?.ok(),
+        }
+    }
+
+    pub fn application(t: &Ty1, types: &TypeNames) -> Option<Result<Self, &'static str>> {
+        let mut node = Self::constructor(&t.name)?;
+        let child = Self::resolve(&t.inner, types)?;
+        Some(node.push(child).map(|()| node))
+    }
+
+    pub fn to_fully_qualified(&self) -> String {
+        let mut out = String::new();
+        self.write_cpp(&mut out);
+        out
+    }
+
+    fn write_cpp(&self, out: &mut String) {
+        if self.name.len() == 1
+            && matches!(self.name[0].as_str(), "bool" | "char" | "float" | "double")
+        {
+            out.push_str(&self.name[0]);
+        } else {
+            for segment in &self.name {
+                write!(out, "::{segment}").unwrap();
+            }
+        }
+        if !self.args.is_empty() {
+            out.push_str("< ");
+            for (i, arg) in self.args.iter().enumerate() {
+                if i != 0 {
+                    out.push_str(", ");
+                }
+                arg.write_cpp(out);
+            }
+            out.push('>');
+        }
+    }
+}
+
+impl Type {
+    pub fn native_constructor(&self) -> Option<&Ty1> {
+        match self {
+            Self::UniquePtr(t)
+            | Self::SharedPtr(t)
+            | Self::WeakPtr(t)
+            | Self::CxxVector(t)
+            | Self::CxxOptional(t) => Some(t),
+            _ => None,
+        }
+    }
+}
+
+impl Atom {
+    pub fn cpp(self) -> &'static str {
+        match self {
+            Bool => "bool",
+            Char => "char",
+            U8 => "::std::uint8_t",
+            U16 => "::std::uint16_t",
+            U32 => "::std::uint32_t",
+            U64 => "::std::uint64_t",
+            Usize => "::std::size_t",
+            I8 => "::std::int8_t",
+            I16 => "::std::int16_t",
+            I32 => "::std::int32_t",
+            I64 => "::std::int64_t",
+            Isize => "::rust::isize",
+            F32 => "float",
+            F64 => "double",
+            CxxString => "::std::string",
+            RustString => "::rust::String",
+        }
+    }
+}

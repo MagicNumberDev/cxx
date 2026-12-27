@@ -12,6 +12,7 @@ pub mod ffi {
         type NodeBatch;
         fn make_batch(tags: &[u8]) -> Result<UniquePtr<NodeBatch>>;
         fn size(self: &NodeBatch) -> usize;
+        fn slots(self: &NodeBatch) -> &CxxVector<CxxOptional<OptionalNode>>;
         fn at(self: &NodeBatch, index: usize) -> Result<&CxxOptional<OptionalNode>>;
 
         fn make_cxx_optional_store(
@@ -117,6 +118,15 @@ pub fn exercise_batch() {
     let drops = ffi::node_drops();
     let batch = ffi::make_batch(&[0, 17, 0]).unwrap();
     assert_eq!(batch.size(), 3);
+    let slots = batch.slots();
+    assert_eq!(slots.len(), batch.size());
+    assert!(slots.capacity() >= slots.len());
+    for (i, slot) in slots.iter().enumerate() {
+        assert!(std::ptr::eq(slot, batch.at(i).unwrap()));
+    }
+    assert!(slots.get(0).unwrap().is_none());
+    assert_eq!(slots.get(1).unwrap().as_ref().unwrap().id(), 17);
+    assert!(slots.get(3).is_none());
     assert_eq!(ffi::optional_node_live(), live + 1);
     let ids: Vec<_> = (0..batch.size())
         .map(|i| batch.at(i).unwrap().as_ref().map(ffi::OptionalNode::id))

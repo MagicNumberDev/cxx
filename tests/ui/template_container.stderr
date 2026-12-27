@@ -9,9 +9,3 @@ error: weak_ptr of a template instance is not supported yet
    |
 13 |         fn watch(handle: WeakPtr<NodeHandle>);
    |                          ^^^^^^^^^^^^^^^^^^^
-
-error: C++ vector of a template instance is not supported yet
-  --> tests/ui/template_container.rs:14:27
-   |
-14 |         fn list(handles: &CxxVector<NodeHandle>);
-   |                           ^^^^^^^^^^^^^^^^^^^^^

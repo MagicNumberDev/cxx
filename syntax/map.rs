@@ -27,6 +27,13 @@ mod ordered {
         {
             self.0.contains_key(key)
         }
+
+        pub(crate) fn get<Q>(&self, key: &Q) -> Option<&V>
+        where
+            Q: ?Sized + Hash + Equivalent<K>,
+        {
+            self.0.get(key)
+        }
     }
 
     impl<K, V> OrderedMap<K, V>
