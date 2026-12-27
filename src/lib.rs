@@ -432,6 +432,7 @@ compile_error! {
 #[macro_use]
 mod macros;
 
+mod cxx_optional;
 mod cxx_vector;
 mod exception;
 mod extern_type;
@@ -441,6 +442,7 @@ mod hash;
 mod lossy;
 pub mod memory;
 mod opaque;
+pub mod optional;
 mod result;
 mod rust_slice;
 mod rust_str;
@@ -457,6 +459,7 @@ mod unwind;
 pub mod vector;
 mod weak_ptr;
 
+pub use crate::cxx_optional::CxxOptional;
 pub use crate::cxx_vector::CxxVector;
 #[cfg(feature = "alloc")]
 #[cfg_attr(docsrs, doc(cfg(feature = "alloc")))]

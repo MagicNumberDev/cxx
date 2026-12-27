@@ -287,6 +287,32 @@ pub mod native_arg {
         #[cxx_return(native = ArgNodeBox, via = "tests::ThrowingLowerArgCodec")]
         #[cxx_arg(name = "node", native = ArgNodeBox, via = "tests::SharedArgCodec")]
         fn c_arg_lower_throws(node: SharedPtr<ArgNode>) -> Result<SharedPtr<ArgNode>>;
+
+        // Reference-valued codecs pass lvalue references through to the
+        // overload that takes a reference; rvalue-reference Native is rejected
+        // by the generated static assertion.
+        #[cxx_arg(name = "value", via = "tests::MutableRefArgCodec")]
+        fn c_arg_ref_target(value: u32) -> Result<()>;
+
+        #[cxx_arg(name = "value", via = "tests::MutableRefArgCodec")]
+        fn c_arg_ref_target_throws(value: u32) -> Result<()>;
+
+        #[cxx_arg(name = "value", via = "tests::ConstRefArgCodec")]
+        fn c_arg_const_ref_target(value: u32) -> Result<i32>;
+
+        #[cxx_arg(name = "value", via = "tests::ThrowingRefArgCodec")]
+        fn c_arg_ref_lift_throws(value: u32) -> Result<()>;
+
+        fn c_arg_ref_slot() -> i32;
+        fn c_arg_ref_address_matches() -> usize;
+        fn c_arg_ref_overload() -> usize;
+        fn c_arg_lower_address_matches() -> usize;
+
+        #[cxx_return(via = "tests::ConstRefArgReturnCodec")]
+        fn c_arg_ref_return_const(value: u32) -> Result<i32>;
+
+        #[cxx_return(via = "tests::MutableRefArgReturnCodec")]
+        fn c_arg_ref_return_mut(value: u32) -> Result<i32>;
     }
 
     impl WeakPtr<ArgNode> {}

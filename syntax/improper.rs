@@ -35,7 +35,8 @@ impl<'a> Types<'a> {
             TypeQuery::UniquePtr
             | TypeQuery::SharedPtr
             | TypeQuery::WeakPtr
-            | TypeQuery::CxxVector => Definite(false),
+            | TypeQuery::CxxVector
+            | TypeQuery::CxxOptional => Definite(false),
             TypeQuery::Ref(ty) => self.determine_improper_ctype(&ty.inner),
             TypeQuery::Ptr(ty) => self.determine_improper_ctype(&ty.inner),
             TypeQuery::Array(ty) => self.determine_improper_ctype(&ty.inner),

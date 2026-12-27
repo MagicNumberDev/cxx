@@ -1,7 +1,9 @@
 //! Runs the same scenario through the handwritten bridge and through the
 //! extension, and checks that they behave alike.
 
+mod events;
 mod manual;
+mod optional;
 mod templates;
 
 // The bound is what lets a `UniquePtr<Handle>` to an opaque type be dereferenced,
@@ -88,6 +90,171 @@ fn main() {
         .unwrap();
     assert_eq!("move failed", err.what());
 
+    // Codec lifetime contract. A consuming lift is safe when ownership moves
+    // into the native value, but a by-value lift cannot keep a view alive for
+    // the target call: the owner is gone before observe_codec_target runs.
+    let destroyed = templates::ffi::owner_destroyed();
+    let calls = templates::ffi::owner_target_calls();
+    assert!(!templates::ffi::observe_codec_target(templates::ffi::make_owner(1)).unwrap());
+    assert_eq!(1, templates::ffi::owner_destroyed() - destroyed);
+    assert_eq!(1, templates::ffi::owner_target_calls() - calls);
+    assert_eq!(0, templates::ffi::owner_live());
+
+    // The explicit shim keeps storage at its final address for the call and
+    // releases it exactly once afterwards.
+    let destroyed = templates::ffi::owner_destroyed();
+    assert!(templates::ffi::observe_safe(templates::ffi::make_owner(2)).unwrap());
+    assert_eq!(1, templates::ffi::owner_destroyed() - destroyed);
+    assert_eq!(0, templates::ffi::owner_live());
+
+    // A throwing target still destroys the storage once.
+    let destroyed = templates::ffi::owner_destroyed();
+    let err = templates::ffi::observe_safe_throws(templates::ffi::make_owner(3))
+        .err()
+        .unwrap();
+    assert_eq!("safe target threw", err.what());
+    assert_eq!(1, templates::ffi::owner_destroyed() - destroyed);
+    assert_eq!(0, templates::ffi::owner_live());
+
+    // Second conversion failure: the first argument was already consumed by
+    // its codec, released once, and the target is not called.
+    let destroyed = templates::ffi::owner_destroyed();
+    let calls = templates::ffi::owner_target_calls();
+    let err = templates::ffi::observe_pair(templates::ffi::make_owner(4), 0)
+        .err()
+        .unwrap();
+    assert_eq!("second lift threw", err.what());
+    assert_eq!(1, templates::ffi::owner_destroyed() - destroyed);
+    assert_eq!(0, templates::ffi::owner_target_calls() - calls);
+    assert_eq!(0, templates::ffi::owner_live());
+
+    // Target throws after the lift and lower throws after the target: both
+    // return the live count to zero with exactly one destruction.
+    let destroyed = templates::ffi::owner_destroyed();
+    let err = templates::ffi::observe_codec_throws(templates::ffi::make_owner(5))
+        .err()
+        .unwrap();
+    assert_eq!("owner target threw", err.what());
+    assert_eq!(1, templates::ffi::owner_destroyed() - destroyed);
+    assert_eq!(0, templates::ffi::owner_live());
+
+    let destroyed = templates::ffi::owner_destroyed();
+    let err = templates::ffi::observe_lower_throws(templates::ffi::make_owner(6))
+        .err()
+        .unwrap();
+    assert_eq!("owner lower threw", err.what());
+    assert_eq!(1, templates::ffi::owner_destroyed() - destroyed);
+    assert_eq!(0, templates::ffi::owner_live());
+
+    // Views over stable storage: short, long, empty, embedded NUL and empty
+    // slices are all inspected and copied while the storage is alive.
+    let cases: [&str; 4] = [
+        "",
+        "abc",
+        "a\0b",
+        "this string is definitely longer than the short string optimization buffer",
+    ];
+    for text in cases {
+        let report = templates::ffi::safe_text_observe(text.to_owned()).unwrap();
+        assert!(report.alive);
+        assert_eq!(text.len() as u32, report.length);
+        assert_eq!(fnv1a(text.as_bytes()), report.hash);
+        let copied = templates::ffi::safe_text_copy(text.to_owned()).unwrap();
+        assert_eq!(text, copied);
+    }
+    let bytes: &[u8] = b"";
+    let report = templates::ffi::safe_slice_observe(bytes).unwrap();
+    assert!(report.alive);
+    assert_eq!(0, report.length);
+    assert_eq!(fnv1a(bytes), report.hash);
+    let bytes: &[u8] = b"a\0bc";
+    let report = templates::ffi::safe_slice_observe(bytes).unwrap();
+    assert!(report.alive);
+    assert_eq!(4, report.length);
+    assert_eq!(fnv1a(bytes), report.hash);
+    let report = templates::ffi::safe_vec_observe(Vec::new()).unwrap();
+    assert!(report.alive);
+    assert_eq!(0, report.length);
+    let report = templates::ffi::safe_vec_observe(vec![0, 1, 2, 255]).unwrap();
+    assert!(report.alive);
+    assert_eq!(4, report.length);
+    assert_eq!(fnv1a(&[0, 1, 2, 255]), report.hash);
+
+    // O2a: a borrowed native std::optional for an immovable element. Empty and
+    // present containers both keep their identity when passed back to C++,
+    // and reads perform no construction, copy or move.
+    let constructions = templates::ffi::stable_node_constructions();
+    let copies = templates::ffi::stable_node_copies();
+    let moves = templates::ffi::stable_node_moves();
+    let live = templates::ffi::stable_node_live();
+    {
+        let mut empty = templates::ffi::make_optional_store(false, 0);
+        assert!(templates::get_node(empty.get()).is_none());
+        assert!(templates::ffi::optional_same(&empty, empty.get()));
+        assert_eq!(live, templates::ffi::stable_node_live());
+        empty.pin_mut().reset();
+        assert!(templates::get_node(empty.get()).is_none());
+    }
+    {
+        let mut store = templates::ffi::make_optional_store(true, 17);
+        assert_eq!(1, templates::ffi::stable_node_live() - live);
+        assert_eq!(
+            1,
+            templates::ffi::stable_node_constructions() - constructions
+        );
+        assert_eq!(copies, templates::ffi::stable_node_copies());
+        assert_eq!(moves, templates::ffi::stable_node_moves());
+
+        let opt = store.get();
+        assert!(templates::ffi::optional_same(&store, opt));
+        let node = templates::get_node(opt).unwrap();
+        assert_eq!(17, node.id());
+        // Repeat reads return the same address and do not construct or copy.
+        let node_again = templates::get_node(store.get()).unwrap();
+        assert!(std::ptr::eq(node, node_again));
+        assert_eq!(17, node_again.id());
+        assert_eq!(copies, templates::ffi::stable_node_copies());
+        assert_eq!(moves, templates::ffi::stable_node_moves());
+        assert_eq!(
+            constructions + 1,
+            templates::ffi::stable_node_constructions()
+        );
+        assert_eq!(1, templates::ffi::stable_node_live() - live);
+
+        // Resetting after the borrow ends destroys the element in place.
+        store.pin_mut().reset();
+        assert!(templates::get_node(store.get()).is_none());
+        assert_eq!(0, templates::ffi::stable_node_live() - live);
+    }
+
+    // O2b: the built-in CxxOptional<T> for i32, CxxString and an immovable
+    // opaque C++ type in a second bridge module.
+    let live = optional::ffi::optional_node_live();
+    {
+        let empty = optional::ffi::make_cxx_optional_store(false, 0, false, 0, false, "");
+        assert!(optional::ffi::optional_same_node(&empty, empty.node()));
+        assert!(empty.node().is_none());
+        assert!(!empty.node().is_some());
+        assert!(empty.node().as_ref().is_none());
+        assert!(empty.number().is_none());
+        assert!(empty.text().is_none());
+        assert_eq!(live, optional::ffi::optional_node_live());
+    }
+    {
+        let store = optional::ffi::make_cxx_optional_store(true, 23, true, -7, true, "a\0b");
+        assert_eq!(1, optional::ffi::optional_node_live() - live);
+        assert!(store.node().is_some());
+        assert!(!store.node().is_none());
+        assert_eq!(23, store.node().as_ref().unwrap().id());
+        assert!(optional::ffi::optional_same_node(&store, store.node()));
+        assert_eq!(-7, *store.number().as_ref().unwrap());
+        assert!(optional::ffi::optional_same_int(&store, store.number()));
+        let text = store.text().as_ref().unwrap();
+        assert_eq!(b"a\0b".as_slice(), text.as_bytes());
+        assert!(optional::ffi::optional_same_text(&store, store.text()));
+    }
+    assert_eq!(0, optional::ffi::optional_node_live() - live);
+
     // The handwritten owning callback, the reference for a future extension.
     // `manual::Transform` is the Rust struct; the bridge refers to it.
     let offset = 7;
@@ -99,5 +266,18 @@ fn main() {
     assert_eq!(12, manual::ffi::invoke_saved(5).unwrap());
     assert_eq!(-1, manual::ffi::invoke_saved(5).unwrap());
 
+    events::exercise();
+    optional::exercise_ownership();
+    optional::exercise_mutation();
+    optional::exercise_batch();
     println!("ok");
+}
+
+fn fnv1a(bytes: &[u8]) -> u64 {
+    let mut hash = 1469598103934665603u64;
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(1099511628211);
+    }
+    hash
 }

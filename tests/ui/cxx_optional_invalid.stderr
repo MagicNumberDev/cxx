@@ -1,0 +1,29 @@
+error: mutable reference to C++ type requires a pin -- use Pin<&mut CxxOptional<...>>
+ --> tests/ui/cxx_optional_invalid.rs:8:26
+  |
+8 |         fn unpinned(opt: &mut CxxOptional<i32>);
+  |                          ^^^^^^^^^^^^^^^^^^^^^
+
+error: C++ optional containing a Rust type is not supported yet
+ --> tests/ui/cxx_optional_invalid.rs:9:31
+  |
+9 |         fn rust_element(opt: &CxxOptional<Local>);
+  |                               ^^^^^^^^^^^^^^^^^^
+
+error: unsupported optional element type
+  --> tests/ui/cxx_optional_invalid.rs:10:30
+   |
+10 |         fn unsupported(opt: &CxxOptional<bool>);
+   |                              ^^^^^^^^^^^^^^^^^
+
+error: unsupported optional element type
+  --> tests/ui/cxx_optional_invalid.rs:11:25
+   |
+11 |         fn nested(opt: &CxxOptional<CxxVector<i32>>);
+   |                         ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: passing C++ optional by value is not supported
+ --> tests/ui/cxx_optional_invalid.rs:7:21
+  |
+7 |         fn by_value(opt: CxxOptional<i32>);
+  |                     ^^^^^^^^^^^^^^^^^^^^^

@@ -154,6 +154,7 @@ pub(crate) fn typename(t: &Type, types: &TypeNames) -> Option<Symbol> {
                 })
         }
         Type::CxxVector(ty1) => typename(&ty1.inner, types).map(|s| join!("std", "vector", s)),
+        Type::CxxOptional(ty1) => typename(&ty1.inner, types).map(|s| join!("std", "optional", s)),
         Type::RustBox(ty1) => typename(&ty1.inner, types).map(|s| join!("box", s)),
         _ => None,
     }

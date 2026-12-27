@@ -12,6 +12,8 @@ pub(crate) enum ImplKey<'a> {
     SharedPtr(NamedImplKey<'a>),
     WeakPtr(NamedImplKey<'a>),
     CxxVector(NamedImplKey<'a>),
+    OwnedOptional(NamedImplKey<'a>),
+    CxxOptional(NamedImplKey<'a>),
 }
 
 impl<'a> ImplKey<'a> {
@@ -39,7 +41,9 @@ impl<'a> ImplKey<'a> {
             | ImplKey::UniquePtr(key)
             | ImplKey::SharedPtr(key)
             | ImplKey::WeakPtr(key)
-            | ImplKey::CxxVector(key) => key,
+            | ImplKey::CxxVector(key)
+            | ImplKey::OwnedOptional(key)
+            | ImplKey::CxxOptional(key) => key,
         };
         named_impl_key.inner
     }
@@ -64,10 +68,19 @@ impl Type {
         match self {
             Type::RustBox(ty) => Some(ImplKey::RustBox(NamedImplKey::new(self, ty, types)?)),
             Type::RustVec(ty) => Some(ImplKey::RustVec(NamedImplKey::new(self, ty, types)?)),
-            Type::UniquePtr(ty) => Some(ImplKey::UniquePtr(NamedImplKey::new(self, ty, types)?)),
+            Type::UniquePtr(ty) => match &ty.inner {
+                // Keep destruction independent of borrowed element operations.
+                Type::CxxOptional(opt) => Some(ImplKey::OwnedOptional(NamedImplKey::new(
+                    &ty.inner, opt, types,
+                )?)),
+                _ => Some(ImplKey::UniquePtr(NamedImplKey::new(self, ty, types)?)),
+            },
             Type::SharedPtr(ty) => Some(ImplKey::SharedPtr(NamedImplKey::new(self, ty, types)?)),
             Type::WeakPtr(ty) => Some(ImplKey::WeakPtr(NamedImplKey::new(self, ty, types)?)),
             Type::CxxVector(ty) => Some(ImplKey::CxxVector(NamedImplKey::new(self, ty, types)?)),
+            Type::CxxOptional(ty) => {
+                Some(ImplKey::CxxOptional(NamedImplKey::new(self, ty, types)?))
+            }
             _ => None,
         }
     }

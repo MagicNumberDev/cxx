@@ -2,10 +2,13 @@
 // and take back instances of it.
 #pragma once
 #include <cstdint>
+#include <cstddef>
 #include <functional>
 #include <memory>
 #include <optional>
+#include <string>
 #include <utility>
+#include <vector>
 
 #include "rust/cxx.h"
 
@@ -179,5 +182,200 @@ void install(rust::Box<Transform> transform) {
 }
 std::int32_t invoke_saved(std::int32_t n);
 void clear();
+
+// Lifetime observation for codecs. `LivingOwner` is movable, counts live
+// instances, and records its latest address; `OwnerView` is an inert token
+// that never dereferences the owner.
+class LivingOwner {
+public:
+  explicit LivingOwner(std::int32_t id);
+  LivingOwner(const LivingOwner &) = delete;
+  LivingOwner &operator=(const LivingOwner &) = delete;
+  LivingOwner(LivingOwner &&other) noexcept;
+  LivingOwner &operator=(LivingOwner &&other) noexcept;
+  ~LivingOwner();
+  std::int32_t id() const { return id_; }
+  const void *address() const { return this; }
+  static std::size_t live();
+  static std::size_t destroyed();
+  static const void *last_address();
+
+private:
+  std::int32_t id_;
+  bool owns_;
+};
+
+struct OwnerView {
+  const void *address;
+};
+
+// Consuming lift: correctly moves ownership into a Native that owns its
+// data, but unsafe when Native is a view into the lifted Repr.
+struct ObserveCodec {
+  using Native = OwnerView;
+  using Repr = std::unique_ptr<LivingOwner>;
+  static Native lift(Repr value);
+};
+
+struct FailingCounterCodec {
+  using Native = std::int32_t;
+  using Repr = std::uint32_t;
+  static Native lift(Repr value);
+};
+
+struct ThrowingTicketCodec {
+  using Native = std::int32_t;
+  using Repr = std::uint32_t;
+  static Repr lower(Native value);
+};
+
+std::unique_ptr<LivingOwner> make_owner(std::int32_t id);
+std::size_t owner_live();
+std::size_t owner_destroyed();
+std::size_t owner_target_calls();
+bool observe_codec_target(OwnerView view);
+bool observe_codec_throws(OwnerView view);
+bool observe_pair(OwnerView owner, std::int32_t second);
+std::int32_t observe_lower_throws(OwnerView view);
+bool observe_safe_target(OwnerView view);
+bool observe_safe_throws_target(OwnerView view);
+bool observe_safe(std::unique_ptr<LivingOwner> owner);
+bool observe_safe_throws(std::unique_ptr<LivingOwner> owner);
+
+// A view over borrowed characters or bytes. The safe shims construct their
+// storage at its final address, create the view, call the original target,
+// and copy any result before releasing storage.
+struct TextView {
+  const char *data;
+  std::size_t length;
+};
+
+struct ByteView {
+  const std::uint8_t *data;
+  std::size_t length;
+};
+
+struct TextReport;
+struct SliceReport;
+
+TextReport text_target(TextView view);
+std::string text_target_copy(TextView view);
+TextReport safe_text_observe(rust::String value);
+rust::String safe_text_copy(rust::String value);
+SliceReport slice_target(ByteView view);
+SliceReport safe_slice_observe(rust::Slice<const std::uint8_t> slice);
+SliceReport safe_vec_observe(rust::Vec<std::uint8_t> value);
+
+// O2a: a named instance of std::optional for an element that can neither be
+// copied nor moved. The container is owned by OptionalStore and only borrowed
+// by the bridge. Reads must not copy, move, construct or reallocate the
+// element.
+class StableNode {
+public:
+  explicit StableNode(std::int32_t id);
+  StableNode(const StableNode &) = delete;
+  StableNode &operator=(const StableNode &) = delete;
+  StableNode(StableNode &&) = delete;
+  StableNode &operator=(StableNode &&) = delete;
+  ~StableNode();
+  std::int32_t id() const { return id_; }
+  static std::size_t constructions();
+  static std::size_t copies();
+  static std::size_t moves();
+  static std::size_t live();
+
+private:
+  std::int32_t id_;
+};
+
+class OptionalStore {
+public:
+  OptionalStore() = default;
+  const std::optional<StableNode> &get() const { return opt; }
+  void emplace(std::int32_t id) { opt.emplace(id); }
+  void reset() { opt.reset(); }
+
+private:
+  std::optional<StableNode> opt;
+};
+
+std::unique_ptr<OptionalStore> make_optional_store(bool present,
+                                                   std::int32_t id);
+bool optional_same(const OptionalStore &store,
+                   const std::optional<StableNode> &opt);
+const StableNode *optional_ptr(const std::optional<StableNode> &opt) noexcept;
+std::size_t stable_node_constructions();
+std::size_t stable_node_copies();
+std::size_t stable_node_moves();
+std::size_t stable_node_live();
+
+// O2b: element types for the built-in CxxOptional<T>, including an immovable
+// opaque class that can only be constructed in place by C++.
+class OptionalNode {
+public:
+  explicit OptionalNode(std::int32_t id);
+  OptionalNode(std::int32_t id, bool fail);
+  void update(std::int32_t id) noexcept { id_ = id; }
+  OptionalNode(const OptionalNode &) = delete;
+  OptionalNode(OptionalNode &&) = delete;
+  OptionalNode &operator=(const OptionalNode &) = delete;
+  OptionalNode &operator=(OptionalNode &&) = delete;
+  ~OptionalNode();
+  std::int32_t id() const { return id_; }
+  static std::size_t live();
+
+private:
+  std::int32_t id_;
+};
+
+class CxxOptionalStore {
+public:
+  CxxOptionalStore(bool has_node, std::int32_t id, bool has_int,
+                   std::int32_t number, bool has_text,
+                   rust::Str text);
+  const std::optional<OptionalNode> &node() const { return node_; }
+  const std::optional<std::int32_t> &number() const { return number_; }
+  const std::optional<std::string> &text() const { return text_; }
+
+private:
+  std::optional<OptionalNode> node_;
+  std::optional<std::int32_t> number_;
+  std::optional<std::string> text_;
+};
+
+std::unique_ptr<CxxOptionalStore> make_cxx_optional_store(
+    bool has_node, std::int32_t id, bool has_int, std::int32_t number,
+    bool has_text, rust::Str text);
+bool optional_same_node(const CxxOptionalStore &store,
+                        const std::optional<OptionalNode> &opt);
+bool optional_same_int(const CxxOptionalStore &store,
+                       const std::optional<std::int32_t> &opt);
+bool optional_same_text(const CxxOptionalStore &store,
+                        const std::optional<std::string> &opt);
+// Final size is fixed before constructing any immovable elements. There is
+// no mutator that can invalidate a reference by growing the vector.
+class NodeBatch {
+public:
+  explicit NodeBatch(rust::Slice<const std::uint8_t> tags);
+  std::size_t size() const noexcept { return slots_.size(); }
+  const std::optional<OptionalNode> &at(std::size_t i) const {
+    return slots_.at(i);
+  }
+
+private:
+  std::vector<std::optional<OptionalNode>> slots_;
+};
+std::unique_ptr<NodeBatch> make_batch(rust::Slice<const std::uint8_t> tags);
+std::size_t optional_node_live();
+std::size_t node_drops();
+OptionalNode *project_node(std::optional<OptionalNode> &) noexcept;
+void reset_node(std::optional<OptionalNode> &) noexcept;
+void emplace_node(std::optional<OptionalNode> &, bool);
+OptIntCodec::Native take_number(OptIntCodec::Native &) noexcept;
+OptIntCodec::Native replace_number(OptIntCodec::Native &, std::int32_t) noexcept;
+void swap_numbers(OptIntCodec::Native &, OptIntCodec::Native &) noexcept;
+std::unique_ptr<std::optional<OptionalNode>> own_node(std::uint8_t state);
+std::unique_ptr<std::optional<std::int32_t>> own_number();
+std::unique_ptr<std::optional<std::string>> own_bytes(rust::Slice<const std::uint8_t>);
 
 } // namespace demo

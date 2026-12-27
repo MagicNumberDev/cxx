@@ -1,0 +1,15 @@
+error[E0308]: mismatched types
+  --> tests/ui/optional_from_option_ref.rs:24:40
+   |
+24 |     let _ = ffi::optional_same(&store, node);
+   |             ------------------         ^^^^ expected `&Opt`, found `Option<&StableNode>`
+   |             |
+   |             arguments to this function are incorrect
+   |
+   = note: expected reference `&Opt`
+                   found enum `Option<&StableNode>`
+note: function defined here
+  --> tests/ui/optional_from_option_ref.rs:17:12
+   |
+17 |         fn optional_same(store: &OptionalStore, opt: &Opt) -> bool;
+   |            ^^^^^^^^^^^^^                        ---------

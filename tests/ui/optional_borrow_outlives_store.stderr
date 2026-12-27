@@ -1,0 +1,11 @@
+error[E0597]: `store` does not live long enough
+  --> tests/ui/optional_borrow_outlives_store.rs:29:18
+   |
+27 |     let node = {
+   |         ---- borrow later stored here
+28 |         let store = ffi::make_optional_store(true, 1);
+   |             ----- binding `store` declared here
+29 |         get_node(store.get())
+   |                  ^^^^^ borrowed value does not live long enough
+30 |     };
+   |     - `store` dropped here while still borrowed

@@ -373,6 +373,7 @@ fn write_builtin<'a>(
                 limits,
                 memory,
                 new,
+                optional: _,
                 ranges,
                 stdexcept,
                 string,

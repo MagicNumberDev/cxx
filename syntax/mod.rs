@@ -290,6 +290,7 @@ pub(crate) enum Type {
     Ptr(Box<Ptr>),
     Str(Box<Ref>),
     CxxVector(Box<Ty1>),
+    CxxOptional(Box<Ty1>),
     Fn(Box<Signature>),
     Void(Span),
     SliceRef(Box<SliceRef>),

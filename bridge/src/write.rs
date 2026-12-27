@@ -42,7 +42,12 @@ pub(super) fn generate(apis: &[Api], types: &Types, opt: &Opt, header: bool) -> 
 // Upstream rust/cxx.h does not define CXXBRIDGE1_EXTENSIONS_VERSION, so mixing
 // it with extension-generated C++ fails here instead of at link time.
 fn write_extension_guard(out: &mut OutFile, apis: &[Api], types: &Types) {
+    let mut uses_optional = false;
+    for ty in types {
+        uses_optional |= matches!(ty, Type::CxxOptional(_));
+    }
     let uses_extensions = !types.instances.is_empty()
+        || uses_optional
         || apis.iter().any(|api| match api {
             Api::CxxFunction(efn) | Api::RustFunction(efn) => {
                 efn.sig.native_return.is_some() || !efn.sig.native_args.is_empty()
@@ -284,6 +289,7 @@ fn pick_includes_and_builtins(out: &mut OutFile, apis: &[Api]) {
             Type::SharedPtr(_) | Type::WeakPtr(_) => out.include.memory = true,
             Type::Str(_) => out.builtin.rust_str = true,
             Type::CxxVector(_) => out.include.vector = true,
+            Type::CxxOptional(_) => out.include.optional = true,
             Type::Fn(_) => out.builtin.rust_fn = true,
             Type::SliceRef(_) => out.builtin.rust_slice = true,
             Type::Array(_) => out.include.array = true,
@@ -969,6 +975,11 @@ fn write_cxx_function_shim<'a>(out: &mut OutFile<'a>, efn: &'a ExternFn) {
         out.include.type_traits = true;
         let codec = native_return.codec.to_fully_qualified();
         let repr = stringify_type(efn.ret.as_ref().unwrap(), out.types);
+        writeln!(
+            out,
+            "  static_assert(!::std::is_rvalue_reference<{}::Native>::value, \"Codec::Native may not be an rvalue reference\");",
+            codec,
+        );
         if let Some(native_type) = &native_return.native {
             let native = stringify_named_type(native_type, out.types);
             writeln!(
@@ -1006,6 +1017,11 @@ fn write_cxx_function_shim<'a>(out: &mut OutFile<'a>, efn: &'a ExternFn) {
         out.include.type_traits = true;
         let codec = native_arg.codec.to_fully_qualified();
         let repr = stringify_type(&arg.ty, out.types);
+        writeln!(
+            out,
+            "  static_assert(!::std::is_rvalue_reference<{}::Native>::value, \"Codec::Native may not be an rvalue reference\");",
+            codec,
+        );
         if let Some(native_type) = &native_arg.native {
             let native = stringify_named_type(native_type, out.types);
             writeln!(
@@ -1163,7 +1179,21 @@ fn write_cxx_function_shim<'a>(out: &mut OutFile<'a>, efn: &'a ExternFn) {
         }
         if !efn.sig.native_args.is_empty() {
             if native_arg_for(efn, arg).is_some() {
-                write!(out, "::std::move(native${})", arg.name.cxx);
+                let native_arg = native_arg_for(efn, arg).unwrap();
+                if native_arg.native.is_some() {
+                    // An explicitly named native type is a value.
+                    write!(out, "::std::move(native${})", arg.name.cxx);
+                } else {
+                    // A value Codec::Native is moved; an lvalue reference
+                    // Native is passed as an lvalue. Rvalue-reference Native
+                    // is rejected by the static assertion above.
+                    let codec = native_arg.codec.to_fully_qualified();
+                    write!(
+                        out,
+                        "::std::forward<{}::Native>(native${})",
+                        codec, arg.name.cxx,
+                    );
+                }
             } else if arg_takeover_needed(&arg.ty, out.types) {
                 write!(out, "::std::move(arg${})", arg.name.cxx);
             } else {
@@ -1705,6 +1735,11 @@ fn write_type_to_generic_writer(out: &mut impl InfallibleWrite, ty: &Type, types
             write_type_to_generic_writer(out, &ty.inner, types);
             write!(out, ">");
         }
+        Type::CxxOptional(ty) => {
+            write!(out, "::std::optional<");
+            write_type_to_generic_writer(out, &ty.inner, types);
+            write!(out, ">");
+        }
         Type::Ref(r) => {
             write_type_space_to_generic_writer(out, &r.inner, types);
             if !r.mutable {
@@ -1817,6 +1852,7 @@ fn write_space_after_type(out: &mut impl InfallibleWrite, ty: &Type) {
         | Type::WeakPtr(_)
         | Type::Str(_)
         | Type::CxxVector(_)
+        | Type::CxxOptional(_)
         | Type::RustVec(_)
         | Type::SliceRef(_)
         | Type::Fn(_)
@@ -1843,6 +1879,8 @@ fn write_generic_instantiations(out: &mut OutFile) {
             ImplKey::SharedPtr(ident) => write_shared_ptr(out, ident),
             ImplKey::WeakPtr(ident) => write_weak_ptr(out, ident),
             ImplKey::CxxVector(ident) => write_cxx_vector(out, ident),
+            ImplKey::OwnedOptional(key) => write_unique_ptr_common(out, key.outer),
+            ImplKey::CxxOptional(ident) => write_cxx_optional(out, ident),
         }
     }
     out.end_block(Block::ExternC);
@@ -2431,4 +2469,35 @@ fn write_cxx_vector(out: &mut OutFile, key: &NamedImplKey) {
 
     out.include.memory = true;
     write_unique_ptr_common(out, key.outer);
+}
+
+fn write_cxx_optional(out: &mut OutFile, key: &NamedImplKey) {
+    let inner = stringify_type(key.inner, out.types);
+    let instance = &key.symbol;
+
+    out.include.memory = true;
+    out.include.optional = true;
+    out.pragma.dollar_in_identifier = true;
+    out.pragma.missing_declarations = true;
+
+    begin_function_definition(out);
+    writeln!(
+        out,
+        "bool cxxbridge1$std$optional${}$has_value(::std::optional<{}> const &opt) noexcept {{",
+        instance, inner,
+    );
+    writeln!(out, "  return opt.has_value();");
+    writeln!(out, "}}");
+
+    begin_function_definition(out);
+    writeln!(
+        out,
+        "{} const *cxxbridge1$std$optional${}$get(::std::optional<{}> const &opt) noexcept {{",
+        inner, instance, inner,
+    );
+    writeln!(
+        out,
+        "  return opt.has_value() ? ::std::addressof(*opt) : nullptr;",
+    );
+    writeln!(out, "}}");
 }

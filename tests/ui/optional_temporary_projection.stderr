@@ -1,0 +1,15 @@
+error[E0716]: temporary value dropped while borrowed
+  --> tests/ui/optional_temporary_projection.rs:27:25
+   |
+27 |     let node = get_node(ffi::make_optional_store(true, 1).get());
+   |                         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^       - temporary value is freed at the end of this statement
+   |                         |
+   |                         creates a temporary value which is freed while still in use
+28 |     let _ = node;
+   |             ---- borrow later used here
+   |
+help: consider using a `let` binding to create a longer lived value
+   |
+27 ~     let binding = ffi::make_optional_store(true, 1);
+28 ~     let node = get_node(binding.get());
+   |

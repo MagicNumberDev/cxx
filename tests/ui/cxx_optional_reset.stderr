@@ -1,0 +1,9 @@
+error[E0502]: cannot borrow `owned` as mutable because it is also borrowed as immutable
+  --> tests/ui/cxx_optional_reset.rs:13:16
+   |
+12 |     let node = owned.as_ref().unwrap().as_ref();
+   |                ----- immutable borrow occurs here
+13 |     ffi::reset(owned.pin_mut());
+   |                ^^^^^^^^^^^^^^^ mutable borrow occurs here
+14 |     assert!(node.is_some());
+   |             ---- immutable borrow later used here

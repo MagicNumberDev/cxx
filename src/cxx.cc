@@ -4,6 +4,12 @@
 #include <iostream>
 #include <memory>
 
+#if (defined(_MSVC_LANG) && _MSVC_LANG >= 201703L) ||                       \
+    (!defined(_MSVC_LANG) && __cplusplus >= 201703L)
+#include <optional>
+#define CXXBRIDGE1_RUNTIME_OPTIONAL 1
+#endif
+
 #ifdef __cpp_lib_bit_cast
 #include <bit>
 #endif
@@ -876,6 +882,50 @@ FOR_EACH_TRIVIAL_STD_VECTOR(STD_VECTOR_TRIVIAL_OPS)
 FOR_EACH_RUST_VEC(RUST_VEC_EXTERNS)
 FOR_EACH_SHARED_PTR(SHARED_PTR_OPS)
 } // extern "C"
+
+#ifdef CXXBRIDGE1_RUNTIME_OPTIONAL
+#define STD_OPTIONAL_OPS(RUST_TYPE, CXX_TYPE)                                  \
+  bool cxxbridge1$std$optional$##RUST_TYPE##$has_value(                        \
+      const std::optional<CXX_TYPE> &opt) noexcept {                           \
+    return opt.has_value();                                                    \
+  }                                                                            \
+  const CXX_TYPE *cxxbridge1$std$optional$##RUST_TYPE##$get(                   \
+      const std::optional<CXX_TYPE> &opt) noexcept {                           \
+    return opt.has_value() ? std::addressof(*opt) : nullptr;                   \
+  }                                                                            \
+  static_assert(                                                               \
+      sizeof(std::unique_ptr<std::optional<CXX_TYPE>>) == sizeof(void *), ""); \
+  static_assert(alignof(std::unique_ptr<std::optional<CXX_TYPE>>) ==           \
+                    alignof(void *),                                           \
+                "");                                                           \
+  void cxxbridge1$unique_ptr$std$optional$##RUST_TYPE##$null(                  \
+      std::unique_ptr<std::optional<CXX_TYPE>> *ptr) noexcept {                \
+    new (ptr) std::unique_ptr<std::optional<CXX_TYPE>>();                      \
+  }                                                                            \
+  void cxxbridge1$unique_ptr$std$optional$##RUST_TYPE##$raw(                   \
+      std::unique_ptr<std::optional<CXX_TYPE>> *ptr,                           \
+      std::optional<CXX_TYPE> *raw) noexcept {                                 \
+    new (ptr) std::unique_ptr<std::optional<CXX_TYPE>>(raw);                   \
+  }                                                                            \
+  const std::optional<CXX_TYPE> *                                              \
+  cxxbridge1$unique_ptr$std$optional$##RUST_TYPE##$get(                        \
+      const std::unique_ptr<std::optional<CXX_TYPE>> &ptr) noexcept {          \
+    return ptr.get();                                                          \
+  }                                                                            \
+  std::optional<CXX_TYPE> *                                                    \
+  cxxbridge1$unique_ptr$std$optional$##RUST_TYPE##$release(                    \
+      std::unique_ptr<std::optional<CXX_TYPE>> &ptr) noexcept {                \
+    return ptr.release();                                                      \
+  }                                                                            \
+  void cxxbridge1$unique_ptr$std$optional$##RUST_TYPE##$drop(                  \
+      std::unique_ptr<std::optional<CXX_TYPE>> *ptr) noexcept {                \
+    ptr->~unique_ptr();                                                        \
+  }
+
+extern "C" {
+FOR_EACH_STD_VECTOR(STD_OPTIONAL_OPS)
+} // extern "C"
+#endif
 
 namespace rust {
 inline namespace cxxbridge1 {

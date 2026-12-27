@@ -148,6 +148,33 @@ jobs:
           path: Cargo.lock
         continue-on-error: true
 
+  optional-reference:
+    name: Optional reference (${{matrix.std}})
+    needs: pre_ci
+    if: needs.pre_ci.outputs.continue
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        std: [c++20, c++26]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Check rejection on an older library
+        if: matrix.std == 'c++20'
+        run: |
+          if g++ -std=c++20 -fsyntax-only consumer/optional-ref/ref.cc 2>err; then exit 1; fi
+          grep -F 'requires __cpp_lib_optional' err
+      - name: Test reference specialization with libc++
+        if: matrix.std == 'c++26'
+        run: |
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | gpg --dearmor | sudo tee /usr/share/keyrings/llvm.gpg >/dev/null
+          echo 'deb [signed-by=/usr/share/keyrings/llvm.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-23 main' | sudo tee /etc/apt/sources.list.d/llvm.list
+          sudo apt-get update
+          sudo apt-get install -y clang-23 libc++-23-dev libc++abi-23-dev
+          clang++-23 -std=c++26 -stdlib=libc++ -shared -fPIC consumer/optional-ref/ref.cc -o liboptref.so
+          rustc --edition 2024 consumer/optional-ref/main.rs -L native=. -l dylib=optref -o optref-test
+          LD_LIBRARY_PATH=. ./optref-test
+
   wasi:
     name: WebAssembly
     needs: pre_ci

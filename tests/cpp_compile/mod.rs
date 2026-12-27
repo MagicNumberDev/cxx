@@ -88,26 +88,31 @@ impl Test {
     /// (Compilation errors will *not* result in a panic.)
     #[must_use]
     pub fn compile(&self) -> CompilationResult {
-        self.compile_impl(true)
+        self.compile_impl(true, None)
+    }
+
+    /// Compiles the `.cc` file generated in `Self::new` with the given C++
+    /// standard.
+    #[must_use]
+    pub fn compile_with_std(&self, std: &str) -> CompilationResult {
+        self.compile_impl(true, Some(std))
     }
 
     /// Compiles the `.cc` file generated in `Self::new` with C++ exceptions
     /// disabled.
     #[must_use]
     pub fn compile_without_exceptions(&self) -> CompilationResult {
-        self.compile_impl(false)
+        self.compile_impl(false, None)
     }
 
-    fn compile_impl(&self, exceptions: bool) -> CompilationResult {
+    fn compile_impl(&self, exceptions: bool, std: Option<&str>) -> CompilationResult {
         let mut build = cc::Build::new();
         build
             .include(self.temp_dir.path())
             .out_dir(self.temp_dir.path())
             .cpp(true);
 
-        // Arbitrarily using C++20 for now. If some test cases require a
-        // specific C++ standard, we can make this configurable.
-        build.std("c++20");
+        build.std(std.unwrap_or("c++20"));
 
         // Set info required by the `cc` crate.
         //
@@ -128,15 +133,24 @@ impl Test {
         // The `cc` crate does not currently expose the `Command` for building a
         // single C++ source file. Work around that by passing `-c <file.cc>`.
         let mut command = build.get_compiler().to_command();
-        if !exceptions {
-            // `cc` appends `CXXFLAGS` after the flags set on `Build`, so a
-            // `CXXFLAGS` that enables exceptions (CI passes `/EHsc` on
-            // Windows) would override the disabled model. Rebuild the command
-            // without the exception flags and put the disabled one last.
+        if !exceptions || std.is_some() {
+            // cc appends CXXFLAGS last. Only override the mode explicitly
+            // requested by this test, preserving the CI defaults otherwise.
             let mut filtered = process::Command::new(command.get_program());
             filtered.args(command.get_args().filter(|arg| {
                 let arg = arg.to_string_lossy();
-                !(arg.starts_with("/EH") || arg == "-fexceptions" || arg == "-fno-exceptions")
+                if std.is_some()
+                    && (arg.starts_with("-std=")
+                        || arg.starts_with("-std:")
+                        || arg.starts_with("/std:"))
+                {
+                    return false;
+                }
+                exceptions
+                    || !(arg.starts_with("/EH")
+                        || arg.starts_with("-EH")
+                        || arg == "-fexceptions"
+                        || arg == "-fno-exceptions")
             }));
             for (key, value) in command.get_envs() {
                 match value {
@@ -144,7 +158,16 @@ impl Test {
                     None => filtered.env_remove(key),
                 };
             }
-            filtered.arg(if msvc { "/EHs-c-" } else { "-fno-exceptions" });
+            if !exceptions {
+                filtered.arg(if msvc { "/EHs-c-" } else { "-fno-exceptions" });
+            }
+            if let Some(std) = std {
+                filtered.arg(if msvc {
+                    format!("/std:{std}")
+                } else {
+                    format!("-std={std}")
+                });
+            }
             command = filtered;
         }
         command

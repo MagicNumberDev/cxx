@@ -277,7 +277,14 @@ converted. `native` and `via` are checked against the codec's `Native` and
 allowed on functions declared in an `extern "C++"` block returning `Result`
 with C++ exceptions enabled. The same carrier rules as `#[cxx_return]` apply:
 explicit `native` requires an owning pointer or `Vec`; omitting it also allows
-by-value carriers and selects `Codec::Native`.
+by-value carriers and selects `Codec::Native`. `Codec::Native` may be a value
+or an lvalue reference (`T&` or `const T&`) in either direction. The shim
+moves a value `Native` and passes an lvalue reference `Native` as an lvalue, so
+overloads taking `T&` or `const T&` are selected by the declared native type.
+Rvalue-reference `Native` (`T&&`) is rejected by a generated `static_assert`.
+A reference returned by `lift`, or received by `lower`, must refer to storage
+whose lifetime the codec guarantees for that call; it must never refer to a
+local or parameter inside the codec.
 
 Arguments that move out of Rust, including any `UniquePtr` or `Box` passed as a
 raw pointer and any `SharedPtr` or Rust container passed indirectly, are first
@@ -341,6 +348,59 @@ takeover and exception rules as a native argument. A panic in the callback or
 in a captured destructor terminates the process rather than unwinding across
 the FFI boundary.
 
+### Codec lifetime contract
+
+A by-value `lift(Repr)` argument is destroyed before the target function runs.
+A consuming codec is correct when ownership moves into the native value, such
+as moving a `std::unique_ptr` into an owning native object. It is not correct
+when `Native` holds a view into `Repr`:
+
+```cpp
+struct Observe {
+    using Native = Ticket;                 // a view-like token
+    using Repr = std::unique_ptr<Owner>;
+    static Native lift(Repr owner) {
+        return Native{owner.get()};        // dangling once lift returns
+    }
+};
+```
+
+The parameter `owner` is destroyed when `lift` returns, so the pointer stored
+in the returned `Ticket` is already dangling when the C++ target is called.
+Keeping the `Native` local alive longer does not help: it is the view target,
+not the view object, that determines the lifetime. The same applies to
+`rust::String`, `rust::Vec`, `rust::Slice`, and string or span views into them,
+as well as to `lower` returning a view into a temporary native object.
+
+For views, use an explicit C++ shim in the header and pass the owning carrier
+without `#[cxx_arg]`. Construct the storage at its final address first, create
+the view from that stable storage, call the original target, copy any result
+that must outlive the call, and only then release the storage. An RAII owner
+makes this exception-safe:
+
+```cpp
+bool observe_safe(std::unique_ptr<Owner> owner) {
+    alignas(Owner) unsigned char storage[sizeof(Owner)];
+    Owner *stored = new (storage) Owner(std::move(*owner));
+    owner.reset();
+    struct Guard {
+        Owner *p;
+        ~Guard() { p->~Owner(); }
+    } guard{stored};
+    Ticket ticket{stored};          // stable for the whole call
+    return target(ticket);          // target sees live storage
+}
+```
+
+The same pattern covers strings and byte slices: build the `std::string` or
+`std::vector` in final storage, create the `std::string_view` or byte view,
+call the target, copy the result before the storage dies, and release storage
+once. Test short and long strings, empty strings, embedded NUL bytes and empty
+slices. If the target may retain the view beyond the call, a temporary is not
+enough: transfer or store the owner for the required lifetime, or do not
+expose a safe wrapper. A declaration alone cannot prove that a target does not
+retain its argument. Existing consuming `lift` codecs remain supported.
+
 ## Optional values
 
 `std::optional` is not built into the bridge. It is expressed with the codec
@@ -393,8 +453,45 @@ fn roundtrip(value: UniquePtr<MoveOnly>) -> Result<UniquePtr<MoveOnly>>;
 ```
 
 The shared struct's layout is not the layout of `std::optional<T>` and the two
-are never `transmute`d; only the codec converts between them. `std::optional<T&>`
-has no supported carrier. `std::optional<std::shared_ptr<T>>` must not be
+are never `transmute`d; only the codec converts between them. O1 has no built-in carrier for `std::optional<T&>`. A codec can still
+name a concrete native reference specialization. The generator cannot audit
+hidden borrows in arbitrary `Codec::Native` types. `std::optional<std::shared_ptr<T>>` must not be
 represented by a single nullable `SharedPtr`, because absence and a present but
 empty pointer are different states; that combination needs an explicit tag in a
 later version.
+
+## Borrowing `std::optional<T>`
+
+Compile the bridge as C++17 or later and enable the `c++17` or `c++20` feature
+of `cxx` for standard elements. A bridge declaration such as
+`fn number(self: &Store) -> &CxxOptional<i32>` binds a native
+`const std::optional<std::int32_t>&`. Use `is_some()`, `is_none()` and
+`as_ref()` to inspect the original storage. `CxxString` exposes bytes, which
+need not be UTF-8. An opaque C++ element need not be copyable or movable.
+
+The owner must keep the container and its element alive and stable throughout
+the borrow, including across callbacks. Exclude concurrent writes and resets
+through C++ aliases. Return an owned snapshot if this cannot be guaranteed.
+`Option<&T>` cannot reconstruct the native container. Use a codec for by-value
+conversion. For aliases, put `impl CxxOptional<Node> {}` in the bridge defining
+`Node` and share that type across modules. Choose one spelling per native type.
+The checker rejects a matching named instance in the same bridge, but cannot
+see unrelated modules or resolve arbitrary C++ typedefs.
+
+Use `Result<UniquePtr<CxxOptional<Node>>>` for a throwing C++ factory that
+returns `std::unique_ptr<std::optional<Node>>`. `owner.as_ref()` checks the
+pointer. `owner.as_ref().and_then(|opt| opt.as_ref())` flattens the two
+absence states only if that is intended. For a type shared across bridges,
+request `impl UniquePtr<CxxOptional<Node>> {}` alongside the element impl in
+the defining bridge. Moving a handle preserves the element address. Dropping
+it destroys the container and any live element. This grants no right to move
+an element out of its storage.
+
+The isolated `consumer/optional-ref` example requires the C++26 library
+feature `__cpp_lib_optional >= 202506L` after including `<optional>`. The
+native function still takes and returns `std::optional<const int32_t&>` by
+value. A synchronous shim transports nullable pointers to the real owners.
+Copies may alias and assignment may rebind. Even a const wrapper around a
+mutable reference permits writes through that reference. No exclusive Rust
+borrow follows from ownership of the wrapper. This example requires no
+change to the normal C++17 consumer or to the bridge ABI.

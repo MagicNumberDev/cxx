@@ -1050,6 +1050,108 @@ ArgBox<ArgNode> c_arg_lower_throws(ArgBox<ArgNode> value) {
   return ArgBox<ArgNode>(ArgNode(0));
 }
 
+namespace {
+std::int32_t arg_ref_slot = 0;
+bool arg_ref_address_matches = false;
+std::size_t arg_ref_overload = 0;
+std::size_t arg_lower_address_matches = 0;
+} // namespace
+
+MutableRefArgCodec::Native MutableRefArgCodec::lift(Repr value) {
+  arg_ref_slot = static_cast<std::int32_t>(value);
+  return arg_ref_slot;
+}
+
+ConstRefArgCodec::Native ConstRefArgCodec::lift(Repr value) {
+  arg_ref_slot = static_cast<std::int32_t>(value);
+  return arg_ref_slot;
+}
+
+ThrowingRefArgCodec::Native ThrowingRefArgCodec::lift(Repr value) {
+  if (value == 0) {
+    throw std::runtime_error("ref lift threw");
+  }
+  arg_ref_slot = static_cast<std::int32_t>(value);
+  return arg_ref_slot;
+}
+
+ConstRefArgReturnCodec::Repr ConstRefArgReturnCodec::lower(Native value) {
+  if (std::addressof(value) == std::addressof(arg_ref_slot)) {
+    ++arg_lower_address_matches;
+  }
+  return value;
+}
+
+MutableRefArgReturnCodec::Repr MutableRefArgReturnCodec::lower(Native value) {
+  if (std::addressof(value) == std::addressof(arg_ref_slot)) {
+    ++arg_lower_address_matches;
+  }
+  return value;
+}
+
+void c_arg_ref_target(std::int32_t &value) {
+  ++arg_target_calls;
+  arg_ref_overload = 1;
+  arg_ref_address_matches = std::addressof(value) == std::addressof(arg_ref_slot);
+  value += 1;
+  arg_last_id = static_cast<std::size_t>(value);
+}
+
+void c_arg_ref_target_throws(std::int32_t &value) {
+  ++arg_target_calls;
+  arg_ref_overload = 2;
+  arg_ref_address_matches = std::addressof(value) == std::addressof(arg_ref_slot);
+  value += 1;
+  throw std::runtime_error("ref target threw");
+}
+
+void c_arg_ref_lift_throws(std::int32_t &value) {
+  (void)value;
+  ++arg_target_calls;
+  arg_ref_overload = 4;
+}
+
+void c_arg_ref_target(std::int32_t &&value) {
+  ++arg_target_calls;
+  arg_ref_overload = 3;
+  arg_ref_address_matches = false;
+  arg_last_id = static_cast<std::size_t>(value);
+}
+
+std::int32_t c_arg_const_ref_target(const std::int32_t &value) {
+  ++arg_target_calls;
+  arg_ref_overload = 1;
+  arg_ref_address_matches = std::addressof(value) == std::addressof(arg_ref_slot);
+  return value;
+}
+
+std::int32_t c_arg_const_ref_target(std::int32_t &&value) {
+  ++arg_target_calls;
+  arg_ref_overload = 2;
+  arg_ref_address_matches = false;
+  return value;
+}
+
+std::int32_t c_arg_ref_slot() { return arg_ref_slot; }
+
+std::size_t c_arg_ref_address_matches() {
+  return arg_ref_address_matches ? 1 : 0;
+}
+
+std::size_t c_arg_ref_overload() { return arg_ref_overload; }
+
+std::size_t c_arg_lower_address_matches() { return arg_lower_address_matches; }
+
+const std::int32_t &c_arg_ref_return_const(std::uint32_t value) {
+  arg_ref_slot = static_cast<std::int32_t>(value);
+  return arg_ref_slot;
+}
+
+std::int32_t &c_arg_ref_return_mut(std::uint32_t value) {
+  arg_ref_slot = static_cast<std::int32_t>(value);
+  return arg_ref_slot;
+}
+
 TransformFn::Native TransformFn::lift(TransformFn::Repr value) {
   auto shared = std::make_shared<rust::Box<Transform>>(std::move(value));
   return [shared](std::int32_t n) -> std::int32_t {

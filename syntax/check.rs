@@ -2,6 +2,7 @@ use crate::syntax::atom::Atom::{self, *};
 use crate::syntax::message::Message;
 use crate::syntax::report::Errors;
 use crate::syntax::set::UnorderedSet;
+use crate::syntax::template::InstanceArg;
 use crate::syntax::visit::{self, Visit};
 use crate::syntax::{
     Api, Array, Enum, ExternFn, ExternType, FnKind, Impl, Lang, Lifetimes, NamedType, NativeReturn,
@@ -59,6 +60,7 @@ fn do_typecheck(cx: &mut Check) {
             Type::Array(array) => check_type_array(cx, array),
             Type::Fn(ty) => check_type_fn(cx, ty),
             Type::SliceRef(ty) => check_type_slice_ref(cx, ty),
+            Type::CxxOptional(ty) => check_type_cxx_optional(cx, ty),
             Type::Str(_) | Type::Void(_) => {}
         }
     }
@@ -186,7 +188,7 @@ fn check_type_unique_ptr(cx: &mut Check, ptr: &Ty1) {
             None | Some(CxxString) => return,
             _ => {}
         }
-    } else if let Type::CxxVector(_) = &ptr.inner {
+    } else if matches!(&ptr.inner, Type::CxxVector(_) | Type::CxxOptional(_)) {
         return;
     }
 
@@ -271,6 +273,89 @@ fn check_type_cxx_vector(cx: &mut Check, ptr: &Ty1) {
     cx.error(ptr, "unsupported vector element type");
 }
 
+fn check_type_cxx_optional(cx: &mut Check, ptr: &Ty1) {
+    // Preserve pre-extension bridges with an opaque type named CxxOptional.
+    // Only a bridge using the new generic syntax needs an unambiguous name.
+    if cx.types.try_resolve(&ptr.name).is_some() {
+        cx.error(
+            ptr,
+            "CxxOptional<T> conflicts with a declared type named CxxOptional",
+        );
+        return;
+    }
+    let Type::Ident(ident) = &ptr.inner else {
+        cx.error(ptr, "unsupported optional element type");
+        return;
+    };
+    if cx.types.rust.contains(&ident.rust) {
+        cx.error(
+            ptr,
+            "C++ optional containing a Rust type is not supported yet",
+        );
+        return;
+    }
+    if cx.types.templates.contains_key(&ident.rust) {
+        // check_type_ident reports that the element is a template.
+        return;
+    }
+    match Atom::from(&ident.rust) {
+        None => {
+            if !cx.types.structs.contains_key(&ident.rust)
+                && !cx.types.enums.contains_key(&ident.rust)
+                && !cx.types.cxx.contains(&ident.rust)
+                && !cx.types.aliases.contains_key(&ident.rust)
+            {
+                cx.error(ptr, "unsupported optional element type");
+                return;
+            }
+            check_optional_mixing(cx, ptr, &ident.rust);
+        }
+        Some(
+            U8 | U16 | U32 | U64 | Usize | I8 | I16 | I32 | I64 | Isize | F32 | F64 | CxxString,
+        ) => {}
+        Some(Bool | Char | RustString) => {
+            cx.error(ptr, "unsupported optional element type");
+        }
+    }
+}
+
+// A named `#[cxx_instance(optional<T>)]` and `CxxOptional<T>` denote the
+// same native std::optional<T>. Using both would emit two unrelated Rust
+// types with ambiguous ownership operations, so reject the mix explicitly.
+fn check_optional_mixing(cx: &mut Check, span: &Ty1, element: &Ident) {
+    let element_symbol = if let Some(&index) = cx.types.instance_index.get(element) {
+        cx.types.instances[index].symbol.clone()
+    } else if let Some(resolution) = cx.types.try_resolve(element) {
+        resolution.name.to_symbol()
+    } else {
+        return;
+    };
+    for instance in &cx.types.instances {
+        if instance.template.namespace.iter().count() == 1
+            && instance
+                .template
+                .namespace
+                .iter()
+                .next()
+                .is_some_and(|ns| ns == "std")
+            && instance.template.cxx == *"optional"
+            && instance.args.len() == 1
+        {
+            let arg_symbol = match &instance.args[0] {
+                InstanceArg::Type(pair) => pair.to_symbol(),
+                InstanceArg::Instance(index) => cx.types.instances[*index].symbol.clone(),
+            };
+            if arg_symbol == element_symbol {
+                cx.error(
+                    span,
+                    "CxxOptional<T> and a named #[cxx_instance(std::optional<T>)] refer to the same native type; use one spelling",
+                );
+                return;
+            }
+        }
+    }
+}
+
 fn check_type_ref(cx: &mut Check, ty: &Ref) {
     if ty.mutable
         && !ty.pinned
@@ -285,6 +370,7 @@ fn check_type_ref(cx: &mut Check, ty: &Ref) {
                 Some(ident.rust.to_string())
             }
             Type::CxxVector(_) => Some("CxxVector<...>".to_owned()),
+            Type::CxxOptional(_) => Some("CxxOptional<...>".to_owned()),
             _ => None,
         }
     {
@@ -817,12 +903,21 @@ fn check_api_impl(cx: &mut Check, imp: &Impl) {
     }
 
     match ty {
+        Type::UniquePtr(ty) if matches!(&ty.inner, Type::CxxOptional(_)) => {
+            if let Type::CxxOptional(opt) = &ty.inner
+                && let Type::Ident(inner) = &opt.inner
+                && Atom::from(&inner.rust).is_some()
+            {
+                cx.error(imp, "unsupported Self type of explicit impl");
+            }
+        }
         Type::RustBox(ty)
         | Type::RustVec(ty)
         | Type::UniquePtr(ty)
         | Type::SharedPtr(ty)
         | Type::WeakPtr(ty)
-        | Type::CxxVector(ty) => {
+        | Type::CxxVector(ty)
+        | Type::CxxOptional(ty) => {
             if let Type::Ident(inner) = &ty.inner {
                 // Reject `impl Vec<u8>` and other built-in impls.
                 if Atom::from(&inner.rust).is_some() {
@@ -949,7 +1044,7 @@ fn is_unsized(types: &Types, ty: &Type) -> bool {
                 || types.rust.contains(ident)
         }
         Type::Array(array) => is_unsized(types, &array.inner),
-        Type::CxxVector(_) | Type::Fn(_) | Type::Void(_) => true,
+        Type::CxxVector(_) | Type::CxxOptional(_) | Type::Fn(_) | Type::Void(_) => true,
         Type::RustBox(_)
         | Type::RustVec(_)
         | Type::UniquePtr(_)
@@ -1026,6 +1121,7 @@ fn describe(types: &Types, ty: &Type) -> String {
         Type::Ptr(_) => "raw pointer".to_owned(),
         Type::Str(_) => "&str".to_owned(),
         Type::CxxVector(_) => "C++ vector".to_owned(),
+        Type::CxxOptional(_) => "C++ optional".to_owned(),
         Type::SliceRef(_) => "slice".to_owned(),
         Type::Fn(_) => "function pointer".to_owned(),
         Type::Void(_) => "()".to_owned(),

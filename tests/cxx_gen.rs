@@ -465,7 +465,10 @@ fn test_callback_arg() {
     assert!(implementation.contains(
         "::demo::TransformFn::Native native$transform = ::demo::TransformFn::lift(::std::move(arg$transform));",
     ));
-    assert!(implementation.contains("install$(::std::move(native$transform));"));
+    assert!(
+        implementation
+            .contains("install$(::std::forward<::demo::TransformFn::Native>(native$transform));",)
+    );
 }
 
 const BRIDGE7: &str = r#"
@@ -513,6 +516,141 @@ fn test_native_less_codec() {
         "::demo::OptCodec::Native native$value = ::demo::OptCodec::lift(::std::move(arg$value));",
     ));
     assert!(implementation.contains(
-        "new (return$) ::demo::OptInt(::demo::OptCodec::lower(roundtrip$(::std::move(native$value))));",
+        "new (return$) ::demo::OptInt(::demo::OptCodec::lower(roundtrip$(::std::forward<::demo::OptCodec::Native>(native$value))));",
     ));
+}
+
+const BRIDGE_OPTIONAL: &str = r#"
+    #[cxx::bridge(namespace = "demo")]
+    mod ffi {
+        unsafe extern "C++" {
+            include!("demo/types.hpp");
+
+            type Node;
+
+            fn scalar(opt: &CxxOptional<i32>) -> bool;
+            fn text(opt: &CxxOptional<CxxString>) -> bool;
+            fn node(opt: &CxxOptional<Node>) -> bool;
+        }
+    }
+"#;
+
+#[test]
+fn test_cxx_optional() {
+    let generated =
+        generate_header_and_cc(BRIDGE_OPTIONAL.parse().unwrap(), &Opt::default()).unwrap();
+    let header = str::from_utf8(&generated.header).unwrap();
+    let implementation = str::from_utf8(&generated.implementation).unwrap();
+
+    // CxxOptional uses the optional header only when requested and keeps the
+    // extension header check and C++17 guard in both generated files.
+    for output in [header, implementation] {
+        assert!(output.contains("#include \"rust/cxx.h\""));
+        assert!(output.contains("CXXBRIDGE1_EXTENSIONS_VERSION"));
+        assert!(output.contains("#include <optional>"));
+        assert!(output.contains("CxxOptional<T> requires C++17 or later"));
+    }
+    assert!(implementation.contains("::std::optional<::std::int32_t>"));
+    assert!(implementation.contains("::std::optional<::std::string>"));
+    assert!(implementation.contains("::std::optional<::demo::Node>"));
+    // The operation is emitted for the local opaque element; standard
+    // elements use the shared runtime operations and emit none per bridge.
+    assert!(implementation.contains("cxxbridge1$std$optional$demo$Node$has_value("));
+    assert!(implementation.contains("cxxbridge1$std$optional$demo$Node$get("));
+    assert!(!implementation.contains("cxxbridge1$std$optional$i32$has_value("));
+    assert!(!implementation.contains("cxxbridge1$std$optional$string$has_value("));
+}
+
+#[test]
+fn test_cxx_optional_mixing_rejected() {
+    let source = indoc::indoc! {r#"
+        #[cxx::bridge(namespace = "demo")]
+        mod ffi {
+            unsafe extern "C++" {
+                include!("demo/types.hpp");
+                type Node;
+                #[namespace = "std"]
+                #[cxx_template]
+                type optional<T>;
+                #[cxx_instance(optional<Node>)]
+                type NamedOpt;
+                fn named(opt: &NamedOpt);
+                fn builtin(opt: &CxxOptional<Node>);
+            }
+        }
+    "#};
+    let Err(err) = generate_header_and_cc(source.parse().unwrap(), &Opt::default()) else {
+        panic!("accepted two spellings of the same native optional");
+    };
+    assert!(
+        err.to_string()
+            .contains("refer to the same native type; use one spelling"),
+        "{err}",
+    );
+}
+
+#[test]
+fn test_cxx_optional_absent_from_old_bridge() {
+    let source = BRIDGE0.parse().unwrap();
+    let generated = generate_header_and_cc(source, &Opt::default()).unwrap();
+    let output = str::from_utf8(&generated.implementation).unwrap();
+    assert!(!output.contains("#include <optional>"));
+}
+
+#[test]
+fn test_cxx_optional_separate_ownership() {
+    let generate = |source: &str| {
+        let generated = generate_header_and_cc(source.parse().unwrap(), &Opt::default()).unwrap();
+        String::from_utf8(generated.implementation).unwrap()
+    };
+    let drop_symbol = "cxxbridge1$unique_ptr$std$optional$demo$Node$drop(";
+    assert!(!generate(BRIDGE_OPTIONAL).contains(drop_symbol));
+    let owned = generate(&BRIDGE_OPTIONAL.replace(
+        "fn node(opt: &CxxOptional<Node>) -> bool;",
+        "fn make() -> Result<UniquePtr<CxxOptional<Node>>>;",
+    ));
+    assert_eq!(owned.matches(drop_symbol).count(), 1);
+    assert!(owned.contains("cxxbridge1$std$optional$demo$Node$get("));
+    assert!(!owned.contains("cxxbridge1$unique_ptr$std$optional$demo$Node$uninit"));
+}
+
+#[test]
+fn test_optional_cfg_namespaces_and_legacy_name() {
+    let source = r#"
+        #[cxx::bridge]
+        mod ffi {
+            unsafe extern "C++" {
+                #[namespace = "a"]
+                #[cxx_name = "Node"]
+                type First;
+                #[namespace = "b"]
+                #[cxx_name = "Node"]
+                type Second;
+                #[cfg(cxx_templates)]
+                fn inspect(a: &CxxOptional<First>, b: &CxxOptional<Second>);
+            }
+        }
+    "#;
+    for enabled in [false, true] {
+        let mut opt = Opt::default();
+        opt.cfg_evaluator = Box::new(TemplateCfg(enabled));
+        let generated = generate_header_and_cc(source.parse().unwrap(), &opt).unwrap();
+        let cc = str::from_utf8(&generated.implementation).unwrap();
+        assert_eq!(cc.contains("#include <optional>"), enabled);
+        assert_eq!(cc.contains("$optional$a$Node$get("), enabled);
+        assert_eq!(cc.contains("$optional$b$Node$get("), enabled);
+    }
+    let legacy = r#"
+        #[cxx::bridge]
+        mod ffi {
+            unsafe extern "C++" {
+                type CxxOptional;
+                fn observe(x: &CxxOptional);
+            }
+        }
+    "#;
+    let generated = generate_header_and_cc(legacy.parse().unwrap(), &Opt::default()).unwrap();
+    let cc = str::from_utf8(&generated.implementation).unwrap();
+    assert!(cc.contains("::CxxOptional const &"));
+    assert!(!cc.contains("#include <optional>"));
 }

@@ -443,6 +443,52 @@ void c_arg_deny_null(ArgBox<ArgNode> value);
 ArgBox<ArgNode> c_arg_roundtrip(ArgBox<ArgNode> value);
 ArgBox<ArgNode> c_arg_lower_throws(ArgBox<ArgNode> value);
 
+// Reference-valued codecs. The native reference points at a stable external
+// slot: lift returns an lvalue reference and the shim must pass it as one,
+// while lower copies from the reference immediately.
+struct MutableRefArgCodec {
+  using Native = std::int32_t &;
+  using Repr = std::uint32_t;
+  static Native lift(Repr value);
+};
+
+struct ConstRefArgCodec {
+  using Native = const std::int32_t &;
+  using Repr = std::uint32_t;
+  static Native lift(Repr value);
+};
+
+struct ThrowingRefArgCodec {
+  using Native = std::int32_t &;
+  using Repr = std::uint32_t;
+  static Native lift(Repr value);
+};
+
+struct ConstRefArgReturnCodec {
+  using Native = const std::int32_t &;
+  using Repr = std::int32_t;
+  static Repr lower(Native value);
+};
+
+struct MutableRefArgReturnCodec {
+  using Native = std::int32_t &;
+  using Repr = std::int32_t;
+  static Repr lower(Native value);
+};
+
+void c_arg_ref_target(std::int32_t &value);
+void c_arg_ref_target_throws(std::int32_t &value);
+void c_arg_ref_lift_throws(std::int32_t &value);
+void c_arg_ref_target(std::int32_t &&value);
+std::int32_t c_arg_const_ref_target(const std::int32_t &value);
+std::int32_t c_arg_const_ref_target(std::int32_t &&value);
+std::int32_t c_arg_ref_slot();
+std::size_t c_arg_ref_address_matches();
+std::size_t c_arg_ref_overload();
+std::size_t c_arg_lower_address_matches();
+const std::int32_t &c_arg_ref_return_const(std::uint32_t value);
+std::int32_t &c_arg_ref_return_mut(std::uint32_t value);
+
 // Owning callbacks. `Transform` is the Rust opaque context holding the
 // closure; `TransformFn` wraps a `rust::Box<Transform>` into a
 // `std::function` whose copies share that one context.

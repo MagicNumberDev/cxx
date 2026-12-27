@@ -130,6 +130,22 @@ fn expand(ffi: Module, doc: Doc, attrs: OtherAttrs, apis: &[Api], types: &Types)
             ImplKey::CxxVector(ident) => {
                 expanded.extend(expand_cxx_vector(ident, conditional_impl, types));
             }
+            ImplKey::OwnedOptional(key) => {
+                let ownership =
+                    container_unique_ptr(key, conditional_impl, types, "optional", "CxxOptional");
+                let (generics, inner) = generics::split_for_impl(key, conditional_impl, types);
+                let cfg = conditional_impl.cfg.into_attr();
+                expanded.extend(quote_spanned! {key.end_span=>
+                    #cfg
+                    #[automatically_derived]
+                    unsafe impl #generics ::cxx::optional::OptionalOwner for #inner {
+                        #ownership
+                    }
+                });
+            }
+            ImplKey::CxxOptional(ident) => {
+                expanded.extend(expand_cxx_optional(ident, conditional_impl, types));
+            }
         }
     }
 
@@ -2159,13 +2175,7 @@ fn expand_cxx_vector(
     let link_reserve = format!("{}reserve", prefix);
     let link_push_back = format!("{}push_back", prefix);
     let link_pop_back = format!("{}pop_back", prefix);
-    let unique_ptr_prefix = format!("cxxbridge1$unique_ptr$std$vector${}$", key.symbol);
-    let link_unique_ptr_null = format!("{}null", unique_ptr_prefix);
-    let link_unique_ptr_raw = format!("{}raw", unique_ptr_prefix);
-    let link_unique_ptr_get = format!("{}get", unique_ptr_prefix);
-    let link_unique_ptr_release = format!("{}release", unique_ptr_prefix);
-    let link_unique_ptr_drop = format!("{}drop", unique_ptr_prefix);
-
+    let ownership = container_unique_ptr(key, conditional_impl, types, "vector", "CxxVector");
     let name = generics::concise_rust_name(key.inner);
     let (impl_generics, inner_with_generics) =
         generics::split_for_impl(key, conditional_impl, types);
@@ -2279,50 +2289,123 @@ fn expand_cxx_vector(
                 }
             }
             #by_value_methods
-            fn __unique_ptr_null() -> ::cxx::core::mem::MaybeUninit<*mut ::cxx::core::ffi::c_void> {
-                unsafe extern "C" {
-                    #[link_name = #link_unique_ptr_null]
-                    fn __unique_ptr_null(this: *mut ::cxx::core::mem::MaybeUninit<*mut ::cxx::core::ffi::c_void>);
-                }
-                let mut repr = ::cxx::core::mem::MaybeUninit::uninit();
-                unsafe {
-                    __unique_ptr_null(&raw mut repr);
-                }
-                repr
+            #ownership
+        }
+    }
+}
+
+fn container_unique_ptr(
+    key: &NamedImplKey,
+    conditional_impl: &ConditionalImpl,
+    types: &Types,
+    container: &str,
+    rust_type: &str,
+) -> TokenStream {
+    let rust_type = format_ident!("{}", rust_type);
+    let (impl_generics, inner_with_generics) =
+        generics::split_for_impl(key, conditional_impl, types);
+    let unique_ptr_prefix = format!("cxxbridge1$unique_ptr$std${container}${}$", key.symbol);
+    let link_unique_ptr_null = format!("{}null", unique_ptr_prefix);
+    let link_unique_ptr_raw = format!("{}raw", unique_ptr_prefix);
+    let link_unique_ptr_get = format!("{}get", unique_ptr_prefix);
+    let link_unique_ptr_release = format!("{}release", unique_ptr_prefix);
+    let link_unique_ptr_drop = format!("{}drop", unique_ptr_prefix);
+
+    quote_spanned! {key.end_span=>
+        fn __unique_ptr_null() -> ::cxx::core::mem::MaybeUninit<*mut ::cxx::core::ffi::c_void> {
+            unsafe extern "C" {
+                #[link_name = #link_unique_ptr_null]
+                fn __unique_ptr_null(this: *mut ::cxx::core::mem::MaybeUninit<*mut ::cxx::core::ffi::c_void>);
             }
-            unsafe fn __unique_ptr_raw(raw: *mut ::cxx::CxxVector<Self>) -> ::cxx::core::mem::MaybeUninit<*mut ::cxx::core::ffi::c_void> {
-                unsafe extern "C" {
-                    #[link_name = #link_unique_ptr_raw]
-                    fn __unique_ptr_raw #impl_generics(this: *mut ::cxx::core::mem::MaybeUninit<*mut ::cxx::core::ffi::c_void>, raw: *mut ::cxx::CxxVector<#inner_with_generics>);
-                }
-                let mut repr = ::cxx::core::mem::MaybeUninit::uninit();
-                unsafe {
-                    __unique_ptr_raw(&raw mut repr, raw);
-                }
-                repr
+            let mut repr = ::cxx::core::mem::MaybeUninit::uninit();
+            unsafe {
+                __unique_ptr_null(&raw mut repr);
             }
-            unsafe fn __unique_ptr_get(repr: ::cxx::core::mem::MaybeUninit<*mut ::cxx::core::ffi::c_void>) -> *const ::cxx::CxxVector<Self> {
-                unsafe extern "C" {
-                    #[link_name = #link_unique_ptr_get]
-                    fn __unique_ptr_get #impl_generics(this: *const ::cxx::core::mem::MaybeUninit<*mut ::cxx::core::ffi::c_void>) -> *const ::cxx::CxxVector<#inner_with_generics>;
-                }
-                unsafe { __unique_ptr_get(&raw const repr) }
+            repr
+        }
+        unsafe fn __unique_ptr_raw(raw: *mut ::cxx::#rust_type<Self>) -> ::cxx::core::mem::MaybeUninit<*mut ::cxx::core::ffi::c_void> {
+            unsafe extern "C" {
+                #[link_name = #link_unique_ptr_raw]
+                fn __unique_ptr_raw #impl_generics(this: *mut ::cxx::core::mem::MaybeUninit<*mut ::cxx::core::ffi::c_void>, raw: *mut ::cxx::#rust_type<#inner_with_generics>);
             }
-            unsafe fn __unique_ptr_release(mut repr: ::cxx::core::mem::MaybeUninit<*mut ::cxx::core::ffi::c_void>) -> *mut ::cxx::CxxVector<Self> {
-                unsafe extern "C" {
-                    #[link_name = #link_unique_ptr_release]
-                    fn __unique_ptr_release #impl_generics(this: *mut ::cxx::core::mem::MaybeUninit<*mut ::cxx::core::ffi::c_void>) -> *mut ::cxx::CxxVector<#inner_with_generics>;
-                }
-                unsafe { __unique_ptr_release(&raw mut repr) }
+            let mut repr = ::cxx::core::mem::MaybeUninit::uninit();
+            unsafe {
+                __unique_ptr_raw(&raw mut repr, raw);
             }
-            unsafe fn __unique_ptr_drop(mut repr: ::cxx::core::mem::MaybeUninit<*mut ::cxx::core::ffi::c_void>) {
+            repr
+        }
+        unsafe fn __unique_ptr_get(repr: ::cxx::core::mem::MaybeUninit<*mut ::cxx::core::ffi::c_void>) -> *const ::cxx::#rust_type<Self> {
+            unsafe extern "C" {
+                #[link_name = #link_unique_ptr_get]
+                fn __unique_ptr_get #impl_generics(this: *const ::cxx::core::mem::MaybeUninit<*mut ::cxx::core::ffi::c_void>) -> *const ::cxx::#rust_type<#inner_with_generics>;
+            }
+            unsafe { __unique_ptr_get(&raw const repr) }
+        }
+        unsafe fn __unique_ptr_release(mut repr: ::cxx::core::mem::MaybeUninit<*mut ::cxx::core::ffi::c_void>) -> *mut ::cxx::#rust_type<Self> {
+            unsafe extern "C" {
+                #[link_name = #link_unique_ptr_release]
+                fn __unique_ptr_release #impl_generics(this: *mut ::cxx::core::mem::MaybeUninit<*mut ::cxx::core::ffi::c_void>) -> *mut ::cxx::#rust_type<#inner_with_generics>;
+            }
+            unsafe { __unique_ptr_release(&raw mut repr) }
+        }
+        unsafe fn __unique_ptr_drop(mut repr: ::cxx::core::mem::MaybeUninit<*mut ::cxx::core::ffi::c_void>) {
+            unsafe extern "C" {
+                #[link_name = #link_unique_ptr_drop]
+                fn __unique_ptr_drop(this: *mut ::cxx::core::mem::MaybeUninit<*mut ::cxx::core::ffi::c_void>);
+            }
+            unsafe {
+                __unique_ptr_drop(&raw mut repr);
+            }
+        }
+    }
+}
+
+fn expand_cxx_optional(
+    key: &NamedImplKey,
+    conditional_impl: &ConditionalImpl,
+    types: &Types,
+) -> TokenStream {
+    let prefix = format!("cxxbridge1$std$optional${}$", key.symbol);
+    let link_has_value = format!("{}has_value", prefix);
+    let link_get = format!("{}get", prefix);
+
+    let name = generics::concise_rust_name(key.inner);
+    let (impl_generics, inner_with_generics) =
+        generics::split_for_impl(key, conditional_impl, types);
+
+    let cfg = conditional_impl.cfg.into_attr();
+    let begin_span = conditional_impl
+        .explicit_impl
+        .map_or(key.begin_span, |explicit| explicit.impl_token.span);
+    let end_span = conditional_impl
+        .explicit_impl
+        .map_or(key.end_span, |explicit| explicit.brace_token.span.join());
+    let unsafe_token = format_ident!("unsafe", span = begin_span);
+
+    quote_spanned! {end_span=>
+        #cfg
+        #[automatically_derived]
+        #unsafe_token impl #impl_generics ::cxx::optional::OptionalElement for #inner_with_generics {
+            fn __typename(f: &mut ::cxx::core::fmt::Formatter<'_>) -> ::cxx::core::fmt::Result {
+                f.write_str(#name)
+            }
+            fn __has_value(opt: &::cxx::CxxOptional<Self>) -> ::cxx::core::primitive::bool {
                 unsafe extern "C" {
-                    #[link_name = #link_unique_ptr_drop]
-                    fn __unique_ptr_drop(this: *mut ::cxx::core::mem::MaybeUninit<*mut ::cxx::core::ffi::c_void>);
+                    #[link_name = #link_has_value]
+                    fn __has_value #impl_generics(
+                        opt: &::cxx::CxxOptional<#inner_with_generics>,
+                    ) -> ::cxx::core::primitive::bool;
                 }
-                unsafe {
-                    __unique_ptr_drop(&raw mut repr);
+                unsafe { __has_value(opt) }
+            }
+            unsafe fn __get(opt: &::cxx::CxxOptional<Self>) -> *const Self {
+                unsafe extern "C" {
+                    #[link_name = #link_get]
+                    fn __get #impl_generics(
+                        opt: &::cxx::CxxOptional<#inner_with_generics>,
+                    ) -> *const ::cxx::core::ffi::c_void;
                 }
+                unsafe { __get(opt).cast::<Self>() }
             }
         }
     }

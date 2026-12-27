@@ -759,7 +759,7 @@ fn test_optional_int_codec() {
           static Repr lower(Native value);
         };
     "});
-    test.compile().assert_success();
+    test.compile_with_std("c++20").assert_success();
 }
 
 #[test]
@@ -772,7 +772,7 @@ fn test_optional_return_repr_mismatch() {
           static OptInt lower(Native value);
         };
     "});
-    let err_msg = test.compile().expect_single_error();
+    let err_msg = test.compile_with_std("c++20").expect_single_error();
     assert!(
         err_msg.contains("Codec::Repr must be the bridge return type"),
         "{err_msg}",
@@ -789,7 +789,7 @@ fn test_optional_return_lower_mismatch() {
           static Repr lower(const Native &value);
         };
     "});
-    let err_msg = test.compile().expect_single_error();
+    let err_msg = test.compile_with_std("c++20").expect_single_error();
     assert!(
         err_msg.contains("Codec::lower must be Repr(Native)"),
         "{err_msg}",
@@ -845,4 +845,181 @@ fn test_extension_requires_matching_header() {
     );
     test.compile()
         .expect_error_containing("cxx extensions protocol version mismatch");
+}
+
+fn native_arg_ref_test(native: &str, parameter: &str) -> cpp_compile::Test {
+    let test = cpp_compile::Test::new(quote! {
+        #[cxx::bridge(namespace = "tests")]
+        mod ffi {
+            unsafe extern "C++" {
+                include!("include.h");
+
+                #[cxx_arg(name = "value", via = "tests::Codec")]
+                fn take(value: u32) -> Result<()>;
+            }
+        }
+    });
+    test.write_file(
+        "include.h",
+        &format!(
+            indoc! {"
+                #pragma once
+                #include \"rust/cxx.h\"
+                #include <cstdint>
+                namespace tests {{
+                struct Codec {{
+                  using Native = {native};
+                  using Repr = ::std::uint32_t;
+                  static Native lift(Repr value);
+                }};
+                void take({parameter});
+                }} // namespace tests
+            "},
+            native = native,
+            parameter = parameter,
+        ),
+    );
+    test
+}
+
+fn native_return_ref_test(native: &str) -> cpp_compile::Test {
+    let test = cpp_compile::Test::new(quote! {
+        #[cxx::bridge(namespace = "tests")]
+        mod ffi {
+            unsafe extern "C++" {
+                include!("include.h");
+
+                #[cxx_return(via = "tests::Codec")]
+                fn get() -> Result<u32>;
+            }
+        }
+    });
+    test.write_file(
+        "include.h",
+        &format!(
+            indoc! {"
+                #pragma once
+                #include \"rust/cxx.h\"
+                #include <cstdint>
+                namespace tests {{
+                struct Codec {{
+                  using Native = {native};
+                  using Repr = ::std::uint32_t;
+                  static Repr lower(Native value);
+                }};
+                {native} get();
+                }} // namespace tests
+            "},
+            native = native,
+        ),
+    );
+    test
+}
+
+#[test]
+fn test_native_arg_value_native() {
+    native_arg_ref_test("int", "int value")
+        .compile()
+        .assert_success();
+}
+
+#[test]
+fn test_native_arg_const_ref_native() {
+    native_arg_ref_test("const int &", "const int &value")
+        .compile()
+        .assert_success();
+}
+
+#[test]
+fn test_native_arg_lvalue_ref_native() {
+    native_arg_ref_test("int &", "int &value")
+        .compile()
+        .assert_success();
+}
+
+#[test]
+fn test_native_arg_rvalue_ref_native() {
+    native_arg_ref_test("int &&", "int &&value")
+        .compile()
+        .expect_error_containing("Codec::Native may not be an rvalue reference");
+}
+
+#[test]
+fn test_native_return_value_native() {
+    native_return_ref_test("int").compile().assert_success();
+}
+
+#[test]
+fn test_native_return_const_ref_native() {
+    native_return_ref_test("const int &")
+        .compile()
+        .assert_success();
+}
+
+#[test]
+fn test_native_return_lvalue_ref_native() {
+    native_return_ref_test("int &").compile().assert_success();
+}
+
+#[test]
+fn test_native_return_rvalue_ref_native() {
+    native_return_ref_test("int &&")
+        .compile()
+        .expect_error_containing("Codec::Native may not be an rvalue reference");
+}
+
+fn cxx_optional_test(bridge: proc_macro2::TokenStream, header: &str) -> cpp_compile::Test {
+    let test = cpp_compile::Test::new(bridge);
+    test.write_file("include.h", header);
+    test
+}
+
+#[test]
+fn test_cxx_optional_opaque_element_ops() {
+    let test = cxx_optional_test(
+        quote! {
+            #[cxx::bridge(namespace = "tests")]
+            mod ffi {
+                unsafe extern "C++" {
+                    include!("include.h");
+                    type Node;
+                    fn inspect(opt: &CxxOptional<Node>) -> bool;
+                }
+            }
+        },
+        indoc! {"
+            #pragma once
+            #include \"rust/cxx.h\"
+            #include <optional>
+            namespace tests {
+            class Node {
+            public:
+              Node() = delete;
+              Node(const Node &) = delete;
+              Node(Node &&) = delete;
+              Node &operator=(const Node &) = delete;
+              Node &operator=(Node &&) = delete;
+              explicit Node(int value);
+              ~Node();
+            };
+            bool inspect(const std::optional<Node> &opt);
+            } // namespace tests
+        "},
+    );
+    test.compile_with_std("c++17").assert_success();
+}
+
+#[test]
+fn test_cxx_optional_scalar_requires_cxx17() {
+    let test = cpp_compile::Test::new(quote! {
+        #[cxx::bridge(namespace = "tests")]
+        mod ffi {
+            extern "Rust" {
+                fn check(opt: &CxxOptional<i32>) -> bool;
+            }
+        }
+    });
+    test.compile_with_std("c++17").assert_success();
+    test.compile_with_std("c++14")
+        .expect_error_containing("CxxOptional<T> requires C++17 or later");
 }

@@ -1,3 +1,4 @@
+use crate::cxx_optional::{CxxOptional, OptionalOwner};
 use crate::cxx_vector::{CxxVector, VectorElement};
 use crate::extern_type::ExternType;
 use crate::fmt::display;
@@ -448,6 +449,30 @@ where
 {
     fn __typename(f: &mut fmt::Formatter) -> fmt::Result {
         write!(f, "CxxVector<{}>", display(T::__typename))
+    }
+    fn __null() -> MaybeUninit<*mut c_void> {
+        T::__unique_ptr_null()
+    }
+    unsafe fn __raw(raw: *mut Self) -> MaybeUninit<*mut c_void> {
+        unsafe { T::__unique_ptr_raw(raw) }
+    }
+    unsafe fn __get(repr: MaybeUninit<*mut c_void>) -> *const Self {
+        unsafe { T::__unique_ptr_get(repr) }
+    }
+    unsafe fn __release(repr: MaybeUninit<*mut c_void>) -> *mut Self {
+        unsafe { T::__unique_ptr_release(repr) }
+    }
+    unsafe fn __drop(repr: MaybeUninit<*mut c_void>) {
+        unsafe { T::__unique_ptr_drop(repr) }
+    }
+}
+
+unsafe impl<T> UniquePtrTarget for CxxOptional<T>
+where
+    T: OptionalOwner,
+{
+    fn __typename(f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "CxxOptional<{}>", display(T::__typename))
     }
     fn __null() -> MaybeUninit<*mut c_void> {
         T::__unique_ptr_null()

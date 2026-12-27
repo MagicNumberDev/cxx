@@ -21,6 +21,18 @@ pub mod ffi {
         value: i32,
     }
 
+    struct TextReport {
+        length: u32,
+        hash: u64,
+        alive: bool,
+    }
+
+    struct SliceReport {
+        length: u32,
+        hash: u64,
+        alive: bool,
+    }
+
     extern "Rust" {
         type Closure;
 
@@ -89,5 +101,91 @@ pub mod ffi {
         #[cxx_return(via = "demo::FailingMoveCodec")]
         #[cxx_arg(name = "value", via = "demo::FailingMoveCodec")]
         fn failing_opt_move(value: UniquePtr<MoveOnly>) -> Result<UniquePtr<MoveOnly>>;
+
+        // O2a: a borrowed native std::optional<StableNode>, represented by a
+        // named instance of the std::optional template.
+        type StableNode;
+        type OptionalStore;
+        #[namespace = "std"]
+        #[cxx_template]
+        type optional<T>;
+        #[cxx_instance(optional<StableNode>)]
+        type Opt;
+
+        fn make_optional_store(present: bool, id: i32) -> UniquePtr<OptionalStore>;
+        fn get(self: &OptionalStore) -> &Opt;
+        fn reset(self: Pin<&mut OptionalStore>);
+        fn id(self: &StableNode) -> i32;
+        fn optional_same(store: &OptionalStore, opt: &Opt) -> bool;
+        fn optional_ptr(opt: &Opt) -> *const StableNode;
+        fn stable_node_constructions() -> usize;
+        fn stable_node_copies() -> usize;
+        fn stable_node_moves() -> usize;
+        fn stable_node_live() -> usize;
+
+        // The opaque element used with the built-in CxxOptional<T> in the
+        // second bridge module. Defining the element operation here lets that
+        // module reference the same type and owner without re-emitting them.
+        type OptionalNode;
+
+        #[cxx_return(via = "demo::OptIntCodec")]
+        fn take_number(opt: Pin<&mut CxxOptional<i32>>) -> Result<OptInt>;
+        #[cxx_return(via = "demo::OptIntCodec")]
+        fn replace_number(opt: Pin<&mut CxxOptional<i32>>, n: i32) -> Result<OptInt>;
+        fn swap_numbers(a: Pin<&mut CxxOptional<i32>>, b: Pin<&mut CxxOptional<i32>>);
+
+        // Codec lifetime observation and the explicit C++ shim that keeps
+        // storage alive for the target call and result copy.
+        type LivingOwner;
+        fn make_owner(id: i32) -> UniquePtr<LivingOwner>;
+        fn owner_live() -> usize;
+        fn owner_destroyed() -> usize;
+        fn owner_target_calls() -> usize;
+
+        #[cxx_arg(name = "owner", via = "demo::ObserveCodec")]
+        fn observe_codec_target(owner: UniquePtr<LivingOwner>) -> Result<bool>;
+
+        #[cxx_arg(name = "owner", via = "demo::ObserveCodec")]
+        fn observe_codec_throws(owner: UniquePtr<LivingOwner>) -> Result<bool>;
+
+        #[cxx_arg(name = "owner", via = "demo::ObserveCodec")]
+        #[cxx_arg(name = "second", via = "demo::FailingCounterCodec")]
+        fn observe_pair(owner: UniquePtr<LivingOwner>, second: u32) -> Result<bool>;
+
+        #[cxx_return(via = "demo::ThrowingTicketCodec")]
+        #[cxx_arg(name = "owner", via = "demo::ObserveCodec")]
+        fn observe_lower_throws(owner: UniquePtr<LivingOwner>) -> Result<u32>;
+
+        fn observe_safe(owner: UniquePtr<LivingOwner>) -> Result<bool>;
+        fn observe_safe_throws(owner: UniquePtr<LivingOwner>) -> Result<bool>;
+
+        fn safe_text_observe(value: String) -> Result<TextReport>;
+        fn safe_text_copy(value: String) -> Result<String>;
+        fn safe_slice_observe(slice: &[u8]) -> Result<SliceReport>;
+        fn safe_vec_observe(value: Vec<u8>) -> Result<SliceReport>;
     }
+
+    impl CxxOptional<OptionalNode> {}
+    impl UniquePtr<CxxOptional<OptionalNode>> {}
+}
+
+/// Projects the element reference out of a borrowed `std::optional`.
+///
+/// `optional_ptr` is a private helper that returns the address of the inline
+/// element or null; it never constructs, copies or moves the element.
+///
+/// # Safety contract
+///
+/// The projection is valid for the borrow `'a` because the element is stored
+/// inline in `opt`, which is borrowed immutably for `'a`. The owning `Store`
+/// must stay alive and must not be reset, written or invalidated through an
+/// external alias or a reentrant callback while the returned reference is in
+/// use. Safe Rust access through `OptionalStore` upholds this: mutating
+/// operations require `Pin<&mut OptionalStore>`, so they cannot run while `'a`
+/// is borrowed, and no API constructs a store-backed optional from a temporary.
+pub fn get_node<'a>(opt: &'a ffi::Opt) -> Option<&'a ffi::StableNode> {
+    // Safety: the pointer comes from the container borrowed for `'a`; it is
+    // null only when the container is empty. The C++ side never lets the
+    // element escape this container.
+    unsafe { ffi::optional_ptr(opt).as_ref() }
 }

@@ -1,0 +1,14 @@
+error[E0515]: cannot return value referencing temporary value
+ --> tests/ui/optional_ref_escape.rs:5:5
+  |
+5 |     borrow::choose(Some(&i32::default()), None).unwrap()
+  |     ^^^^^^^^^^^^^^^^^^^^^--------------^^^^^^^^^^^^^^^^^
+  |     |                    |
+  |     |                    temporary value created here
+  |     returns a value referencing data owned by the current function
+
+error[E0594]: cannot assign to data in a `&` reference
+ --> tests/ui/optional_ref_escape.rs:9:5
+  |
+9 |     *borrow::choose(Some(value), None).unwrap() = 9;
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ cannot assign

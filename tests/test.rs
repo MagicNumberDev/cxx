@@ -710,6 +710,38 @@ fn test_native_arg() {
     assert_eq!("lower threw", err.what());
     assert_eq!(0, native_arg::c_arg_live());
     assert_eq!(0, native_arg::c_arg_node_live());
+
+    // A mutable lvalue-reference Native is passed as an lvalue, selects the
+    // reference overload, and writes through to the stable external slot.
+    native_arg::c_arg_ref_target(41).unwrap();
+    assert_eq!(1, native_arg::c_arg_ref_overload());
+    assert_eq!(1, native_arg::c_arg_ref_address_matches());
+    assert_eq!(42, native_arg::c_arg_ref_slot());
+
+    // A const lvalue-reference Native selects the const-reference overload
+    // instead of the rvalue-reference overload.
+    assert_eq!(9, native_arg::c_arg_const_ref_target(9).unwrap());
+    assert_eq!(1, native_arg::c_arg_ref_overload());
+    assert_eq!(1, native_arg::c_arg_ref_address_matches());
+    assert_eq!(9, native_arg::c_arg_ref_slot());
+
+    // An exception after lift still runs on the stable slot, without leaks.
+    let err = native_arg::c_arg_ref_target_throws(7).unwrap_err();
+    assert_eq!("ref target threw", err.what());
+    assert_eq!(8, native_arg::c_arg_ref_slot());
+    assert_eq!(0, native_arg::c_arg_live());
+    let calls = native_arg::c_arg_target_calls();
+    let err = native_arg::c_arg_ref_lift_throws(0).unwrap_err();
+    assert_eq!("ref lift threw", err.what());
+    assert_eq!(calls, native_arg::c_arg_target_calls());
+
+    // Reference-valued returns are lowered immediately from the stable slot.
+    let lower_matches = native_arg::c_arg_lower_address_matches();
+    assert_eq!(13, native_arg::c_arg_ref_return_const(13).unwrap());
+    assert_eq!(lower_matches + 1, native_arg::c_arg_lower_address_matches());
+    assert_eq!(14, native_arg::c_arg_ref_return_mut(14).unwrap());
+    assert_eq!(lower_matches + 2, native_arg::c_arg_lower_address_matches());
+    assert_eq!(14, native_arg::c_arg_ref_slot());
 }
 
 #[test]

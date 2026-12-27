@@ -72,7 +72,8 @@ impl Signature {
                 | Type::UniquePtr(ty1)
                 | Type::SharedPtr(ty1)
                 | Type::WeakPtr(ty1)
-                | Type::CxxVector(ty1) => collect_type(collect_lifetime, &ty1.inner),
+                | Type::CxxVector(ty1)
+                | Type::CxxOptional(ty1) => collect_type(collect_lifetime, &ty1.inner),
                 Type::Ref(ty) | Type::Str(ty) => {
                     if let Some(lifetime) = &ty.lifetime {
                         collect_lifetime(lifetime);

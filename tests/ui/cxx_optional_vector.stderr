@@ -1,0 +1,5 @@
+error: unsupported vector element type
+ --> tests/ui/cxx_optional_vector.rs:5:28
+  |
+5 |         fn inspect(batch: &CxxVector<CxxOptional<Node>>);
+  |                            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^

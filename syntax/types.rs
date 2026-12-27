@@ -367,7 +367,7 @@ impl<'a> Types<'a> {
                     || self.enums.contains_key(ident)
                     || self.aliases.contains_key(ident)
             }
-            Type::CxxVector(_) => false,
+            Type::CxxVector(_) | Type::CxxOptional(_) => false,
             // No other type can appear as the inner type of CxxVector,
             // UniquePtr, or SharedPtr.
             _ => unreachable!("syntax/check.rs should reject other types"),
@@ -386,7 +386,8 @@ impl<'a> Types<'a> {
             | Type::UniquePtr(ty)
             | Type::SharedPtr(ty)
             | Type::WeakPtr(ty)
-            | Type::CxxVector(ty) => self.contains_elided_lifetime(&ty.inner),
+            | Type::CxxVector(ty)
+            | Type::CxxOptional(ty) => self.contains_elided_lifetime(&ty.inner),
             Type::Ref(ty) => ty.lifetime.is_none() || self.contains_elided_lifetime(&ty.inner),
             Type::Ptr(ty) => self.contains_elided_lifetime(&ty.inner),
             Type::Str(ty) => ty.lifetime.is_none(),
@@ -411,6 +412,7 @@ impl<'a> Types<'a> {
             }
             Type::Array(_)
             | Type::CxxVector(_)
+            | Type::CxxOptional(_)
             | Type::Fn(_)
             | Type::Void(_)
             | Type::RustVec(_)

@@ -34,6 +34,7 @@ pub(crate) struct Includes<'a> {
     pub limits: bool,
     pub memory: bool,
     pub new: bool,
+    pub optional: bool,
     pub ranges: bool,
     pub stdexcept: bool,
     pub string: bool,
@@ -98,6 +99,7 @@ pub(super) fn write(out: &mut OutFile) {
         limits,
         memory,
         new,
+        optional,
         ranges,
         stdexcept,
         string,
@@ -145,6 +147,16 @@ pub(super) fn write(out: &mut OutFile) {
     }
     if memory {
         writeln!(out, "#include <memory>");
+    }
+    if optional {
+        writeln!(
+            out,
+            "#if (defined(_MSVC_LANG) && _MSVC_LANG < 201703L) || (!defined(_MSVC_LANG) && __cplusplus < 201703L)"
+        );
+        writeln!(out, "#error \"CxxOptional<T> requires C++17 or later\"");
+        writeln!(out, "#else");
+        writeln!(out, "#include <optional>");
+        writeln!(out, "#endif");
     }
     if new && !cxx_header {
         writeln!(out, "#include <new>");

@@ -1,0 +1,9 @@
+error[E0502]: cannot borrow `store` as mutable because it is also borrowed as immutable
+  --> tests/ui/optional_reset_while_borrowed.rs:30:5
+   |
+29 |     let node = get_node(store.get());
+   |                         ----- immutable borrow occurs here
+30 |     store.pin_mut().reset();
+   |     ^^^^^^^^^^^^^^^ mutable borrow occurs here
+31 |     let _ = node;
+   |             ---- immutable borrow later used here
