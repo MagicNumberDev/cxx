@@ -1,6 +1,53 @@
 CXX &mdash; safe FFI between Rust and C++
 =========================================
 
+**MagicNumberDev/cxx** is a fork of [David Tolnay's CXX](https://github.com/dtolnay/cxx).
+It extends `#[cxx::bridge]` so you can bind C++ template instances, borrow
+native objects and containers, and adapt by-value arguments and return values
+with C++ codecs. The `cxx` and `cxx-build` releases on crates.io do **not**
+include this fork's extensions.
+
+## Try the extensions
+
+The [downstream example](consumer/README.md) requires Rust 1.88 or newer,
+a C++17 compiler and standard library, and C++ exceptions enabled (`/EHsc`
+on MSVC). Run the following command from the repository root.
+
+```sh
+cargo run --locked --manifest-path consumer/Cargo.toml
+```
+
+Compare the [handwritten bridge](consumer/src/manual.rs) with the
+[template bridge](consumer/src/templates.rs). Inside `unsafe extern "C++"`,
+you can give `demo::Handle<demo::Node>` a Rust name without
+adding a `using` declaration to the [C++ header](consumer/include/demo/types.hpp).
+
+```rust
+type Node;
+
+#[cxx_template]
+type Handle<T>;
+
+#[cxx_instance(Handle<Node>)]
+type NodeHandle;
+
+fn instance_handle_id(handle: &NodeHandle) -> usize;
+```
+
+Only the declared specialization is available in Rust. The function borrows
+the handle, so C++ must keep it alive for the call. See the
+[bridge reference](book/src/attributes.md) for ownership rules, scoped
+callbacks and nested containers.
+
+Some examples need newer standard library support. `std::span` requires
+C++20 and `std::expected` requires C++23 with `__cpp_lib_expected >= 202202L`.
+
+The [example manifest](consumer/Cargo.toml) uses local paths. In your own
+project, [pin the fork](consumer/README.md#pinning-a-revision) and use the
+runtime, build helper, generator and `rust/cxx.h` from the same revision.
+
+## Upstream CXX
+
 [<img alt="github" src="https://img.shields.io/badge/github-dtolnay/cxx-8da0cb?style=for-the-badge&labelColor=555555&logo=github" height="20">](https://github.com/dtolnay/cxx)
 [<img alt="crates.io" src="https://img.shields.io/crates/v/cxx.svg?style=for-the-badge&color=fc8d62&logo=rust" height="20">](https://crates.io/crates/cxx)
 [<img alt="docs.rs" src="https://img.shields.io/badge/docs.rs-cxx-66c2a5?style=for-the-badge&labelColor=555555&logo=docs.rs" height="20">](https://docs.rs/cxx)
@@ -15,6 +62,8 @@ project, you would be on the hook for auditing all the unsafe Rust code and
 *all* the C++ code. The core safety claim under this new model is that auditing
 just the C++ side would be sufficient to catch all problems, i.e. the Rust side
 can be 100% safe.
+
+Use these dependencies for the **upstream release** without fork extensions.
 
 ```toml
 [dependencies]
@@ -232,7 +281,7 @@ set up any additional source files and compiler flags as normal.
 [`cc::Build`]: https://docs.rs/cc/1.0/cc/struct.Build.html
 
 ```toml
-# Cargo.toml
+# Cargo.toml (upstream release)
 
 [build-dependencies]
 cxx-build = "1.0"
@@ -260,6 +309,9 @@ For use in non-Cargo builds like Bazel or Buck, CXX provides an alternate way of
 invoking the C++ code generator as a standalone command line tool. The tool is
 packaged as the `cxxbridge-cmd` crate on crates.io or can be built from the
 *bridge/cmd* directory of this repo.
+
+The command below installs the upstream release. For fork extensions, build
+`cxxbridge` from [bridge/cmd](bridge/cmd) in the same checkout instead.
 
 ```bash
 $ cargo install cxxbridge-cmd
