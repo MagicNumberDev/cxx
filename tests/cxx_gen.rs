@@ -13,6 +13,69 @@ const BRIDGE0: &str = r#"
 "#;
 
 #[test]
+fn native_string_identity_and_ownership() {
+    for (decl, diagnostic) in [
+        ("fn pass(s: CxxU16String);", "passing C++ string by value"),
+        ("fn take() -> CxxWString;", "returning C++ string by value"),
+        ("fn write(s: &mut CxxU32String);", "requires a pin"),
+        (
+            "fn wrong(s: &CxxBasicString<u16>);",
+            "native character type",
+        ),
+        (
+            r#"#[namespace = "std"] #[cxx_template] type basic_string<C>;
+           #[cxx_instance(basic_string<CxxChar16>)] type Alias;
+           fn borrow(a: &Alias, b: &CxxU16String);"#,
+            "same native type",
+        ),
+        (
+            "#[cxx_template] type Tag<T>; #[cxx_instance(Tag<CxxBasicString<CxxChar16>>)] type A;
+          #[cxx_instance(Tag<CxxU16String>)] type B;",
+            "already named `A`",
+        ),
+    ] {
+        let src = format!("#[cxx::bridge] mod ffi {{ unsafe extern \"C++\" {{ {decl} }} }}");
+        let Err(e) = generate_header_and_cc(src.parse().unwrap(), &Opt::default()) else {
+            panic!("unexpected success for {decl}");
+        };
+        assert!(e.to_string().contains(diagnostic), "{e}");
+    }
+}
+
+#[test]
+fn native_view_lifetimes_and_representation() {
+    for (decl, diagnostic) in [
+        (
+            "fn escaped<'a>() -> CxxU16StringView<'a>;",
+            "tied to an input borrow",
+        ),
+        (
+            "fn wrong<'a,'b>(x: &'a CxxString) -> CxxStringView<'b>;",
+            "tied to an input borrow",
+        ),
+        ("fn missing(x: CxxStringView);", "one lifetime parameter"),
+        (
+            "fn alias(x: &CxxStringView<'_>);",
+            "by-value bridge boundary",
+        ),
+        (
+            "fn invalid(x: CxxBasicStringView<'_, u16>);",
+            "native character type",
+        ),
+        (
+            "#[cxx_arg(name = \"x\", via = \"demo::Codec\")] fn convert(x: CxxStringView<'_>) -> Result<()>;",
+            "requires an owning",
+        ),
+    ] {
+        let src = format!("#[cxx::bridge] mod ffi {{ unsafe extern \"C++\" {{ {decl} }} }}");
+        let Err(e) = generate_header_and_cc(src.parse().unwrap(), &Opt::default()) else {
+            panic!("unexpected success for {decl}");
+        };
+        assert!(e.to_string().contains(diagnostic), "{e}");
+    }
+}
+
+#[test]
 fn test_extern_c_function() {
     let opt = Opt::default();
     let source = BRIDGE0.parse().unwrap();

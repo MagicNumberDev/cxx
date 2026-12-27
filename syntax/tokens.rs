@@ -1,4 +1,5 @@
 use crate::syntax::atom::Atom::*;
+use crate::syntax::atom::CharKind;
 use crate::syntax::{
     Array, Atom, Derive, Enum, EnumRepr, ExternFn, ExternType, Impl, Lifetimes, NamedType, Ptr,
     Ref, Signature, SliceRef, Struct, Ty1, Type, TypeAlias, Var,
@@ -11,10 +12,13 @@ impl ToTokens for Type {
     fn to_tokens(&self, tokens: &mut TokenStream) {
         match self {
             Type::Ident(ident) => {
-                if ident.rust == Char {
+                if ident.rust == Char(CharKind::Narrow) {
                     let span = ident.rust.span();
                     tokens.extend(quote_spanned!(span=> ::cxx::core::ffi::));
-                } else if ident.rust == CxxString {
+                } else if matches!(
+                    Atom::from(&ident.rust),
+                    Some(CxxString(_) | Char(_) | StringView(_))
+                ) {
                     let span = ident.rust.span();
                     tokens.extend(quote_spanned!(span=> ::cxx::));
                 } else if ident.rust == RustString {

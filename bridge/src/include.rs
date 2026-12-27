@@ -1,5 +1,7 @@
 use crate::bridge::out::{Content, OutFile};
+use crate::syntax::atom::CharKind;
 use crate::syntax::{self, IncludeKind};
+use std::collections::BTreeSet;
 use std::ops::{Deref, DerefMut};
 
 /// The complete contents of the "rust/cxx.h" header.
@@ -27,6 +29,7 @@ pub(crate) struct Includes<'a> {
     pub cstddef: bool,
     pub cstdint: bool,
     pub cstring: bool,
+    pub code_units: BTreeSet<CharKind>,
     pub exception: bool,
     pub functional: bool,
     pub initializer_list: bool,
@@ -39,6 +42,7 @@ pub(crate) struct Includes<'a> {
     pub stdexcept: bool,
     pub string: bool,
     pub string_view: bool,
+    pub native_view: bool,
     pub type_traits: bool,
     pub utility: bool,
     pub vector: bool,
@@ -48,6 +52,14 @@ pub(crate) struct Includes<'a> {
 }
 
 impl<'a> Includes<'a> {
+    pub(crate) fn code_unit(&mut self, kind: CharKind) {
+        if kind != CharKind::Narrow {
+            self.code_units.insert(kind);
+            self.cstdint = true;
+            self.type_traits = true;
+        }
+    }
+
     pub(crate) fn new() -> Self {
         Includes::default()
     }
@@ -92,6 +104,7 @@ pub(super) fn write(out: &mut OutFile) {
         cstddef,
         cstdint,
         cstring,
+        ref code_units,
         exception,
         functional,
         initializer_list,
@@ -104,6 +117,7 @@ pub(super) fn write(out: &mut OutFile) {
         stdexcept,
         string,
         string_view,
+        native_view,
         type_traits,
         utility,
         vector,
@@ -193,7 +207,16 @@ pub(super) fn write(out: &mut OutFile) {
     if (basetsd || sys_types) && !cxx_header {
         writeln!(out, "#endif");
     }
-    if string_view && !cxx_header {
+    if native_view {
+        writeln!(
+            out,
+            "#if (defined(_MSVC_LANG) && _MSVC_LANG < 201703L) || (!defined(_MSVC_LANG) && __cplusplus < 201703L)"
+        );
+        writeln!(out, "#error \"native string views require C++17 or later\"");
+        writeln!(out, "#else");
+        writeln!(out, "#include <string_view>");
+        writeln!(out, "#endif");
+    } else if string_view && !cxx_header {
         writeln!(out, "#if __cplusplus >= 201703L");
         writeln!(out, "#include <string_view>");
         writeln!(out, "#endif");
@@ -203,6 +226,44 @@ pub(super) fn write(out: &mut OutFile) {
         writeln!(out, "#include <ranges>");
         writeln!(out, "#endif");
     }
+    for kind in code_units {
+        let unit = kind.cpp();
+        let storage = match kind {
+            CharKind::Narrow => continue,
+            CharKind::Utf8 => {
+                writeln!(out, "#if !defined(__cpp_char8_t)");
+                writeln!(
+                    out,
+                    "#error \"CxxChar8 requires C++20 with native char8_t\""
+                );
+                writeln!(out, "#else");
+                "uint8_t"
+            }
+            CharKind::Utf16 => "uint16_t",
+            CharKind::Utf32 => "uint32_t",
+            CharKind::Wide => {
+                writeln!(out, "#ifdef _WIN32");
+                writeln!(
+                    out,
+                    "static_assert(!::std::is_same<wchar_t, unsigned short>::value, \"CxxWChar requires native wchar_t\");"
+                );
+                write_unit_check(out, unit, "uint16_t");
+                writeln!(out, "#else");
+                "uint32_t"
+            }
+        };
+        write_unit_check(out, unit, storage);
+        if matches!(kind, CharKind::Utf8 | CharKind::Wide) {
+            writeln!(out, "#endif");
+        }
+    }
+}
+
+fn write_unit_check(out: &mut Content, unit: &str, storage: &str) {
+    writeln!(
+        out,
+        "static_assert(sizeof({unit}) == sizeof(::std::{storage}) && alignof({unit}) == alignof(::std::{storage}), \"incompatible {unit} representation\");"
+    );
 }
 
 impl<'i, 'a> Extend<&'i Include> for Includes<'a> {

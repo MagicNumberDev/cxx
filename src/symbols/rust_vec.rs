@@ -74,6 +74,13 @@ rust_vec_shims_for_primitive!(isize);
 rust_vec_shims_for_primitive!(f32);
 rust_vec_shims_for_primitive!(f64);
 
+macro_rules! code_unit_vec {
+    ($ty:ident, $segment:literal) => {
+        rust_vec_shims!($segment, crate::$ty);
+    };
+}
+for_each_code_unit!(code_unit_vec);
+
 rust_vec_shims!("char", c_char);
 rust_vec_shims!("string", RustString);
 rust_vec_shims!("str", &str);

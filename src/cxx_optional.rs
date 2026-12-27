@@ -207,3 +207,14 @@ impl_optional_element!(f32, "f32", "f32");
 impl_optional_element!(f64, "f64", "f64");
 #[cfg(any(feature = "c++17", feature = "c++20"))]
 impl_optional_element!(CxxString, "string", "CxxString");
+
+#[cfg(any(feature = "c++17", feature = "c++20"))]
+macro_rules! code_unit_element {
+    ($ty:ident, $segment:literal) => {
+        impl_optional_element!(crate::$ty, $segment, stringify!($ty));
+    };
+}
+#[cfg(any(feature = "c++17", feature = "c++20"))]
+for_each_code_unit!(code_unit_element);
+#[cfg(any(feature = "c++17", feature = "c++20"))]
+for_each_native_string!(code_unit_element);

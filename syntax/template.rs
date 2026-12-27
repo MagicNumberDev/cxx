@@ -284,6 +284,24 @@ impl<'a, 'cx> Resolver<'a, 'cx> {
             node.push(child)
                 .map_err(|msg| self.cx.error(&ast.template, msg))?;
         }
+        // The default traits and allocator are implicit in the STL aliases.
+        if node.name == ["std", "basic_string"]
+            && let [unit] = node.args.as_slice()
+        {
+            if let [name] = unit.name.as_slice()
+                && unit.args.is_empty()
+                && let Some(kind) = crate::syntax::atom::CharKind::from_cpp(name)
+            {
+                return Ok(NativeType::atom(Atom::CxxString(kind)));
+            }
+            if ast.template == "CxxBasicString" {
+                self.cx.error(
+                    &ast.template,
+                    "expected CxxBasicString<C> with a native character type",
+                );
+                return Err(());
+            }
+        }
         Ok(node)
     }
 
@@ -322,6 +340,13 @@ impl<'a, 'cx> Resolver<'a, 'cx> {
                     return Err(());
                 }
                 if let Some(atom) = Atom::from(ident) {
+                    if matches!(atom, Atom::StringView(_)) {
+                        self.cx.error(
+                            ident,
+                            "template arguments cannot erase string view lifetimes",
+                        );
+                        return Err(());
+                    }
                     if atom == Atom::RustString {
                         self.cx.error(
                             ident,

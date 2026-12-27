@@ -855,6 +855,7 @@ fn expand_cxx_function_shim(efn: &ExternFn, types: &Types) -> TokenStream {
                 }
             }
             Type::Str(_) => quote_spanned!(span=> ::cxx::private::RustStr::from(#var)),
+            ty if ty.string_view().is_some() => quote_spanned!(span=> ::cxx::private::ViewRepr::from_view(#var)),
             Type::SliceRef(ty) => match ty.mutable {
                 false => quote_spanned!(span=> ::cxx::private::RustSlice::from_ref(#var)),
                 true => quote_spanned!(span=> ::cxx::private::RustSlice::from_mut(#var)),
@@ -968,6 +969,7 @@ fn expand_cxx_function_shim(efn: &ExternFn, types: &Types) -> TokenStream {
                 }
             }
             Type::Str(_) => quote_spanned!(span=> #call.as_str()),
+            ty if ty.string_view().is_some() => quote_spanned!(span=> #call.into_view()),
             Type::SliceRef(slice) => {
                 let inner = &slice.inner;
                 match slice.mutable {
@@ -1279,6 +1281,10 @@ fn expand_rust_function_shim_impl(
                 requires_unsafe = true;
                 quote_spanned!(span=> #var.as_str())
             }
+            ty if ty.string_view().is_some() => {
+                requires_unsafe = true;
+                quote_spanned!(span=> #var.into_view())
+            }
             Type::SliceRef(slice) => {
                 requires_unsafe = true;
                 let inner = &slice.inner;
@@ -1338,6 +1344,9 @@ fn expand_rust_function_shim_impl(
             _ => None,
         },
         Type::Str(_) => Some(quote_spanned!(span=> ::cxx::private::RustStr::from)),
+        ty if ty.string_view().is_some() => {
+            Some(quote_spanned!(span=> ::cxx::private::ViewRepr::from_view))
+        }
         Type::SliceRef(ty) => match ty.mutable {
             false => Some(quote_spanned!(span=> ::cxx::private::RustSlice::from_ref)),
             true => Some(quote_spanned!(span=> ::cxx::private::RustSlice::from_mut)),
@@ -2587,6 +2596,7 @@ fn indirect_return(sig: &Signature, types: &Types, lang: Lang) -> bool {
 
 fn expand_extern_type(ty: &Type, types: &Types, proper: bool) -> TokenStream {
     match ty {
+        ty if ty.string_view().is_some() => quote!(::cxx::private::ViewRepr),
         Type::Ident(ident) if ident.rust == RustString => {
             let span = ident.rust.span();
             quote_spanned!(span=> ::cxx::private::RustString)

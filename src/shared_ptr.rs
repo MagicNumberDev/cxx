@@ -477,3 +477,11 @@ impl_shared_ptr_target_for_primitive!(f32);
 impl_shared_ptr_target_for_primitive!(f64);
 
 impl_shared_ptr_target!("string", "CxxString", CxxString);
+
+macro_rules! code_unit_target {
+    ($ty:ident, $segment:literal) => {
+        impl_shared_ptr_target!($segment, stringify!($ty), crate::$ty);
+    };
+}
+for_each_code_unit!(code_unit_target);
+for_each_native_string!(code_unit_target);

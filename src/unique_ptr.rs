@@ -3,7 +3,6 @@ use crate::cxx_vector::{CxxVector, VectorElement};
 use crate::extern_type::ExternType;
 use crate::fmt::display;
 use crate::kind::Trivial;
-use crate::string::CxxString;
 #[cfg(feature = "std")]
 use alloc::string::String;
 #[cfg(feature = "std")]
@@ -408,45 +407,60 @@ pub unsafe trait UniquePtrTarget<Tag = ()> {
     unsafe fn __drop(repr: MaybeUninit<*mut c_void>);
 }
 
-unsafe extern "C" {
-    #[link_name = "cxxbridge1$unique_ptr$std$string$null"]
-    fn unique_ptr_std_string_null(this: *mut MaybeUninit<*mut c_void>);
-    #[link_name = "cxxbridge1$unique_ptr$std$string$raw"]
-    fn unique_ptr_std_string_raw(this: *mut MaybeUninit<*mut c_void>, raw: *mut CxxString);
-    #[link_name = "cxxbridge1$unique_ptr$std$string$get"]
-    fn unique_ptr_std_string_get(this: *const MaybeUninit<*mut c_void>) -> *const CxxString;
-    #[link_name = "cxxbridge1$unique_ptr$std$string$release"]
-    fn unique_ptr_std_string_release(this: *mut MaybeUninit<*mut c_void>) -> *mut CxxString;
-    #[link_name = "cxxbridge1$unique_ptr$std$string$drop"]
-    fn unique_ptr_std_string_drop(this: *mut MaybeUninit<*mut c_void>);
-}
+macro_rules! string_owner {
+    ($ty:ident, $segment:literal) => {
+        const _: () = {
+            unsafe extern "C" {
+                #[link_name = concat!("cxxbridge1$unique_ptr$std$", $segment, "$null")]
+                fn unique_ptr_std_string_null(this: *mut MaybeUninit<*mut c_void>);
+                #[link_name = concat!("cxxbridge1$unique_ptr$std$", $segment, "$raw")]
+                fn unique_ptr_std_string_raw(
+                    this: *mut MaybeUninit<*mut c_void>,
+                    raw: *mut crate::$ty,
+                );
+                #[link_name = concat!("cxxbridge1$unique_ptr$std$", $segment, "$get")]
+                fn unique_ptr_std_string_get(
+                    this: *const MaybeUninit<*mut c_void>,
+                ) -> *const crate::$ty;
+                #[link_name = concat!("cxxbridge1$unique_ptr$std$", $segment, "$release")]
+                fn unique_ptr_std_string_release(
+                    this: *mut MaybeUninit<*mut c_void>,
+                ) -> *mut crate::$ty;
+                #[link_name = concat!("cxxbridge1$unique_ptr$std$", $segment, "$drop")]
+                fn unique_ptr_std_string_drop(this: *mut MaybeUninit<*mut c_void>);
+            }
 
-unsafe impl UniquePtrTarget for CxxString {
-    fn __typename(f: &mut fmt::Formatter) -> fmt::Result {
-        f.write_str("CxxString")
-    }
-    fn __null() -> MaybeUninit<*mut c_void> {
-        let mut repr = MaybeUninit::uninit();
-        unsafe {
-            unique_ptr_std_string_null(&raw mut repr);
-        }
-        repr
-    }
-    unsafe fn __raw(raw: *mut Self) -> MaybeUninit<*mut c_void> {
-        let mut repr = MaybeUninit::uninit();
-        unsafe { unique_ptr_std_string_raw(&raw mut repr, raw) }
-        repr
-    }
-    unsafe fn __get(repr: MaybeUninit<*mut c_void>) -> *const Self {
-        unsafe { unique_ptr_std_string_get(&raw const repr) }
-    }
-    unsafe fn __release(mut repr: MaybeUninit<*mut c_void>) -> *mut Self {
-        unsafe { unique_ptr_std_string_release(&raw mut repr) }
-    }
-    unsafe fn __drop(mut repr: MaybeUninit<*mut c_void>) {
-        unsafe { unique_ptr_std_string_drop(&raw mut repr) }
-    }
+            unsafe impl UniquePtrTarget for crate::$ty {
+                fn __typename(f: &mut fmt::Formatter) -> fmt::Result {
+                    f.write_str(stringify!($ty))
+                }
+                fn __null() -> MaybeUninit<*mut c_void> {
+                    let mut repr = MaybeUninit::uninit();
+                    unsafe {
+                        unique_ptr_std_string_null(&raw mut repr);
+                    }
+                    repr
+                }
+                unsafe fn __raw(raw: *mut Self) -> MaybeUninit<*mut c_void> {
+                    let mut repr = MaybeUninit::uninit();
+                    unsafe { unique_ptr_std_string_raw(&raw mut repr, raw) }
+                    repr
+                }
+                unsafe fn __get(repr: MaybeUninit<*mut c_void>) -> *const Self {
+                    unsafe { unique_ptr_std_string_get(&raw const repr) }
+                }
+                unsafe fn __release(mut repr: MaybeUninit<*mut c_void>) -> *mut Self {
+                    unsafe { unique_ptr_std_string_release(&raw mut repr) }
+                }
+                unsafe fn __drop(mut repr: MaybeUninit<*mut c_void>) {
+                    unsafe { unique_ptr_std_string_drop(&raw mut repr) }
+                }
+            }
+        };
+    };
 }
+string_owner!(CxxString, "string");
+for_each_native_string!(string_owner);
 
 unsafe impl<T> UniquePtrTarget for CxxVector<T>
 where

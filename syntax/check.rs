@@ -1,4 +1,5 @@
 use crate::syntax::atom::Atom::{self, *};
+use crate::syntax::atom::CharKind;
 use crate::syntax::message::Message;
 use crate::syntax::native_type::NativeType;
 use crate::syntax::report::Errors;
@@ -47,6 +48,22 @@ fn do_typecheck(cx: &mut Check) {
     ident::check_all(cx, cx.apis);
 
     for ty in cx.types {
+        // A view's ABI carrier only exists at a call boundary. Forming a
+        // pointer into a native object would require matching its STL layout.
+        let inner = match ty {
+            Type::Ref(t) => Some(&t.inner),
+            Type::Ptr(t) => Some(&t.inner),
+            Type::SliceRef(t) => Some(&t.inner),
+            Type::Array(t) => Some(&t.inner),
+            _ => ty.native_constructor().map(|t| &t.inner),
+        };
+        if inner.is_some_and(|t| t.string_view().is_some()) {
+            cx.error(
+                ty,
+                "a native string view requires a by-value bridge boundary",
+            );
+            continue;
+        }
         if let Some(t) = ty.native_constructor() {
             check_native_identity(cx, t);
         }
@@ -89,6 +106,15 @@ impl Check<'_> {
 
 fn check_type_ident(cx: &mut Check, name: &NamedType) {
     let ident = &name.rust;
+    if let Some(atom @ CxxString(_)) = Atom::from(ident)
+        && cx.types.instances.contains(&NativeType::atom(atom))
+    {
+        cx.error(name, format!("{ident} and a named std::basic_string instance refer to the same native type; use one spelling"));
+    }
+    if matches!(Atom::from(ident), Some(StringView(_))) && name.generics.lifetimes.len() != 1 {
+        cx.error(name, "a native string view requires one lifetime parameter");
+        return;
+    }
     if check_not_template(cx, ident) {
         return;
     }
@@ -151,10 +177,10 @@ fn check_type_rust_vec(cx: &mut Check, ty: &Ty1) {
             match Atom::from(&ident.rust) {
                 None
                 | Some(
-                    Bool | Char | U8 | U16 | U32 | U64 | Usize | I8 | I16 | I32 | I64 | Isize | F32
-                    | F64 | RustString,
+                    Bool | Char(_) | U8 | U16 | U32 | U64 | Usize | I8 | I16 | I32 | I64 | Isize
+                    | F32 | F64 | RustString,
                 ) => return,
-                Some(CxxString) => {}
+                Some(CxxString(_) | StringView(_)) => {}
             }
         }
         Type::Str(_) => return,
@@ -178,8 +204,8 @@ fn check_pointer_target(cx: &mut Check, ptr: &Ty1, kind: &str) {
             return;
         }
         match Atom::from(&ident.rust) {
-            None | Some(CxxString) => return,
-            Some(Char | RustString) => {}
+            None | Some(CxxString(_)) => return,
+            Some(Char(CharKind::Narrow) | RustString) => {}
             Some(_)
                 if kind != "unique_ptr" || ptr.pointer == crate::syntax::PointerMode::Borrowed =>
             {
@@ -228,7 +254,7 @@ fn check_native_element(cx: &mut Check, ptr: &Ty1, kind: &str) {
                 );
                 return;
             }
-            Some(Bool | Char | RustString) => {}
+            Some(Bool | Char(CharKind::Narrow) | RustString) => {}
             _ => return,
         }
     }
@@ -253,7 +279,7 @@ fn check_type_ref(cx: &mut Check, ty: &Ref) {
         && !ty.pinned
         && let Some(requires_pin) = match &ty.inner {
             Type::Ident(ident)
-                if ident.rust == CxxString
+                if matches!(Atom::from(&ident.rust), Some(CxxString(_)))
                     || (cx.types.cxx.contains(&ident.rust)
                         && !cx.types.structs.contains_key(&ident.rust)
                         && !cx.types.enums.contains_key(&ident.rust)
@@ -407,7 +433,12 @@ fn check_api_struct(cx: &mut Check, strct: &Struct) {
     }
 
     for field in &strct.fields {
-        if let Type::Fn(_) = field.ty {
+        if field.ty.string_view().is_some() {
+            cx.error(
+                field,
+                "native string views cannot be fields of shared structs",
+            );
+        } else if let Type::Fn(_) = field.ty {
             cx.error(
                 field,
                 "function pointers in a struct field are not implemented yet",
@@ -617,6 +648,9 @@ fn check_api_fn(cx: &mut Check, efn: &ExternFn) {
     }
 
     if let Some(ty) = &efn.ret {
+        if ty.string_view().is_some() {
+            check_view_return(cx, efn, ty);
+        }
         if let Type::Fn(_) = ty {
             cx.error(ty, "returning a function pointer is not implemented yet");
         } else if is_unsized(cx.types, ty) {
@@ -634,6 +668,34 @@ fn check_api_fn(cx: &mut Check, efn: &ExternFn) {
     if efn.lang == Lang::Cxx {
         check_mut_return_restriction(cx, efn);
     }
+}
+
+// An unconstrained return lifetime could be chosen as 'static by a caller.
+// Trust the foreign implementation to uphold the declared borrow, but require
+// an explicit static contract or an input borrow it can be tied to.
+fn check_view_return(cx: &mut Check, efn: &ExternFn, ty: &Type) {
+    let Type::Ident(view) = ty else { return };
+    let Some(lt) = view.generics.lifetimes.first() else {
+        return;
+    };
+    let matches = |source: Option<&Lifetime>| lt.ident == "_" || source == Some(lt);
+    if lt.ident == "static"
+        || efn.receiver().is_some_and(|r| matches(r.lifetime.as_ref()))
+        || efn.args.iter().any(|arg| match &arg.ty {
+            Type::Ref(r) | Type::Str(r) => matches(r.lifetime.as_ref()),
+            Type::SliceRef(s) => matches(s.lifetime.as_ref()),
+            Type::Ident(id) if arg.ty.string_view().is_some() => {
+                matches(id.generics.lifetimes.first())
+            }
+            _ => false,
+        })
+    {
+        return;
+    }
+    cx.error(
+        ty,
+        "string view return lifetime must be tied to an input borrow or explicitly 'static",
+    );
 }
 
 fn check_native_type(cx: &mut Check, ty: &NamedType, what: &str) {
@@ -704,10 +766,11 @@ fn check_native_return(cx: &mut Check, efn: &ExternFn, native_return: &NativeRet
 }
 
 fn is_borrowed_type(ty: &Type) -> bool {
-    matches!(
-        ty,
-        Type::Ref(_) | Type::Ptr(_) | Type::Str(_) | Type::SliceRef(_) | Type::Fn(_)
-    )
+    ty.string_view().is_some()
+        || matches!(
+            ty,
+            Type::Ref(_) | Type::Ptr(_) | Type::Str(_) | Type::SliceRef(_) | Type::Fn(_)
+        )
 }
 
 fn check_native_args(cx: &mut Check, efn: &ExternFn) {
@@ -775,6 +838,12 @@ fn check_native_args(cx: &mut Check, efn: &ExternFn) {
 }
 
 fn check_api_type_alias(cx: &mut Check, alias: &TypeAlias) {
+    if matches!(
+        Atom::from(&alias.name.rust),
+        Some(StringView(_) | CxxString(_) | Char(_))
+    ) {
+        check_reserved_name(cx, &alias.name.rust);
+    }
     check_lifetimes(cx, &alias.generics);
 
     for derive in &alias.derives {
@@ -905,6 +974,8 @@ fn check_reserved_name(cx: &mut Check, ident: &Ident) {
         || ident == "WeakPtr"
         || ident == "Vec"
         || ident == "CxxVector"
+        || ident == "CxxBasicString"
+        || ident == "CxxBasicStringView"
         || ident == "str"
         || Atom::from(ident).is_some()
     {
@@ -941,7 +1012,7 @@ fn is_unsized(types: &Types, ty: &Type) -> bool {
     match ty {
         Type::Ident(ident) => {
             let ident = &ident.rust;
-            ident == CxxString
+            matches!(Atom::from(ident), Some(CxxString(_)))
                 || (types.cxx.contains(ident)
                     && !types.structs.contains_key(ident)
                     && !types.enums.contains_key(ident)
@@ -1010,9 +1081,9 @@ fn describe(types: &Types, ty: &Type) -> String {
                 "opaque C++ type".to_owned()
             } else if types.rust.contains(&ident.rust) {
                 "opaque Rust type".to_owned()
-            } else if Atom::from(&ident.rust) == Some(CxxString) {
+            } else if matches!(Atom::from(&ident.rust), Some(CxxString(_))) {
                 "C++ string".to_owned()
-            } else if Atom::from(&ident.rust) == Some(Char) {
+            } else if Atom::from(&ident.rust) == Some(Char(CharKind::Narrow)) {
                 "C char".to_owned()
             } else {
                 ident.rust.to_string()

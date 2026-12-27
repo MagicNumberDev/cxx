@@ -1042,6 +1042,71 @@ fn test_cxx_optional_opaque_element_ops() {
 }
 
 #[test]
+fn native_views_include_string_view_and_keep_the_native_signature() {
+    let test = cpp_compile::Test::new(quote! {
+        #[cxx::bridge]
+        mod ffi {
+            extern "Rust" {
+                fn echo(v: CxxStringView<'_>) -> CxxStringView<'_>;
+                fn checked(v: CxxU16StringView<'_>) -> Result<CxxU16StringView<'_>>;
+                fn wide(v: CxxWStringView<'_>);
+                fn units(v: CxxU32StringView<'_>);
+            }
+        }
+    });
+    test.compile_with_std("c++17").assert_success();
+    test.compile_with_std("c++14")
+        .expect_error_containing("native string views require C++17");
+}
+
+#[test]
+fn native_code_units_keep_their_overloads() {
+    let test = cpp_compile::Test::new(quote! {
+        #[cxx::bridge]
+        mod ffi {
+            unsafe extern "C++" {
+                include!("select.h");
+                #[cxx_name = "select_unit"]
+                fn unit(c: CxxChar16) -> CxxChar16;
+                #[cxx_name = "select_unit"]
+                fn integer(c: u16) -> u16;
+                #[cxx_template]
+                type Tag<T>;
+                #[cxx_instance(Tag<CxxChar32>)]
+                type Text;
+                fn tag(t: &Text);
+            }
+        }
+    });
+    test.write_file(
+        "select.h",
+        indoc! {"
+        #include <cstdint>
+        char16_t select_unit(char16_t);
+        std::uint16_t select_unit(std::uint16_t);
+        template <class T> struct Tag {};
+        void tag(const Tag<char32_t> &);
+    "},
+    );
+    test.compile_with_std("c++14").assert_success();
+}
+
+#[test]
+fn native_char8_is_opt_in() {
+    let test = cpp_compile::Test::new(quote! {
+        #[cxx::bridge]
+        mod ffi {
+            extern "Rust" {
+                fn next(c: CxxChar8) -> CxxChar8;
+            }
+        }
+    });
+    test.compile_with_std("c++20").assert_success();
+    test.compile_with_std("c++17")
+        .expect_error_containing("CxxChar8 requires C++20");
+}
+
+#[test]
 fn test_cxx_optional_scalar_requires_cxx17() {
     let test = cpp_compile::Test::new(quote! {
         #[cxx::bridge(namespace = "tests")]

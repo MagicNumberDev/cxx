@@ -469,6 +469,9 @@ impl<'a> Types<'a> {
 
     pub(crate) fn contains_elided_lifetime(&self, ty: &Type) -> bool {
         match ty {
+            Type::Ident(id) if ty.string_view().is_some() => {
+                id.generics.lifetimes.iter().any(|l| l.ident == "_")
+            }
             Type::Ident(ty) => {
                 Atom::from(&ty.rust).is_none()
                     && ty.generics.lifetimes.len()

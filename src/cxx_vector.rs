@@ -671,3 +671,17 @@ impl_vector_element_for_primitive!(f32);
 impl_vector_element_for_primitive!(f64);
 
 impl_vector_element!(opaque, "string", "CxxString", CxxString);
+
+macro_rules! code_unit_element {
+    ($ty:ident, $segment:literal) => {
+        impl_vector_element!(trivial, $segment, stringify!($ty), crate::$ty);
+    };
+}
+for_each_code_unit!(code_unit_element);
+
+macro_rules! native_string_element {
+    ($ty:ident, $segment:literal) => {
+        impl_vector_element!(opaque, $segment, stringify!($ty), crate::$ty);
+    };
+}
+for_each_native_string!(native_string_element);

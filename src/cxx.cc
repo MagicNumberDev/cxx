@@ -636,27 +636,55 @@ void destroy(T *ptr) {
 }
 } // namespace
 
+#if defined(__cpp_char8_t) && defined(__cpp_lib_char8_t)
+#define FOR_U8STRING(MACRO)                                                    \
+  MACRO(cxxbridge1$ext$2$u8string, std::u8string)
+#else
+#define FOR_U8STRING(MACRO)
+#endif
+
+#define FOR_NATIVE_STRINGS(MACRO)                                              \
+  FOR_U8STRING(MACRO)                                                          \
+  MACRO(cxxbridge1$ext$2$u16string, std::u16string)                            \
+  MACRO(cxxbridge1$ext$2$u32string, std::u32string)                            \
+  MACRO(cxxbridge1$ext$2$wstring, std::wstring)
+
+#define STRING_OWNER(TAG, TYPE)                                                \
+  static_assert(sizeof(std::unique_ptr<TYPE>) == sizeof(void *), "");          \
+  static_assert(alignof(std::unique_ptr<TYPE>) == alignof(void *), "");        \
+  void cxxbridge1$unique_ptr$std$##TAG##$null(                                 \
+      std::unique_ptr<TYPE> *ptr) noexcept {                                   \
+    new (ptr) std::unique_ptr<TYPE>();                                         \
+  }                                                                            \
+  void cxxbridge1$unique_ptr$std$##TAG##$raw(std::unique_ptr<TYPE> *ptr,       \
+                                            TYPE *raw) noexcept {              \
+    new (ptr) std::unique_ptr<TYPE>(raw);                                      \
+  }                                                                            \
+  const TYPE *cxxbridge1$unique_ptr$std$##TAG##$get(                           \
+      const std::unique_ptr<TYPE> &ptr) noexcept {                             \
+    return ptr.get();                                                          \
+  }                                                                            \
+  TYPE *cxxbridge1$unique_ptr$std$##TAG##$release(                             \
+      std::unique_ptr<TYPE> &ptr) noexcept {                                   \
+    return ptr.release();                                                      \
+  }                                                                            \
+  void cxxbridge1$unique_ptr$std$##TAG##$drop(                                 \
+      std::unique_ptr<TYPE> *ptr) noexcept {                                   \
+    ptr->~unique_ptr();                                                        \
+  }
+
+#define STRING_READ(TAG, TYPE)                                                 \
+  const TYPE::value_type *TAG##$data(const TYPE &s) noexcept {                 \
+    return s.data();                                                           \
+  }                                                                            \
+  std::size_t TAG##$size(const TYPE &s) noexcept {                             \
+    return s.size();                                                           \
+  }
+
 extern "C" {
-void cxxbridge1$unique_ptr$std$string$null(
-    std::unique_ptr<std::string> *ptr) noexcept {
-  new (ptr) std::unique_ptr<std::string>();
-}
-void cxxbridge1$unique_ptr$std$string$raw(std::unique_ptr<std::string> *ptr,
-                                          std::string *raw) noexcept {
-  new (ptr) std::unique_ptr<std::string>(raw);
-}
-const std::string *cxxbridge1$unique_ptr$std$string$get(
-    const std::unique_ptr<std::string> &ptr) noexcept {
-  return ptr.get();
-}
-std::string *cxxbridge1$unique_ptr$std$string$release(
-    std::unique_ptr<std::string> &ptr) noexcept {
-  return ptr.release();
-}
-void cxxbridge1$unique_ptr$std$string$drop(
-    std::unique_ptr<std::string> *ptr) noexcept {
-  ptr->~unique_ptr();
-}
+STRING_OWNER(string, std::string)
+FOR_NATIVE_STRINGS(STRING_OWNER)
+FOR_NATIVE_STRINGS(STRING_READ)
 } // extern "C"
 
 namespace {
@@ -838,8 +866,22 @@ static_assert(sizeof(std::string) <= kMaxExpectedWordsInString * sizeof(void *),
     self->~weak_ptr();                                                         \
   }
 
+#ifdef __cpp_char8_t
+#define FOR_CHAR8(MACRO)                                                       \
+  MACRO(cxxbridge1$ext$2$char8, char8_t)
+#else
+#define FOR_CHAR8(MACRO)
+#endif
+
+#define FOR_EACH_CODE_UNIT(MACRO)                                              \
+  FOR_CHAR8(MACRO)                                                             \
+  MACRO(cxxbridge1$ext$2$char16, char16_t)                                     \
+  MACRO(cxxbridge1$ext$2$char32, char32_t)                                     \
+  MACRO(cxxbridge1$ext$2$wchar, wchar_t)
+
 // Usize and isize are the same type as one of the below.
 #define FOR_EACH_NUMERIC(MACRO)                                                \
+  FOR_EACH_CODE_UNIT(MACRO)                                                    \
   MACRO(u8, std::uint8_t)                                                      \
   MACRO(u16, std::uint16_t)                                                    \
   MACRO(u32, std::uint32_t)                                                    \
@@ -858,6 +900,7 @@ static_assert(sizeof(std::string) <= kMaxExpectedWordsInString * sizeof(void *),
 
 #define FOR_EACH_STD_VECTOR(MACRO)                                             \
   FOR_EACH_TRIVIAL_STD_VECTOR(MACRO)                                           \
+  FOR_NATIVE_STRINGS(MACRO)                                                    \
   MACRO(string, std::string)
 
 #define FOR_EACH_RUST_VEC(MACRO)                                               \
@@ -874,6 +917,7 @@ static_assert(sizeof(std::string) <= kMaxExpectedWordsInString * sizeof(void *),
   MACRO(bool, bool)                                                            \
   MACRO(usize, std::size_t)                                                    \
   MACRO(isize, rust::isize)                                                    \
+  FOR_NATIVE_STRINGS(MACRO)                                                    \
   MACRO(string, std::string)
 
 extern "C" {

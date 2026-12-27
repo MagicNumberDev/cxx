@@ -1401,6 +1401,41 @@ fn parse_type_path(ty: &TypePath) -> Result<Type> {
         match &segment.arguments {
             PathArguments::None => return Ok(Type::Ident(NamedType::new(ident))),
             PathArguments::AngleBracketed(generic) => {
+                if ident == "CxxBasicString" {
+                    if generic.args.len() == 1
+                        && let GenericArgument::Type(arg) = &generic.args[0]
+                        && let Type::Ident(unit) = parse_type(arg)?
+                        && unit.generics.lifetimes.is_empty()
+                        && let Some(Char(kind)) = crate::syntax::Atom::from(&unit.rust)
+                    {
+                        let name = Ident::new(CxxString(kind).as_ref(), ident.span());
+                        return Ok(Type::Ident(NamedType::new(name)));
+                    }
+                    return Err(Error::new_spanned(
+                        ty,
+                        "expected CxxBasicString<C> with a native character type",
+                    ));
+                }
+                if ident == "CxxBasicStringView" {
+                    if generic.args.len() == 2
+                        && let GenericArgument::Lifetime(lt) = &generic.args[0]
+                        && let GenericArgument::Type(arg) = &generic.args[1]
+                        && let Type::Ident(unit) = parse_type(arg)?
+                        && unit.generics.lifetimes.is_empty()
+                        && let Some(Char(kind)) = crate::syntax::Atom::from(&unit.rust)
+                    {
+                        let mut view =
+                            NamedType::new(Ident::new(StringView(kind).as_ref(), ident.span()));
+                        view.generics.lt_token = Some(generic.lt_token);
+                        view.generics.lifetimes.push(lt.clone());
+                        view.generics.gt_token = Some(generic.gt_token);
+                        return Ok(Type::Ident(view));
+                    }
+                    return Err(Error::new_spanned(
+                        ty,
+                        "expected CxxBasicStringView<'a, C> with a native character type",
+                    ));
+                }
                 let constructor: Option<fn(Box<Ty1>) -> Type> = match ident.to_string().as_str() {
                     "UniquePtr" => Some(Type::UniquePtr),
                     "SharedPtr" => Some(Type::SharedPtr),

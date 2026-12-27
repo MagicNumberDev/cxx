@@ -24,6 +24,7 @@ pub(crate) struct Builtins<'a> {
     pub trycatch: bool,
     pub ptr_len: bool,
     pub repr_fat: bool,
+    pub native_view: bool,
     pub rust_str_new_unchecked: bool,
     pub rust_str_repr: bool,
     pub rust_slice_new: bool,
@@ -232,6 +233,9 @@ pub(super) fn write(out: &mut OutFile) {
     if builtin.repr_fat {
         write_builtin!("builtin/repr_fat.h");
     }
+    if builtin.native_view {
+        write_builtin!("builtin/string_view.h");
+    }
 
     if builtin.ptr_len {
         write_builtin!("builtin/ptr_len.h");
@@ -366,6 +370,7 @@ fn write_builtin<'a>(
                 cstddef,
                 cstdint,
                 cstring,
+                code_units: _,
                 exception,
                 functional,
                 initializer_list,
@@ -378,6 +383,7 @@ fn write_builtin<'a>(
                 stdexcept,
                 string,
                 string_view,
+                native_view: _,
                 type_traits,
                 utility,
                 vector,

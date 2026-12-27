@@ -122,3 +122,7 @@ build inputs and test entry point. Its concrete instances use the existing
 template identity and borrow rules. New native operations still need their
 own safety contracts. For example, `#[cxx_reserve]` requires nonthrowing
 relocation and a caller that can exclude aliases, reentry and pinned elements.
+
+`src/text.rs` exercises the native strings and views under C++17. Use
+`cargo run --locked --manifest-path consumer/Cargo.toml --features unicode20`
+from the repository root to include C++20 `char8_t` and `std::u8string`.

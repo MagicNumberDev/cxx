@@ -8,6 +8,9 @@ publish = false
 
 [workspace]
 
+[features]
+unicode20 = ["cxx/c++20"]
+
 [dependencies]
 composition-owner = { path = "owner" }
 cxx = { path = "..", features = ["c++17"] }

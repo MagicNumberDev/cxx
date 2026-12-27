@@ -8,6 +8,7 @@ mod mutation;
 mod optional;
 mod reuse;
 mod templates;
+mod text;
 mod window;
 
 // The bound is what lets a `UniquePtr<Handle>` to an opaque type be dereferenced,
@@ -31,6 +32,7 @@ fn main() {
     composition::exercise();
     mutation::exercise();
     window::exercise();
+    text::exercise();
     exercise(
         manual::ffi::handle_id,
         manual::ffi::handle_reset,

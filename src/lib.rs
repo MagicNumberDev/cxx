@@ -432,6 +432,7 @@ compile_error! {
 #[macro_use]
 mod macros;
 
+mod character;
 mod cxx_optional;
 mod cxx_vector;
 mod exception;
@@ -441,6 +442,7 @@ mod function;
 mod hash;
 mod lossy;
 pub mod memory;
+mod native_string;
 mod opaque;
 pub mod optional;
 mod result;
@@ -452,6 +454,7 @@ mod rust_vec;
 mod shared_ptr;
 #[path = "cxx_string.rs"]
 mod string;
+mod string_view;
 mod symbols;
 mod type_id;
 mod unique_ptr;
@@ -459,14 +462,20 @@ mod unwind;
 pub mod vector;
 mod weak_ptr;
 
+pub use crate::character::{CxxChar8, CxxChar16, CxxChar32, CxxWChar};
 pub use crate::cxx_optional::CxxOptional;
 pub use crate::cxx_vector::CxxVector;
 #[cfg(feature = "alloc")]
 #[cfg_attr(docsrs, doc(cfg(feature = "alloc")))]
 pub use crate::exception::Exception;
 pub use crate::extern_type::{ExternType, kind};
+pub use crate::native_string::*;
 pub use crate::shared_ptr::SharedPtr;
 pub use crate::string::CxxString;
+pub use crate::string_view::{
+    CxxBasicStringView, CxxStringView, CxxU8StringView, CxxU16StringView, CxxU32StringView,
+    CxxWStringView,
+};
 pub use crate::unique_ptr::UniquePtr;
 pub use crate::weak_ptr::WeakPtr;
 pub use cxxbridge_macro::bridge;
@@ -505,6 +514,7 @@ pub mod private {
     #[cfg(feature = "alloc")]
     pub use crate::rust_vec::RustVec;
     pub use crate::string::StackString;
+    pub use crate::string_view::ViewRepr;
     pub use crate::unwind::prevent_unwind;
     pub use cxxbridge_macro::type_id;
 }

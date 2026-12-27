@@ -2,6 +2,7 @@
 //! Rust aliases, ownership and available operations are deliberately separate.
 
 use crate::syntax::atom::Atom::{self, *};
+use crate::syntax::atom::CharKind;
 use crate::syntax::resolve::TypeNames;
 use crate::syntax::{Pair, Ty1, Type};
 use proc_macro2::Ident;
@@ -56,6 +57,7 @@ impl NativeType {
             "WeakPtr" => "std::weak_ptr",
             "CxxVector" => "std::vector",
             "CxxOptional" => "std::optional",
+            "CxxBasicString" => "std::basic_string",
             _ => return None,
         }))
     }
@@ -108,7 +110,8 @@ impl NativeType {
 
     fn write_cpp(&self, out: &mut String) {
         if self.name.len() == 1
-            && matches!(self.name[0].as_str(), "bool" | "char" | "float" | "double")
+            && (matches!(self.name[0].as_str(), "bool" | "float" | "double")
+                || CharKind::from_cpp(&self.name[0]).is_some())
         {
             out.push_str(&self.name[0]);
         } else {
@@ -146,7 +149,7 @@ impl Atom {
     pub fn cpp(self) -> &'static str {
         match self {
             Bool => "bool",
-            Char => "char",
+            Char(kind) => kind.cpp(),
             U8 => "::std::uint8_t",
             U16 => "::std::uint16_t",
             U32 => "::std::uint32_t",
@@ -159,7 +162,8 @@ impl Atom {
             Isize => "::rust::isize",
             F32 => "float",
             F64 => "double",
-            CxxString => "::std::string",
+            CxxString(kind) => kind.string(),
+            StringView(kind) => kind.view(),
             RustString => "::rust::String",
         }
     }

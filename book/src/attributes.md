@@ -595,3 +595,36 @@ Copies may alias and assignment may rebind. Even a const wrapper around a
 mutable reference permits writes through that reference. No exclusive Rust
 borrow follows from ownership of the wrapper. This example requires no
 change to the normal C++17 consumer or to the bridge ABI.
+
+## Native strings and views
+
+| C++ code unit | Rust code unit | Opaque owner target | Borrowed value |
+| --- | --- | --- | --- |
+| `char` | `c_char` | `CxxString` | `CxxStringView<'a>` |
+| `char8_t` | `CxxChar8` | `CxxU8String` | `CxxU8StringView<'a>` |
+| `char16_t` | `CxxChar16` | `CxxU16String` | `CxxU16StringView<'a>` |
+| `char32_t` | `CxxChar32` | `CxxU32String` | `CxxU32StringView<'a>` |
+| `wchar_t` | `CxxWChar` | `CxxWString` | `CxxWStringView<'a>` |
+
+`CxxBasicString<C>` and `CxxBasicStringView<'a, C>` select the corresponding
+row. Borrow an owner through `&`, or hold a `UniquePtr` or `SharedPtr`.
+`as_units()` borrows the entire buffer, including embedded zeros and excluding
+the terminator. `as_view()` ties the view to the borrow of the owner.
+
+```rust,ignore
+fn own16(v: CxxU16StringView<'_>) -> Result<UniquePtr<CxxU16String>>;
+fn borrow16<'a>(s: &'a CxxU16String) -> CxxU16StringView<'a>;
+```
+
+Views require C++17. For `char8_t` strings use C++20 with the `c++20`
+feature of `cxx`. Wide units require native `wchar_t` with the target width
+(16 bits on Windows and 32 bits elsewhere). No encoding is assumed for them.
+Use `to_str()` to validate bytes, and the UTF-16 or UTF-32 decoding functions
+to handle malformed code units explicitly.
+
+The bridge copies the pointer and code-unit count. The C++ shim constructs or
+decomposes the STL view. Keep the underlying storage alive and stable for the
+entire borrow, including across callbacks. A copied view cannot extend that
+lifetime. Foreign functions must never retain a short-lived input. Return a
+view tied to an input borrow or backed by static storage. Native view objects
+cannot be projected directly as Rust references or embedded in shared structs.
