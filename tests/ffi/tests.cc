@@ -68,6 +68,14 @@ const std::vector<uint8_t> &C::get_v() const { return this->v; }
 
 std::vector<uint8_t> &C::get_v() { return this->v; }
 
+std::unique_ptr<ArcHolder> c_hold_arc(rust::Arc<OpaqueRust> value) {
+  return std::unique_ptr<ArcHolder>(new ArcHolder(value));
+}
+
+rust::Option<rust::Arc<OpaqueRust>> c_upgrade_arc(rust::Weak<OpaqueRust> value) {
+  return value.upgrade();
+}
+
 size_t c_return_primitive() { return 2020; }
 
 Shared c_return_shared() { return Shared{2020}; }

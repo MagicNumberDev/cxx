@@ -257,6 +257,12 @@ pub mod ffi {
         type OpaqueRust = crate::module::OpaqueRust;
     }
 
+    unsafe extern "C++" {
+        type ArcHolder;
+        fn c_hold_arc(value: Arc<OpaqueRust>) -> UniquePtr<ArcHolder>;
+        fn downgrade(&self) -> Weak<OpaqueRust>;
+    }
+
     extern "Rust" {
         #[derive(ExternType)]
         type Reference<'a>;

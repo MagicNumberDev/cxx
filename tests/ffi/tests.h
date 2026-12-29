@@ -49,6 +49,7 @@ struct Unmovable {
 using Array = int[];
 
 struct R;
+struct OpaqueRust;
 struct Shared;
 struct SharedString;
 enum class Enum : uint16_t;
@@ -105,6 +106,10 @@ struct Borrow {
 };
 
 typedef char Buffer[12];
+
+using ArcHolder = rust::Arc<OpaqueRust>;
+std::unique_ptr<ArcHolder> c_hold_arc(rust::Arc<OpaqueRust> value);
+rust::Option<rust::Arc<OpaqueRust>> c_upgrade_arc(rust::Weak<OpaqueRust> value);
 
 size_t c_return_primitive();
 Shared c_return_shared();

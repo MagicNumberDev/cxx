@@ -354,9 +354,19 @@ fn expand(
         });
     }
     let mut markers = MarkerRegistry::new();
-    // A borrowed smart pointer uses a tag even if its only use is an
-    // opaque native credential and no read operation is instantiated.
     for (ty, cfg) in &types.all {
+        if let Some(target) = types.arc_target_alias(ty) {
+            let cfg = cfg.into_attr();
+            hidden.extend(quote! {
+                #cfg
+                const _: fn() = {
+                    fn require_rust_type<T: ::cxx::private::RustType>() {}
+                    require_rust_type::<#target>
+                };
+            });
+        }
+        // A borrowed smart pointer uses a tag even if its only use is an
+        // opaque native credential and no read operation is instantiated.
         if let Some(node) = ty.native_constructor()
             && node.pointer == syntax::PointerMode::Borrowed
             && node.inner.leaf().is_atom()

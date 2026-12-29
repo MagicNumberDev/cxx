@@ -1843,6 +1843,7 @@ fn result_payloads_and_arc_targets_are_checked_recursively() {
         "fn f(x: Result<Arc<u8>, u8>);",
         "fn f(x: Result<Arc<u8>, Weak<u8>>) -> Result<(), String>;",
         "fn f(x: Option<Result<Vec<u8>, Arc<i64>>>);",
+        r#"#[cxx_name = "Item"] type Local = crate::Item; fn f(x: Arc<Local>) -> Option<Weak<Local>>;"#,
     ] {
         generate_items(item).unwrap_or_else(|error| panic!("{item} -- {error}"));
     }
@@ -1853,6 +1854,26 @@ fn result_payloads_and_arc_targets_are_checked_recursively() {
         ),
         (
             "fn f(x: Result<Arc<CxxString>, u8>);",
+            "expected a Rust object without a borrowed lifetime",
+        ),
+        (
+            "type Native; fn f(x: Arc<Native>);",
+            "expected a Rust object without a borrowed lifetime",
+        ),
+        (
+            "#[cxx_template] type H<T>; #[cxx_instance(H<i32>)] type X = crate::X; fn f(x: Arc<X>);",
+            "expected a Rust object without a borrowed lifetime",
+        ),
+        (
+            "type View<'a> = crate::View<'a>; fn f(x: Weak<View>);",
+            "expected a Rust object without a borrowed lifetime",
+        ),
+        (
+            "type View = crate::View<'static>; fn f(x: Option<Arc<View>>);",
+            "expected a Rust object without a borrowed lifetime",
+        ),
+        (
+            "type Item = crate::Item; fn f(x: &VecDeque<Item>);",
             "expected a Rust object without a borrowed lifetime",
         ),
         (

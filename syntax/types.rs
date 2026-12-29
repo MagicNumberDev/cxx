@@ -1,3 +1,4 @@
+use crate::syntax::application::Kind;
 use crate::syntax::attrs::OtherAttrs;
 use crate::syntax::cfg::ComputedCfg;
 use crate::syntax::improper::ImproperCtype;
@@ -595,6 +596,21 @@ impl<'a> Types<'a> {
             }
             _ => false,
         }
+    }
+
+    // An extern alias can refer to an opaque Rust type from another bridge.
+    // Only rustc can verify the RustType impl for the aliased target.
+    pub(crate) fn arc_target_alias<'t>(&self, ty: &'t Type) -> Option<&'t Ident> {
+        if let Type::Apply(a) = ty
+            && matches!(a.kind, Kind::Arc | Kind::Weak)
+            && let [Type::Ident(target)] = a.args.as_slice()
+            && self.aliases.contains_key(&target.rust)
+            && !self.instance_index.contains_key(&target.rust)
+            && Atom::from(&target.rust).is_none()
+        {
+            return Some(&target.rust);
+        }
+        None
     }
 
     pub(crate) fn contains_elided_lifetime(&self, ty: &Type) -> bool {

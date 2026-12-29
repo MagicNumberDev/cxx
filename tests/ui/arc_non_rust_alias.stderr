@@ -1,0 +1,35 @@
+error[E0277]: the trait bound `native::Item: cxx::private::RustType` is not satisfied
+  --> tests/ui/arc_non_rust_alias.rs:15:40
+   |
+15 |         fn downgrade(value: Option<Arc<Item>>) -> Weak<Item>;
+   |                                        ^^^^ unsatisfied trait bound
+   |
+help: the trait `cxx::private::RustType` is not implemented for `native::Item`
+  --> tests/ui/arc_non_rust_alias.rs:4:9
+   |
+ 4 |         type Item;
+   |         ^^^^^^^^^
+note: required by a bound in `ffi::_::_::require_rust_type`
+  --> tests/ui/arc_non_rust_alias.rs:11:1
+   |
+11 | #[cxx::bridge]
+   | ^^^^^^^^^^^^^^ required by this bound in `require_rust_type`
+   = note: this error originates in the attribute macro `cxx::bridge` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error[E0277]: the trait bound `native::Item: cxx::private::RustType` is not satisfied
+  --> tests/ui/arc_non_rust_alias.rs:15:56
+   |
+15 |         fn downgrade(value: Option<Arc<Item>>) -> Weak<Item>;
+   |                                                        ^^^^ unsatisfied trait bound
+   |
+help: the trait `cxx::private::RustType` is not implemented for `native::Item`
+  --> tests/ui/arc_non_rust_alias.rs:4:9
+   |
+ 4 |         type Item;
+   |         ^^^^^^^^^
+note: required by a bound in `ffi::_::_::require_rust_type`
+  --> tests/ui/arc_non_rust_alias.rs:11:1
+   |
+11 | #[cxx::bridge]
+   | ^^^^^^^^^^^^^^ required by this bound in `require_rust_type`
+   = note: this error originates in the attribute macro `cxx::bridge` (in Nightly builds, run with -Z macro-backtrace for more info)

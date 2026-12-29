@@ -79,6 +79,19 @@ pub struct MyOtherType {
 # }
 ```
 
+### Sharing an opaque Rust type between bridges
+
+For a Rust type `crate::owner::Item`, declare `#[derive(ExternType)] type Item;`
+once in `extern "Rust"` in `src/owner.rs`. In a bridge in another file,
+include the generated `owner.rs.h` header and write
+`type Item = crate::owner::Item;` in `extern "C++"`. Use the same C++ namespace
+and type name in both bridges. Bridges in a single file need distinct local
+names, so use `#[cxx_name = "Item"] type LocalItem = crate::owner::Item;` there.
+
+Both bridges can pass [Arc and Weak](attributes.md#moving-rust-arc-and-weak-handles)
+by value when `Item: Send + Sync + 'static`. The bridge checks that the
+aliased target was declared as an opaque Rust type.
+
 ## Functions
 
 Rust functions made callable to C++.

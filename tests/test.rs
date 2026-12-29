@@ -45,6 +45,25 @@ macro_rules! check {
 }
 
 #[test]
+fn test_arc_across_bridges() {
+    use cxx_test_suite::module::{OpaqueRust, ffi as owner};
+    use std::sync::Arc;
+
+    let value = Arc::new(OpaqueRust(42));
+    let ptr = Arc::as_ptr(&value);
+    let held = ffi::c_hold_arc(value);
+    let weak = held.downgrade();
+    assert_eq!(weak.strong_count(), 1);
+    let copy = owner::c_upgrade_arc(weak.clone()).unwrap();
+    assert_eq!(Arc::as_ptr(&copy), ptr);
+    assert_eq!(copy.0, 42);
+    assert_eq!(Arc::strong_count(&copy), 2);
+    drop(copy);
+    drop(held);
+    assert!(owner::c_upgrade_arc(weak).is_none());
+}
+
+#[test]
 fn test_c_return() {
     let shared = ffi::Shared { z: 2020 };
     let ns_shared = ffi::AShared { z: 2020 };

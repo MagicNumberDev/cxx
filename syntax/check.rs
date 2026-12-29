@@ -127,7 +127,9 @@ fn do_typecheck(cx: &mut Check) {
                             }
                         }
                         Argument::RustObject => {
-                            if !is_rust_object(cx.types, arg) || !closed_target(cx.types, arg) {
+                            let rust_object = is_rust_object(cx.types, arg)
+                                || cx.types.arc_target_alias(ty).is_some();
+                            if !rust_object || !closed_target(cx.types, arg) {
                                 cx.error(arg, "expected a Rust object without a borrowed lifetime");
                             }
                         }
