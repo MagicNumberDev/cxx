@@ -7,15 +7,31 @@ runtime with the same toolchain as your native code. Pin `cxx-external` and
 
 ```toml
 [dependencies]
-cxx = { package = "cxx-external", path = "../cxx/cxx-external", features = ["c++17"] }
+cxx = { package = "cxx-external", git = "https://github.com/MagicNumberDev/cxx", rev = "f32ffcbe0af3d0ba5f6ac96440520d1056db2b11", features = ["c++17"] }
 
 [build-dependencies]
-cxx-build = { path = "../cxx/bridge/build" }
+cxx-build = { git = "https://github.com/MagicNumberDev/cxx", rev = "f32ffcbe0af3d0ba5f6ac96440520d1056db2b11", subdirectory = "bridge/build" }
 ```
 
-For Git dependencies replace both `path` keys with the same `git` and `rev`.
-Check out the repository with symlinks enabled. `src` and `include` share the
-ordinary entry's Rust implementation, `src/cxx.cc` and headers.
+The `rev` above is the first commit that contains this package. Both entries
+may omit `rev` and use `branch = "cxx-external-entry"` instead to follow the
+branch. `cxx-build` lives at the repository root's `bridge/build`, not inside
+`cxx-external`, which is why it needs `subdirectory`.
+
+## Symlinks
+
+`cxx-external/src` and `cxx-external/include` are Git symlinks to `../src` and
+`../include`, so this entry shares the ordinary entry's Rust implementation,
+`src/cxx.cc` and headers. Linux and macOS check symlinks out by default.
+
+On Windows the checkout needs `core.symlinks=true`, which requires Developer
+Mode or an administrator prompt. Without it `src` is checked out as a plain
+file containing the link target, and the build fails. Enable it before
+checking out:
+
+```console
+$ git config core.symlinks true
+```
 
 In the **direct dependent**'s build script, take `DEP_CXXBRIDGE1_RUNTIME_SOURCE`
 from `std::env::var_os` and add that file once to the target containing the
