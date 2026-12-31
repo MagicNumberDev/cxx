@@ -1,0 +1,29 @@
+[package]
+name = "cxx-external"
+version = "1.0.206"
+description = "CXX bindings for a caller-built C++ runtime"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+links = "cxxbridge1"
+publish = false
+rust-version = "1.88"
+
+# Both entry points deliberately claim the same native library. They must not
+# participate in a single workspace resolution, even for different targets.
+[workspace]
+
+[lib]
+name = "cxx"
+
+# These select the Rust API. The caller sets the native language standard.
+[features]
+default = ["std"]
+"c++14" = []
+"c++17" = []
+"c++20" = []
+alloc = []
+std = ["alloc", "foldhash/std"]
+
+[dependencies]
+cxxbridge-macro = { version = "=1.0.206", path = "../macro" }
+foldhash = { version = "0.2", default-features = false }
